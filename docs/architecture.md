@@ -17,10 +17,10 @@ SideLink has four major runtime surfaces:
 
 ## Install Pipeline
 
-1. Validate input and IPA metadata
+1. Unpack the app file, look at all of it and try to sign it. What cannot be signed stops here, before Apple is asked for anything
 2. Authenticate Apple session
 3. Provision app ID/profile/cert
-4. Sign IPA
+4. Sign the unpacked app and pack it again
 5. Install to device
 6. Register installed app for lifecycle tracking
 

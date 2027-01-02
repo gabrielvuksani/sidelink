@@ -1,4 +1,4 @@
-# ─── Build & Release ─────────────────────────────────────────────────
+# ─── Build & Release ────────────────────────────────────────────────
 # Builds Electron desktop app for macOS, Windows, and Linux.
 # Triggered on version tags (v*) for releases, or manually.
 
@@ -19,50 +19,102 @@ on:
         default: true
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 env:
-  # Node 22 ships npm 11 which fixes npm/cli#4828 (platform-specific
-  # optionalDependencies like @rollup/rollup-*-* silently skipped by
-  # `npm ci`). Staying on Node 20 caused the v0.8.0/v0.8.1 release
-  # builds to fail inside `npm run docs:build` / `vite build` on every
-  # non-mac-arm64 runner.
-  NODE_VERSION: '22'
-  RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || github.event.inputs.tag || '' }}
+  # Node 22 is paired with npm 11 below to avoid npm/cli#4828, which can
+  # silently skip platform-specific optionalDependencies during npm ci.
+  NODE_VERSION: '22.23.1'
+  RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag || '' }}
 
 jobs:
   verify-version:
-    name: Verify Tag Version
+    name: Resolve Release Commit
     runs-on: ubuntu-latest
+    outputs:
+      release_commit: ${{ steps.release.outputs.release_commit }}
+      release_tag: ${{ steps.release.outputs.release_tag }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Checkout origin/main and tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.RELEASE_TAG != '' && env.RELEASE_TAG || github.ref }}
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Validate tag matches package.json version
-        if: env.RELEASE_TAG != ''
+      - name: Resolve and validate release commit
+        id: release
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+          REQUESTED_DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          TAG_VERSION="${RELEASE_TAG#v}"
-          PACKAGE_VERSION=$(node -p "require('./package.json').version")
-          if [ "$TAG_VERSION" != "$PACKAGE_VERSION" ]; then
-            echo "Tag version ($TAG_VERSION) does not match package.json version ($PACKAGE_VERSION)"
+          set -euo pipefail
+
+          MAIN_COMMIT="$(git rev-parse 'refs/remotes/origin/main^{commit}')"
+          CHECKED_OUT_COMMIT="$(git rev-parse 'HEAD^{commit}')"
+          EVENT_COMMIT="$(git rev-parse "${EVENT_SHA}^{commit}")"
+
+          if [[ "$CHECKED_OUT_COMMIT" != "$MAIN_COMMIT" ]]; then
+            echo "Checked-out main ($CHECKED_OUT_COMMIT) is not origin/main ($MAIN_COMMIT)."
             exit 1
           fi
 
-      - name: Verify package version format
-        run: |
-          PACKAGE_VERSION=$(node -p "require('./package.json').version")
-          if ! echo "$PACKAGE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+          PACKAGE_VERSION="$(node -p "require('./package.json').version")"
+          if [[ ! "$PACKAGE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "package.json version must be full semver, got: $PACKAGE_VERSION"
             exit 1
           fi
 
-  # ── Build Python bundle for each platform ──────────────────────────
+          if [[ -z "$RELEASE_TAG" ]]; then
+            if [[ "$EVENT_NAME" != "workflow_dispatch" || "$REQUESTED_DRY_RUN" != "true" ]]; then
+              echo "A v<MAJOR>.<MINOR>.<PATCH> tag is required for publishing."
+              exit 1
+            fi
+            if [[ "$EVENT_COMMIT" != "$MAIN_COMMIT" ]]; then
+              echo "Manual dry runs must resolve to the exact origin/main tip."
+              echo "  Event : $EVENT_COMMIT"
+              echo "  Main  : $MAIN_COMMIT"
+              exit 1
+            fi
+            RELEASE_COMMIT="$MAIN_COMMIT"
+          else
+            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Release tag must match v<MAJOR>.<MINOR>.<PATCH>, got: $RELEASE_TAG"
+              exit 1
+            fi
+            if ! git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+              echo "Release tag does not exist on origin: $RELEASE_TAG"
+              exit 1
+            fi
+
+            TAG_COMMIT="$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
+            if [[ "$TAG_COMMIT" != "$MAIN_COMMIT" || "$TAG_COMMIT" != "$EVENT_COMMIT" ]]; then
+              echo "Release tag must resolve to both the triggering commit and exact origin/main tip."
+              echo "  Tag   : $TAG_COMMIT"
+              echo "  Event : $EVENT_COMMIT"
+              echo "  Main  : $MAIN_COMMIT"
+              exit 1
+            fi
+
+            TAG_VERSION="${RELEASE_TAG#v}"
+            if [[ "$TAG_VERSION" != "$PACKAGE_VERSION" ]]; then
+              echo "Tag version ($TAG_VERSION) does not match package.json version ($PACKAGE_VERSION)."
+              exit 1
+            fi
+            RELEASE_COMMIT="$TAG_COMMIT"
+          fi
+
+          echo "release_commit=$RELEASE_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "Resolved release commit: $RELEASE_COMMIT"
+
+  # ── Build Python bundle for each platform ─────────────────────────
   python-bundle:
     name: Python Bundle (${{ matrix.os }}-${{ matrix.arch }})
     needs: verify-version
@@ -73,50 +125,111 @@ jobs:
         include:
           - os: darwin
             arch: arm64
-            runner: macos-14
+            runner: macos-26
           - os: darwin
             arch: x64
-            runner: macos-15-intel
+            runner: macos-26-intel
           - os: win32
             arch: x64
             runner: windows-latest
           - os: linux
             arch: x64
-            runner: ubuntu-latest
+            # Not the newest one, because the app does not start on a Linux older than this.
+            runner: ubuntu-24.04
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Checkout release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.RELEASE_TAG != '' && env.RELEASE_TAG || github.ref }}
+          ref: ${{ needs.verify-version.outputs.release_commit }}
+          persist-credentials: false
 
       - name: Setup Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.11'
 
-      - name: Install Python dependencies
-        run: |
-          python -m pip install pyinstaller
-          python -m pip install -r python-bundle/requirements.txt
+      - name: Verify dependency lock integrity
+        run: node scripts/verify-lock-integrity.cjs
 
-      - name: Build Python bundle
+      # Makes an environment for each program from its own hashed lock.
+      - name: Build Python programs
         run: python python-bundle/build.py
         env:
           SIDELINK_PLATFORM: ${{ matrix.os }}
           SIDELINK_ARCH: ${{ matrix.arch }}
 
       - name: Upload Python bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: python-bundle-${{ matrix.os }}-${{ matrix.arch }}
           path: python-bundle/dist/${{ matrix.os }}-${{ matrix.arch }}/
           retention-days: 1
+          if-no-files-found: error
 
-  # ── Build desktop app for each platform ────────────────────────────
+  # ── Build unsigned helper from the verified release commit ───────────────
+  helper-artifact:
+    name: Build iOS Helper Artifact
+    needs: verify-version
+    runs-on: macos-26
+    env:
+      # The Xcode that the tests of the iPhone app run with.
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.verify-version.outputs.release_commit }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install verified XcodeGen 2.46.0
+        shell: bash
+        env:
+          XCODEGEN_SHA256: 4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806
+          XCODEGEN_URL: https://github.com/yonaskolb/XcodeGen/releases/download/2.46.0/xcodegen.zip
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/xcodegen.zip"
+          install_dir="$RUNNER_TEMP/xcodegen"
+          curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 "$XCODEGEN_URL" --output "$archive"
+          printf '%s  %s\n' "$XCODEGEN_SHA256" "$archive" | shasum -a 256 -c -
+          mkdir -p "$install_dir"
+          /usr/bin/unzip -q "$archive" -d "$install_dir"
+          "$install_dir/xcodegen/bin/xcodegen" --version
+          echo "$install_dir/xcodegen/bin" >> "$GITHUB_PATH"
+
+      - name: Verify dependency lock integrity
+        run: npm run lock:verify
+
+      - name: Install dependencies
+        run: npm exec --yes --package=npm@11.17.0 -- npm ci --ignore-scripts
+
+      - name: Build unsigned helper artifact
+        run: npm run helper:artifact
+
+      - name: Verify helper freshness receipt
+        run: node scripts/write-helper-provenance.cjs --verify helper/SidelinkHelper.ipa unsigned-resignable
+
+      - name: Upload helper artifact and receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sidelink-helper
+          path: |
+            helper/SidelinkHelper.ipa
+            helper/SidelinkHelper.provenance.json
+          retention-days: 7
+          if-no-files-found: error
+
+  # ── Build desktop app for each platform ───────────────────────────
   build:
     name: Build (${{ matrix.platform }})
-    needs: python-bundle
+    needs: [verify-version, python-bundle, helper-artifact]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -125,12 +238,12 @@ jobs:
           - platform: mac-arm64
             python_os: darwin
             python_arch: arm64
-            runner: macos-14
+            runner: macos-26
             electron_args: '--mac --arm64'
           - platform: mac-x64
             python_os: darwin
             python_arch: x64
-            runner: macos-15-intel
+            runner: macos-26-intel
             electron_args: '--mac --x64'
           - platform: win
             python_os: win32
@@ -140,33 +253,54 @@ jobs:
           - platform: linux
             python_os: linux
             python_arch: x64
-            runner: ubuntu-latest
+            # Not the newest one, because the app does not start on a Linux older than this.
+            runner: ubuntu-24.04
             electron_args: '--linux'
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Checkout release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.RELEASE_TAG != '' && env.RELEASE_TAG || github.ref }}
+          ref: ${{ needs.verify-version.outputs.release_commit }}
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
       - name: Setup Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.11'
 
-      - name: Install dependencies
-        # Use npm 11 via npx so we don't rely on Node 22's bundled
-        # npm 10 which has blocking bugs for this lockfile.
-        run: npx -y npm@11 ci
+      - name: Verify dependency lock integrity
+        run: npm run lock:verify
 
-      - name: Install icon generation dependencies
-        run: python -m pip install pillow
+      - name: Install dependencies
+        # npm 11 avoids npm/cli#4828 for platform-specific optionalDependencies.
+        run: npm exec --yes --package=npm@11.17.0 -- npm ci --ignore-scripts
+
+      - name: Install pinned Electron runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          node node_modules/electron/install.js
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const packageElectron = require('./node_modules/electron/package.json').version;
+          const lockedElectron = require('./package-lock.json').packages['node_modules/electron'].version;
+          const executablePath = require('electron');
+          if (packageElectron !== lockedElectron) {
+            throw new Error(`Installed Electron ${packageElectron} does not match package-lock.json ${lockedElectron}.`);
+          }
+          if (typeof executablePath !== 'string' || !fs.existsSync(executablePath)) {
+            throw new Error(`Pinned Electron runtime was not installed at ${String(executablePath)}.`);
+          }
+          console.log(`[release] Verified Electron ${packageElectron} at ${path.relative(process.cwd(), executablePath)}.`);
+          NODE
 
       - name: Install Electron app deps
         run: npm run desktop:deps
@@ -174,35 +308,43 @@ jobs:
       - name: Validate Electron native dependencies
         run: npm run desktop:preflight
 
+      - name: Remove repository helper artifacts
+        shell: bash
+        run: rm -f helper/SidelinkHelper.ipa helper/SidelinkHelper.provenance.json
+
+      - name: Download trusted helper artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: sidelink-helper
+          path: helper/
+
       - name: Build TypeScript + Client
         run: npm run build
 
-      - name: Generate icon assets
-        run: python scripts/generate-icon-assets.py
-
       - name: Download Python bundle for target arch
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: python-bundle-${{ matrix.python_os }}-${{ matrix.python_arch }}
           path: python-bundle/dist/${{ matrix.python_os }}-${{ matrix.python_arch }}/
 
-      # Create placeholder resources dir if helper IPA isn't available
-      - name: Ensure resources dirs
-        run: |
-          mkdir -p resources/helper
-        shell: bash
-
       - name: Build Electron app
-        run: npx electron-builder ${{ matrix.electron_args }} --publish never
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ELECTRON_BUILDER_DISABLE_BUILD_CACHE: 'true'
+        run: npm exec --offline -- electron-builder ${{ matrix.electron_args }} --publish never
 
-      - name: Smoke test packaged desktop app
-        if: startsWith(matrix.platform, 'mac')
+      - name: Verify and smoke final packaged desktop runtime
+        if: matrix.platform != 'linux'
         run: node scripts/smoke-packaged-app.cjs
 
+      - name: Verify and smoke final packaged Linux runtime
+        if: matrix.platform == 'linux'
+        # Ubuntu lets only installed apps use Chromium's sandbox, and this one is not installed.
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          xvfb-run --auto-servernum --server-args="-screen 0 1280x1024x24" node scripts/smoke-packaged-app.cjs
+
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: sidelink-${{ matrix.platform }}
           path: |
@@ -214,46 +356,127 @@ jobs:
             dist/latest*.yml
             dist/*.blockmap
           retention-days: 7
+          if-no-files-found: error
 
-  # ── Create GitHub Release ──────────────────────────────────────────
+  # ── Attest and create GitHub Release ────────────────────────────────
   release:
-    name: Publish Release
-    needs: build
-    if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && github.event.inputs.dry_run != 'true' && (startsWith(github.ref, 'refs/tags/v') || github.event.inputs.tag != '')
+    name: Attest and Publish Release
+    needs: [verify-version, helper-artifact, build]
+    if: needs.verify-version.outputs.release_tag != '' && (github.event_name == 'push' || inputs.dry_run == false)
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Checkout current origin/main and tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.RELEASE_TAG != '' && env.RELEASE_TAG || github.ref }}
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Download all build artifacts
-        uses: actions/download-artifact@v4
+      - name: Revalidate release tag at publish time
+        shell: bash
+        env:
+          EXPECTED_COMMIT: ${{ needs.verify-version.outputs.release_commit }}
+          RELEASE_TAG: ${{ needs.verify-version.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Release tag must match v<MAJOR>.<MINOR>.<PATCH>, got: $RELEASE_TAG"
+            exit 1
+          fi
+          if ! git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+            echo "Release tag no longer exists on origin: $RELEASE_TAG"
+            exit 1
+          fi
+
+          MAIN_COMMIT="$(git rev-parse 'refs/remotes/origin/main^{commit}')"
+          CHECKED_OUT_COMMIT="$(git rev-parse 'HEAD^{commit}')"
+          TAG_COMMIT="$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
+          if [[ "$MAIN_COMMIT" != "$EXPECTED_COMMIT" || "$TAG_COMMIT" != "$EXPECTED_COMMIT" || "$CHECKED_OUT_COMMIT" != "$EXPECTED_COMMIT" ]]; then
+            echo "Release commit is no longer the exact origin/main tip."
+            echo "  Expected: $EXPECTED_COMMIT"
+            echo "  Tag     : $TAG_COMMIT"
+            echo "  Main    : $MAIN_COMMIT"
+            echo "  Checkout: $CHECKED_OUT_COMMIT"
+            exit 1
+          fi
+
+          PACKAGE_VERSION="$(node -p "require('./package.json').version")"
+          if [[ "v$PACKAGE_VERSION" != "$RELEASE_TAG" ]]; then
+            echo "Tag $RELEASE_TAG no longer matches package.json version $PACKAGE_VERSION."
+            exit 1
+          fi
+
+      - name: Download publishable workflow artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
+          pattern: sidelink-*
           path: artifacts/
 
-      - name: List artifacts
-        run: find artifacts/ -type f | head -50
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          # This job may publish, so it takes nothing from a cache that other runs can write to.
+          package-manager-cache: false
+
+      - name: Verify dependency lock integrity
+        run: npm run lock:verify
+
+      - name: Install verification dependencies
+        run: npm exec --yes --package=npm@11.17.0 -- npm ci --ignore-scripts
+
+      - name: Verify helper artifact receipt
+        run: >-
+          node scripts/write-helper-provenance.cjs --verify
+          artifacts/sidelink-helper/SidelinkHelper.ipa unsigned-resignable
+
+      - name: Collect the sources of the parts under a GNU license
+        run: python3 python-bundle/sources.py artifacts/sidelink-gnu-sources.zip
+
+      - name: Put the files of the release together
+        # What is checked, attested and published after this is this folder, and nothing else.
+        run: |
+          mkdir release
+          cp -v \
+            artifacts/sidelink-gnu-sources.zip \
+            artifacts/sidelink-helper/SidelinkHelper.ipa \
+            artifacts/sidelink-helper/SidelinkHelper.provenance.json \
+            docs/source/apps/*.ipa \
+            artifacts/sidelink-mac-x64/*.dmg \
+            artifacts/sidelink-mac-arm64/*arm64.dmg \
+            artifacts/sidelink-mac-arm64/*arm64-mac.zip \
+            artifacts/sidelink-mac-arm64/latest*.yml \
+            artifacts/sidelink-mac-arm64/*.blockmap \
+            artifacts/sidelink-win/*.exe \
+            artifacts/sidelink-win/latest*.yml \
+            artifacts/sidelink-win/*.blockmap \
+            artifacts/sidelink-linux/*.AppImage \
+            artifacts/sidelink-linux/*.deb \
+            artifacts/sidelink-linux/latest*.yml \
+            release/
+
+      - name: Check that every app finds its update
+        run: node scripts/check-update-files.cjs release
+
+      - name: Attest release artifacts
+        uses: actions/attest@36051bcae73b7c2a8a6945a48cbf80953c6baa35 # v4
+        with:
+          subject-path: ${{ github.workspace }}/release/*
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
-          tag_name: ${{ env.RELEASE_TAG }}
+          tag_name: ${{ needs.verify-version.outputs.release_tag }}
+          target_commitish: ${{ needs.verify-version.outputs.release_commit }}
           draft: false
           generate_release_notes: true
-          files: |
-            helper/SidelinkHelper.ipa
-            docs/source/apps/*.ipa
-            artifacts/sidelink-mac-x64/*.dmg
-            artifacts/sidelink-mac-arm64/*arm64.dmg
-            artifacts/sidelink-mac-arm64/*arm64.zip
-            artifacts/sidelink-mac-arm64/latest*.yml
-            artifacts/sidelink-mac-arm64/*.blockmap
-            artifacts/sidelink-win/*.exe
-            artifacts/sidelink-win/latest*.yml
-            artifacts/sidelink-win/*.blockmap
-            artifacts/sidelink-linux/*.AppImage
-            artifacts/sidelink-linux/*.deb
+          fail_on_unmatched_files: true
+          files: release/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

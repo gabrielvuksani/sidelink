@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
-const readline = require('node:readline');
+const { confirmDeletion } = require('./confirm-deletion.cjs');
 
 const targets = [
   'tmp/desktop/sidelink.sqlite',
@@ -10,40 +10,13 @@ const targets = [
   'tmp/desktop/uploads',
 ];
 
-function isConfirmed() {
-  return process.argv.includes('--force') || process.env.CI === 'true';
-}
-
-function confirmReset() {
-  if (isConfirmed() || !process.stdin.isTTY || !process.stdout.isTTY) {
-    return Promise.resolve(true);
-  }
-
-  return new Promise((resolve) => {
-    const rl = readline.createInterface({
-      input: process.stdin,
-      output: process.stdout,
-    });
-
-    rl.question('This will delete the local SideLink database and uploads. Continue? [y/N] ', (answer) => {
-      rl.close();
-      resolve(/^(y|yes)$/i.test(answer.trim()));
-    });
-  });
-}
-
 async function main() {
-  const confirmed = await confirmReset();
-  if (!confirmed) {
-    console.log('[reset] aborted');
-    process.exit(1);
-  }
+  const found = await confirmDeletion('[reset]', targets.map((target) => path.resolve(process.cwd(), target)),
+    'That is the database and the app files of this source folder. The installed app keeps its own.');
 
-  for (const target of targets) {
-    const full = path.resolve(process.cwd(), target);
-    if (!fs.existsSync(full)) continue;
-    fs.rmSync(full, { recursive: true, force: true });
-    console.log(`[reset] removed ${target}`);
+  for (const target of found) {
+    fs.rmSync(target, { recursive: true, force: true });
+    console.log(`[reset] removed ${path.relative(process.cwd(), target)}`);
   }
 
   fs.mkdirSync(path.resolve(process.cwd(), 'tmp/desktop/uploads'), { recursive: true });

@@ -3,17 +3,10 @@
 // No external deps — uses the security helpers + typed assertions.
 
 import type { Request, Response, NextFunction } from 'express';
-import { sanitizeString, isValidEmail, isValidUUID, isValidUDID } from './security';
-
-// ── Validation error ─────────────────────────────────────────────────
-
-class ValidationError extends Error {
-  public readonly statusCode = 400;
-  constructor(message: string) {
-    super(message);
-    this.name = 'ValidationError';
-  }
-}
+import type { SchedulerConfig } from '../../shared/types';
+import { checkSchedulerSettings } from '../services/scheduler-config';
+import { ValidationError } from './errors';
+import { sanitizeString, isValidEmail } from './security';
 
 // ── Generic validator middleware factory ──────────────────────────────
 
@@ -60,7 +53,7 @@ function requireNumber(obj: Record<string, unknown>, field: string, opts?: { min
   const raw = obj[field];
   const num = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : NaN;
   if (isNaN(num) || !isFinite(num)) {
-    throw new ValidationError(`${opts?.label ?? field} must be a valid number`);
+    throw new ValidationError(`${opts?.label ?? field} must be a number`);
   }
   if (opts?.min !== undefined && num < opts.min) {
     throw new ValidationError(`${opts?.label ?? field} must be at least ${opts.min}`);
@@ -69,6 +62,32 @@ function requireNumber(obj: Record<string, unknown>, field: string, opts?: { min
     throw new ValidationError(`${opts?.label ?? field} must be at most ${opts.max}`);
   }
   return num;
+}
+
+function requireSafeInteger(
+  obj: Record<string, unknown>,
+  field: string,
+  opts?: { min?: number; max?: number; label?: string },
+): number {
+  const value = requireNumber(obj, field, opts);
+  if (!Number.isSafeInteger(value)) {
+    throw new ValidationError(`${opts?.label ?? field} must be a whole number`);
+  }
+  return value;
+}
+
+function readExpectedJobVersion(body: Record<string, unknown>) {
+  return {
+    expectedRevision: requireSafeInteger(body, 'expectedRevision', {
+      min: 0,
+      max: Number.MAX_SAFE_INTEGER,
+      label: 'Expected revision',
+    }),
+    expectedUpdatedAt: requireString(body, 'expectedUpdatedAt', {
+      maxLength: 64,
+      label: 'Expected update time',
+    }),
+  };
 }
 
 function optionalBoolean(obj: Record<string, unknown>, field: string): boolean | undefined {
@@ -80,29 +99,24 @@ function optionalBoolean(obj: Record<string, unknown>, field: string): boolean |
   return undefined;
 }
 
-function optionalEnum<T extends string>(
-  obj: Record<string, unknown>,
-  field: string,
-  allowed: readonly T[],
-): T | undefined {
-  const value = optionalString(obj, field, { maxLength: 64 });
-  if (value === undefined) return undefined;
-  if ((allowed as readonly string[]).includes(value)) {
-    return value as T;
-  }
-  throw new ValidationError(`${field} must be one of: ${allowed.join(', ')}`);
+/** Also used for imported settings, so both follow the same rules. */
+export function requireSchedulerSettings(input: Record<string, unknown>): Partial<SchedulerConfig> {
+  const { settings, invalid } = checkSchedulerSettings(input);
+  if (invalid.length > 0) throw new ValidationError(`These schedule settings are not allowed: ${invalid.join(', ')}`);
+  return settings;
 }
 
 // ── Route-specific validators ────────────────────────────────────────
 
 export const validators = {
-  /** POST /api/auth/setup — { username, password } */
+  /** POST /api/auth/setup — { username, password, setupCode? } */
   authSetup: validateBody((body) => {
     const username = requireString(body, 'username', { maxLength: 64, label: 'Username' });
     const password = requireString(body, 'password', { maxLength: 128, label: 'Password' });
-    if (password.length < 8) throw new ValidationError('Password must be at least 8 characters');
-    if (!/^[a-zA-Z0-9_-]+$/.test(username)) throw new ValidationError('Username may only contain letters, numbers, hyphens, and underscores');
-    return { username, password };
+    if (password.length < 8) throw new ValidationError('The password needs at least 8 characters');
+    if (!/^[a-zA-Z0-9_-]+$/.test(username)) throw new ValidationError('The username can have letters, numbers, - and _');
+    const setupCode = typeof body.setupCode === 'string' ? body.setupCode.slice(0, 32) : '';
+    return { username, password, ...(setupCode ? { setupCode } : {}) };
   }),
 
   /** POST /api/auth/login — { username, password } */
@@ -114,45 +128,41 @@ export const validators = {
   /** POST /api/auth/password — { currentPassword, newPassword } */
   authPassword: validateBody((body) => {
     const newPassword = requireString(body, 'newPassword', { maxLength: 128, label: 'New password' });
-    if (newPassword.length < 8) throw new ValidationError('New password must be at least 8 characters');
+    if (newPassword.length < 8) throw new ValidationError('The new password needs at least 8 characters');
     return {
       currentPassword: requireString(body, 'currentPassword', { maxLength: 128, label: 'Current password' }),
       newPassword,
     };
   }),
 
-  /** POST /api/apple/signin — { appleId, password } */
+  /** POST /api/apple/signin — { appleId, password }, and { isUnlocked, lock } for the lock that its owner says is over */
   appleSignIn: validateBody((body) => {
-    const appleId = requireString(body, 'appleId', { maxLength: 254, label: 'Apple ID' });
-    if (!isValidEmail(appleId)) throw new ValidationError('Apple ID must be a valid email address');
+    const appleId = requireString(body, 'appleId', { maxLength: 254, label: 'Apple Account' });
+    if (!isValidEmail(appleId)) throw new ValidationError('Enter the email address of your Apple Account');
     return {
       appleId,
       password: requireString(body, 'password', { maxLength: 256, label: 'Password' }),
+      unlocked: body.isUnlocked === true && Number.isSafeInteger(body.lock) ? body.lock as number : null,
     };
   }),
 
-  /** POST /api/apple/2fa — { appleId, password, code } */
+  /** POST /api/apple/2fa — { appleId, password, code, requestId? } */
   apple2FA: validateBody((body) => {
-    const code = requireString(body, 'code', { maxLength: 6, label: '2FA code' });
-    if (!/^\d{6}$/.test(code)) throw new ValidationError('2FA code must be exactly 6 digits');
-    const method = optionalEnum(body, 'method', ['totp', 'sms'] as const);
-    const phoneId = body.phoneId === undefined && body.phoneNumberId === undefined
-      ? undefined
-      : requireNumber(body, body.phoneId !== undefined ? 'phoneId' : 'phoneNumberId', { min: 0, max: 100, label: 'Phone ID' });
+    const code = requireString(body, 'code', { maxLength: 6, label: 'The code from Apple' });
+    if (!/^\d{6}$/.test(code)) throw new ValidationError('The code from Apple has 6 digits');
     return {
       appleId: requireString(body, 'appleId', { maxLength: 254 }),
       password: requireString(body, 'password', { maxLength: 256 }),
       code,
-      method,
-      phoneId,
+      requestId: optionalString(body, 'requestId', { maxLength: 64 }),
     };
   }),
 
-  /** POST /api/apple/accounts/:id/reauth/2fa — { code } */
+  /** POST /api/apple/accounts/:id/reauth/2fa — { code, requestId? } */
   apple2FACode: validateBody((body) => {
-    const code = requireString(body, 'code', { maxLength: 6, label: '2FA code' });
-    if (!/^\d{6}$/.test(code)) throw new ValidationError('2FA code must be exactly 6 digits');
-    return { code };
+    const code = requireString(body, 'code', { maxLength: 6, label: 'The code from Apple' });
+    if (!/^\d{6}$/.test(code)) throw new ValidationError('The code from Apple has 6 digits');
+    return { code, requestId: optionalString(body, 'requestId', { maxLength: 64 }) };
   }),
 
   /** POST /api/apple/2fa/sms — { appleId, phoneNumberId|phoneId } */
@@ -161,8 +171,15 @@ export const validators = {
     return {
       appleId: requireString(body, 'appleId', { maxLength: 254 }),
       phoneId: requireNumber(body, phoneIdField, { min: 0, max: 100, label: 'Phone ID' }),
+      requestId: optionalString(body, 'requestId', { maxLength: 64 }),
     };
   }),
+
+  /** POST /api/apple/2fa/resend — { appleId, requestId? } */
+  appleResend: validateBody((body) => ({
+    appleId: requireString(body, 'appleId', { maxLength: 254 }),
+    requestId: optionalString(body, 'requestId', { maxLength: 64 }),
+  })),
 
   /** POST /api/install — { accountId, ipaId, deviceUdid, includeExtensions? } */
   startInstall: validateBody((body) => {
@@ -172,31 +189,31 @@ export const validators = {
     }
 
     return {
-      accountId: requireString(body, 'accountId', { maxLength: 64, label: 'Account ID' }),
-      ipaId: requireString(body, 'ipaId', { maxLength: 64, label: 'IPA ID' }),
-      deviceUdid: requireString(body, 'deviceUdid', { maxLength: 64, label: 'Device UDID' }),
+      accountId: requireString(body, 'accountId', { maxLength: 64, label: 'An Apple Account' }),
+      ipaId: requireString(body, 'ipaId', { maxLength: 64, label: 'An app file' }),
+      deviceUdid: requireString(body, 'deviceUdid', { maxLength: 64, label: 'A device' }),
       includeExtensions: optionalBoolean(body, 'includeExtensions') ?? false,
       bundleIdStrategy: bundleIdStrategy ?? 'randomized',
       customDisplayName: optionalString(body, 'customDisplayName', { maxLength: 50 }),
     };
   }),
 
-  /** POST /api/install/jobs/:id/2fa — { code } */
+  /** POST /api/install/jobs/:id/cancel — exact rendered receipt version */
+  jobCommand: validateBody((body) => readExpectedJobVersion(body)),
+
+  /** POST /api/install/jobs/:id/2fa — code, requestId? and the exact rendered receipt version */
   jobTwoFA: validateBody((body) => {
-    const code = requireString(body, 'code', { maxLength: 6, label: '2FA code' });
-    if (!/^\d{6}$/.test(code)) throw new ValidationError('2FA code must be exactly 6 digits');
-    return { code };
+    const code = requireString(body, 'code', { maxLength: 6, label: 'The code from Apple' });
+    if (!/^\d{6}$/.test(code)) throw new ValidationError('The code from Apple has 6 digits');
+    return { code, requestId: optionalString(body, 'requestId', { maxLength: 64 }), ...readExpectedJobVersion(body) };
   }),
 
-  /** POST /api/system/scheduler — { enabled?, checkIntervalMs? } */
-  schedulerUpdate: validateBody((body) => {
-    const result: Record<string, unknown> = {};
-    const enabled = optionalBoolean(body, 'enabled');
-    if (enabled !== undefined) result.enabled = enabled;
-    const intervalMs = body.checkIntervalMs;
-    if (intervalMs !== undefined) {
-      result.checkIntervalMs = requireNumber(body, 'checkIntervalMs', { min: 60000, max: 86400000, label: 'Check interval' });
-    }
-    return result;
+  /** POST /api/system/scheduler — { enabled?, checkIntervalMs?, refreshThresholdMs? } */
+  /** POST /api/helper/automatic-renewal — { enabled }. How often SideLink looks is set on the computer. */
+  automaticRenewal: validateBody((body) => {
+    if (typeof body.enabled !== 'boolean' || Object.keys(body).length !== 1) throw new ValidationError('Choose on or off');
+    return { enabled: body.enabled };
   }),
+
+  schedulerUpdate: validateBody((body) => ({ ...requireSchedulerSettings(body) })),
 };

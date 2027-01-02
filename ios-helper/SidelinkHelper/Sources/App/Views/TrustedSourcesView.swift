@@ -5,6 +5,8 @@ struct TrustedSourcesView: View {
     @State private var searchText = ""
     @State private var addingSourceID: String?
 
+    private var state: LoadState { model.loadState(.trustedSources) }
+
     private var filteredSources: [TrustedSourceDTO] {
         model.trustedSources.filter { source in
             guard !searchText.isEmpty else {
@@ -22,37 +24,24 @@ struct TrustedSourcesView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Curated Sources")
+                    Text("Trusted Sources")
                         .font(.title3.bold())
-                    Text("Quickly add established AltStore-compatible feeds without pasting URLs manually.")
+                    Text("Sources SideLink suggests.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
 
-                    HStack(spacing: 10) {
-                        statCard(title: "Available", value: "\(model.trustedSources.count)", tint: .slAccent)
-                        statCard(title: "Filtered", value: "\(filteredSources.count)", tint: .slAccent2)
+                    SidelinkTileRow {
+                        statCard(title: "Available", value: state.number(model.trustedSources.count), tint: .slAccent)
+                        statCard(title: "Shown", value: state.number(filteredSources.count), tint: .slAccent2)
                     }
                 }
                 .sidelinkCard()
 
-                if filteredSources.isEmpty {
-                    VStack(spacing: 12) {
-                        Image(systemName: "square.stack.3d.up.slash")
-                            .font(.system(size: 30))
-                            .foregroundStyle(.secondary)
-                        Text(searchText.isEmpty ? "No trusted sources available" : "No matching trusted sources")
-                            .font(.headline)
-                        Text(searchText.isEmpty
-                             ? "Refresh to load curated feeds from the desktop server or bundled defaults."
-                             : "Try a broader search query.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
+                LoadedList(state: state, isEmpty: model.trustedSources.isEmpty, retry: model.refreshTrustedSources) {
+                    if filteredSources.isEmpty {
+                        NothingHere(icon: "square.stack.3d.up.slash", title: "No Matching Trusted Sources", text: "Search for something else.")
+                            .sidelinkCard()
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 28)
-                    .sidelinkCard()
-                } else {
                     LazyVStack(spacing: 12) {
                         ForEach(filteredSources) { source in
                             VStack(alignment: .leading, spacing: 12) {
@@ -92,6 +81,9 @@ struct TrustedSourcesView: View {
                             .sidelinkCard()
                         }
                     }
+                } empty: {
+                    NothingHere(icon: "square.stack.3d.up.slash", title: "No Trusted Sources", text: "Pull down to look again.")
+                        .sidelinkCard()
                 }
             }
             .padding()

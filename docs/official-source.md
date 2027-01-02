@@ -1,6 +1,6 @@
 # Official Source
 
-Use this page if you want the public SideLink source feed, direct IPA downloads, or a clear explanation of how app assets reach users.
+How to add SideLink's own source, or download its app files directly.
 
 SideLink is an AltStore-compatible source consumer: adding any `{name, identifier, sourceURL, apps[]}` JSON feed (AltStore, SideStore, Feather, Quark, or your own) imports that source into the browse tabs alongside the official feed. Duplicate bundle IDs across sources are collapsed to the highest semver at read time so a newer version in a later-added source doesn't get masked by an older entry.
 
@@ -32,8 +32,9 @@ If you only want a direct file download, use the download links below instead.
 
 | App | What it is | Install path |
 | --- | --- | --- |
-| SideLink Helper | The official iPhone companion for pairing, browsing feeds, installs, 2FA, and refresh monitoring | Add the source or download the IPA directly |
-| Cortex | A local-first iPhone app for on-device LLM conversations, voice dictation, image-aware prompts, and offline model workflows | Add the source or download the IPA directly |
+| SideLink Helper | SideLink's iPhone app: see what is due, and start installs and renewals | Add the source or download the app file |
+| Contrail | Finds flights in your calendar and follows them | Add the source or download the app file |
+| Cortex | A local-first iPhone app for on-device LLM conversations, voice dictation, image-aware prompts, and offline model workflows | Add the source or download the app file |
 
 ## Direct Download Links
 
@@ -42,6 +43,7 @@ These URLs always target the latest tagged release assets.
 | Asset | Direct URL |
 | --- | --- |
 | SideLink Helper | `https://github.com/gabrielvuksani/sidelink/releases/latest/download/SidelinkHelper.ipa` |
+| Contrail | `https://github.com/gabrielvuksani/sidelink/releases/latest/download/Contrail.ipa` |
 | Cortex | `https://github.com/gabrielvuksani/sidelink/releases/latest/download/Cortex.ipa` |
 
 ## Cortex Listing
@@ -75,6 +77,8 @@ Source publishing flow:
 6. The source manifest points users at those `latest/download/...ipa` assets.
 
 That means the source manifest, docs page, and release assets stay aligned if the repo contents are correct before tagging.
+
+The iPhone app of SideLink is the exception. GitHub builds it during the release, so its entry changes after the release. The [release sequence](/cli-reference#recommended-release-sequence) has the steps.
 
 ## Where The Manifest Lives
 

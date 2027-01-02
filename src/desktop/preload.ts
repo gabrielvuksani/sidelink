@@ -7,9 +7,10 @@
 
 import { contextBridge, ipcRenderer } from 'electron';
 import { IPC } from './ipc-channels';
+import type { DashboardRecoveryRequest, DashboardRecoveryResult } from './dashboard-recovery';
+import type { DeepLink } from './deep-links';
 import type {
   UpdaterEvent,
-  DialogOpenFileOptions,
   DialogSaveFileOptions,
   DialogMessageOptions,
 } from './ipc-channels';
@@ -25,7 +26,9 @@ const electronAPI = {
   markRendererReady: (): void => ipcRenderer.send(IPC.APP_RENDERER_READY),
   quit: (): void => ipcRenderer.send(IPC.APP_QUIT),
   relaunch: (): void => ipcRenderer.send(IPC.APP_RELAUNCH),
-  resetFresh: (): Promise<void> => ipcRenderer.invoke(IPC.APP_RESET_FRESH),
+  resetFresh: (): Promise<boolean> => ipcRenderer.invoke(IPC.APP_RESET_FRESH),
+  recoverDashboardAccess: (request: DashboardRecoveryRequest): Promise<DashboardRecoveryResult> =>
+    ipcRenderer.invoke(IPC.APP_RECOVER_DASHBOARD, request),
 
   // ── Window controls ───────────────────────────────────────────────
   minimize: (): void => ipcRenderer.send(IPC.WIN_MINIMIZE),
@@ -47,8 +50,6 @@ const electronAPI = {
   },
 
   // ── Native dialogs ────────────────────────────────────────────────
-  openFile: (opts?: DialogOpenFileOptions): Promise<string[] | null> =>
-    ipcRenderer.invoke(IPC.DIALOG_OPEN_FILE, opts),
   saveFile: (opts?: DialogSaveFileOptions): Promise<string | null> =>
     ipcRenderer.invoke(IPC.DIALOG_SAVE_FILE, opts),
   showMessage: (opts: DialogMessageOptions): Promise<number> =>
@@ -72,10 +73,13 @@ const electronAPI = {
   },
 
   // ── Deep link navigation (main → renderer) ─────────────────────────
-  onDeepLink: (cb: (data: { action: string; params: Record<string, string> }) => void): (() => void) => {
-    const handler = (_: unknown, data: { action: string; params: Record<string, string> }) => cb(data);
-    ipcRenderer.on(IPC.DEEP_LINK, handler);
-    return () => ipcRenderer.removeListener(IPC.DEEP_LINK, handler);
+  // The links wait in the main process until somebody listens here, which nobody does while signed out.
+  onDeepLink: (cb: (data: DeepLink) => void): (() => void) => {
+    const takeAll = async () => {
+      for (const link of await ipcRenderer.invoke(IPC.DEEP_LINK_TAKE) as DeepLink[]) cb(link);
+    };
+    ipcRenderer.on(IPC.DEEP_LINK, takeAll);
+    return () => ipcRenderer.removeListener(IPC.DEEP_LINK, takeAll);
   },
 
   /** True when running inside Electron (renderer can check this) */

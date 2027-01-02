@@ -31,7 +31,7 @@ export default defineConfig({
         items: [
           { text: 'Getting Started', link: '/getting-started' },
           { text: 'Desktop App', link: '/desktop-app' },
-          { text: 'iOS Helper', link: '/ios-helper' },
+          { text: 'iPhone App', link: '/ios-helper' },
           { text: 'Configuration', link: '/configuration' },
           { text: 'Official Source', link: '/official-source' },
         ],
@@ -70,7 +70,7 @@ export default defineConfig({
     },
     footer: {
       message: 'Local-first sideloading docs for desktop, source, and helper workflows.',
-      copyright: 'MIT Licensed',
+      copyright: 'Apache-2.0 License',
     },
   },
 });

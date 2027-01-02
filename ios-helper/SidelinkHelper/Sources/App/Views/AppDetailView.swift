@@ -6,9 +6,8 @@ struct AppDetailView: View {
     @State private var showFullDescription = false
     @Environment(\.colorScheme) private var colorScheme
 
-    /// Check if this IPA is already installed
     private var isInstalled: Bool {
-        model.installedApps.contains { $0.bundleId == ipa.bundleId || $0.originalBundleId == ipa.bundleId }
+        model.isOnSelectedDevice(bundleId: ipa.bundleId)
     }
 
     private var installButtonLabel: String {
@@ -43,9 +42,9 @@ struct AppDetailView: View {
                     if let desc = matchingSourceApp?.localizedDescription, !desc.isEmpty {
                         VStack(alignment: .leading, spacing: 14) {
                             SidelinkSectionIntro(
-                                eyebrow: "Overview",
-                                title: "About this build",
-                                subtitle: "This is the library copy you can install, reinstall, and audit before signing."
+                                eyebrow: "Library",
+                                title: "About This App File",
+                                subtitle: "It is saved on your computer, ready to install."
                             )
 
                             Text(desc)
@@ -67,15 +66,15 @@ struct AppDetailView: View {
                     if let screenshots = matchingSourceApp?.screenshots?.iphone, !screenshots.isEmpty {
                         VStack(alignment: .leading, spacing: 14) {
                             SidelinkSectionIntro(
-                                eyebrow: "Preview",
+                                eyebrow: "Pictures",
                                 title: "Screenshots",
-                                subtitle: "Reference captures from the source listing for this app."
+                                subtitle: "From the source of this app."
                             )
 
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 12) {
                                     ForEach(screenshots) { screenshot in
-                                        AsyncImage(url: URL(string: screenshot.imageURL)) { phase in
+                                        SourceImage(url: screenshot.imageURL) { phase in
                                             switch phase {
                                             case .success(let image):
                                                 image.resizable().aspectRatio(contentMode: .fit)
@@ -98,8 +97,8 @@ struct AppDetailView: View {
                         VStack(alignment: .leading, spacing: 14) {
                             SidelinkSectionIntro(
                                 eyebrow: "History",
-                                title: "Version timeline",
-                                subtitle: "Recent release notes from the source feed, grouped in readable cards."
+                                title: "Versions",
+                                subtitle: "What the source says is new in each one."
                             )
 
                             VStack(spacing: 12) {
@@ -117,7 +116,7 @@ struct AppDetailView: View {
                                             }
                                             Spacer()
                                             if let minOS = version.minOSVersion, !minOS.isEmpty {
-                                                PillBadge(text: "Min iOS \(minOS)", color: .slMuted, small: true)
+                                                PillBadge(text: "Needs iOS \(minOS)", color: .slMuted, small: true)
                                             }
                                             if let size = version.size, size > 0 {
                                                 PillBadge(text: formatFileSize(size), color: .slAccent2, small: true)
@@ -140,9 +139,9 @@ struct AppDetailView: View {
 
                     VStack(alignment: .leading, spacing: 14) {
                         SidelinkSectionIntro(
-                            eyebrow: "Package",
-                            title: "Build details",
-                            subtitle: "The bundle metadata SideLink will use while installing this IPA."
+                            eyebrow: "Details",
+                            title: "App File",
+                            subtitle: "What this file says about itself."
                         )
 
                         VStack(spacing: 10) {
@@ -152,7 +151,7 @@ struct AppDetailView: View {
                                 DetailRow(label: "Build", value: build, icon: "hammer")
                             }
                             if let minOS = ipa.minOsVersion, !minOS.isEmpty {
-                                DetailRow(label: "Minimum iOS", value: minOS, icon: "iphone")
+                                DetailRow(label: "Needs iOS", value: minOS, icon: "iphone")
                             }
                             if let exts = ipa.extensions, !exts.isEmpty {
                                 DetailRow(label: "Extensions", value: "\(exts.count)", icon: "puzzlepiece.extension")
@@ -165,9 +164,9 @@ struct AppDetailView: View {
                     if let exts = ipa.extensions, !exts.isEmpty {
                         VStack(alignment: .leading, spacing: 14) {
                             SidelinkSectionIntro(
-                                eyebrow: "Extension Targets",
-                                title: "Embedded extensions",
-                                subtitle: "Extra extension bundles packaged inside this IPA."
+                                eyebrow: "Extensions",
+                                title: "Parts of This App",
+                                subtitle: "Each one can need its own App ID."
                             )
 
                             VStack(spacing: 10) {
@@ -195,9 +194,9 @@ struct AppDetailView: View {
                     if let entitlements = ipa.entitlements, !entitlements.isEmpty {
                         VStack(alignment: .leading, spacing: 14) {
                             SidelinkSectionIntro(
-                                eyebrow: "Security",
-                                title: "Entitlements",
-                                subtitle: "Capabilities declared inside the IPA payload."
+                                eyebrow: "Access",
+                                title: "What the App Asks For",
+                                subtitle: "As written in the app file."
                             )
 
                             VStack(spacing: 10) {
@@ -224,9 +223,9 @@ struct AppDetailView: View {
                        (!(perms.entitlements?.isEmpty ?? true) || !(perms.privacy?.isEmpty ?? true)) {
                         VStack(alignment: .leading, spacing: 14) {
                             SidelinkSectionIntro(
-                                eyebrow: "Source Review",
-                                title: "Permissions summary",
-                                subtitle: "What the source feed says this app expects at runtime."
+                                eyebrow: "Source",
+                                title: "What the App May Ask You",
+                                subtitle: "As written in the source."
                             )
 
                             if let ents = perms.entitlements, !ents.isEmpty {
@@ -266,8 +265,8 @@ struct AppDetailView: View {
                         VStack(alignment: .leading, spacing: 14) {
                             SidelinkSectionIntro(
                                 eyebrow: "Warnings",
-                                title: "Things to review",
-                                subtitle: "Signals detected while reading this IPA before install."
+                                title: "Look at This First",
+                                subtitle: "SideLink found this in the app file."
                             )
 
                             VStack(spacing: 10) {
@@ -292,30 +291,10 @@ struct AppDetailView: View {
         }
         .safeAreaInset(edge: .bottom) {
             VStack(spacing: 6) {
-                if model.isAtFreeSlotLimit && !isInstalled {
-                    Label(
-                        "Slot limit reached (\(model.activeAppSlotUsage)/\(model.maxActiveAppSlots))",
-                        systemImage: "exclamationmark.triangle.fill"
-                    )
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                }
-                if let readiness = model.installReadinessMessage {
-                    Label(readiness, systemImage: "info.circle")
-                        .font(.caption2)
-                        .foregroundStyle(Color.slWarning)
-                } else {
-                    Text(model.primarySigningSummary)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
+                InstallNotice(model: model, bundleId: ipa.bundleId)
                 Button {
                     Task {
-                        await model.startInstall(
-                            ipaId: ipa.id,
-                            appName: ipa.bundleName,
-                            subtitle: "Installing from your library"
-                        )
+                        await model.startInstall(of: ipa)
                     }
                 } label: {
                     Label(installButtonLabel, systemImage: isInstalled ? "arrow.clockwise" : "arrow.down.app.fill")
@@ -323,14 +302,13 @@ struct AppDetailView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.slAccent)
+                .sidelinkProminentButton()
                 .disabled(!model.canStartInstall)
-                .accessibilityLabel(isInstalled ? "Reinstall app" : "Install app")
+                .accessibilityLabel(isInstalled ? "Reinstall App" : "Install App")
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
-            .background(colorScheme == .dark ? Color.black.opacity(0.88) : Color.white.opacity(0.82))
+            .background(.bar)
         }
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -340,18 +318,6 @@ struct AppDetailView: View {
         model.sourceCatalogs
             .flatMap { $0.manifest.apps }
             .first { $0.bundleIdentifier == ipa.bundleId }
-    }
-
-    private func infoCell(_ label: String, _ value: String) -> some View {
-        VStack(spacing: 2) {
-            Text(label)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.subheadline.bold())
-                .multilineTextAlignment(.center)
-        }
-        .frame(maxWidth: .infinity)
     }
 
     private var heroCard: some View {
@@ -376,13 +342,13 @@ struct AppDetailView: View {
                 Spacer(minLength: 0)
             }
 
-            HStack(spacing: 12) {
+            SidelinkTileRow {
                 SidelinkMetricTile(label: "Version", value: ipa.bundleShortVersion)
                 if let size = ipa.fileSize, size > 0 {
                     SidelinkMetricTile(label: "Size", value: formatFileSize(size), tint: .slAccent2)
                 }
                 if let minOS = ipa.minOsVersion, !minOS.isEmpty {
-                    SidelinkMetricTile(label: "Min iOS", value: minOS, tint: .slWarning)
+                    SidelinkMetricTile(label: "Needs iOS", value: minOS, tint: .slWarning)
                 }
             }
         }
@@ -423,10 +389,10 @@ struct AppDetailView: View {
 
     private func describeEntitlement(_ value: Any?) -> String {
         switch value {
-        case let b as Bool: return b ? "true" : "false"
+        case let b as Bool: return b ? "Yes" : "No"
         case let s as String: return s
-        case let a as [Any]: return "[\(a.count) items]"
-        case let d as [String: Any]: return "{\(d.count) keys}"
+        case let a as [Any]: return a.count == 1 ? "1 entry" : "\(a.count) entries"
+        case let d as [String: Any]: return d.count == 1 ? "1 entry" : "\(d.count) entries"
         case let n as NSNumber: return n.stringValue
         default: return "–"
         }

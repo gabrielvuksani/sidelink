@@ -1,30 +1,32 @@
 @import "tailwindcss";
+@import "./styles/flightdeck.css";
+@import "./styles/operations.css";
 
 :root {
-  --sl-bg: #081019;
-  --sl-bg-soft: #0d1721;
-  --sl-surface: rgba(13, 23, 33, 0.9);
-  --sl-surface-soft: rgba(20, 33, 45, 0.88);
-  --sl-surface-raised: rgba(29, 46, 62, 0.95);
-  --sl-border: rgba(154, 179, 197, 0.16);
-  --sl-border-hover: rgba(190, 213, 228, 0.32);
-  --sl-text: #eaf3f8;
-  --sl-muted: #8ba2b4;
-  --sl-accent: #2dd4bf;
-  --sl-accent-hover: #5eead4;
-  --sl-accent-2: #fb923c;
-  --sl-danger: #f87171;
-  --sl-warning: #fbbf24;
-  --sl-success: #4ade80;
-  --sl-info: #38bdf8;
-  --sl-shadow: 0 30px 80px rgba(2, 10, 18, 0.45);
-  --sl-glow: 0 0 60px rgba(45, 212, 191, 0.1);
-  --sl-radius-xs: 8px;
-  --sl-radius: 18px;
-  --sl-radius-sm: 10px;
-  --sl-radius-md: 12px;
-  --sl-radius-lg: 24px;
-  --sl-radius-xl: 30px;
+  --sl-bg: #090b0e;
+  --sl-bg-soft: #0d1014;
+  --sl-surface: #11151a;
+  --sl-surface-soft: #171c22;
+  --sl-surface-raised: #1c232a;
+  --sl-border: rgba(224, 235, 233, 0.1);
+  --sl-border-hover: rgba(224, 235, 233, 0.22);
+  --sl-text: #f0f4f2;
+  --sl-muted: #8f9a9a;
+  --sl-accent: #48d8c6;
+  --sl-accent-hover: #72e4d6;
+  --sl-accent-2: #48d8c6;
+  --sl-danger: #ff747c;
+  --sl-warning: #f4bd62;
+  --sl-success: #55d692;
+  --sl-info: #70b7df;
+  --sl-shadow: 0 20px 52px rgba(0, 0, 0, 0.28);
+  --sl-glow: 0 0 0 1px rgba(72, 216, 198, 0.18);
+  --sl-radius-xs: 6px;
+  --sl-radius: 12px;
+  --sl-radius-sm: 8px;
+  --sl-radius-md: 10px;
+  --sl-radius-lg: 14px;
+  --sl-radius-xl: 18px;
   --sl-transition: 0.15s ease;
   --sl-focus-ring: 0 0 0 3px rgba(45, 212, 191, 0.25);
 }
@@ -36,11 +38,8 @@ body,
 }
 
 body {
-  font-family: 'Avenir Next', 'SF Pro Display', 'Inter', 'Segoe UI Variable', system-ui, sans-serif;
-  background:
-    radial-gradient(circle at top left, rgba(45, 212, 191, 0.18), transparent 32%),
-    radial-gradient(circle at top right, rgba(251, 146, 60, 0.12), transparent 28%),
-    linear-gradient(180deg, #0b131d 0%, #081019 100%);
+  font-family: 'Inter', 'SF Pro Text', 'Segoe UI Variable', system-ui, sans-serif;
+  background: var(--sl-bg);
   color: var(--sl-text);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -94,18 +93,6 @@ pre,
   0%, 100% { transform: translateY(0); }
   50%      { transform: translateY(-4px); }
 }
-@keyframes readiness-spin {
-  from { transform: translate(-50%, -50%) rotate(0deg); }
-  to { transform: translate(-50%, -50%) rotate(360deg); }
-}
-@keyframes readiness-pulse {
-  0%, 100% { transform: scale(1); opacity: 0.82; }
-  50% { transform: scale(1.08); opacity: 1; }
-}
-@keyframes readiness-orbit {
-  from { transform: rotate(0deg) translateX(34px) rotate(0deg); }
-  to { transform: rotate(360deg) translateX(34px) rotate(-360deg); }
-}
 
 .animate-slideInRight   { animation: slideInRight 0.3s ease-out both; }
 .animate-slideInLeft    { animation: slideInLeft 0.3s ease-out both; }
@@ -119,71 +106,6 @@ pre,
 .animate-pulse-ring     { animation: pulse-ring 1.5s ease-out infinite; }
 .animate-float          { animation: float 3s ease-in-out infinite; }
 
-.sl-readiness-loader {
-  position: relative;
-  width: 88px;
-  height: 88px;
-  flex: 0 0 auto;
-}
-
-.sl-readiness-loader-ring,
-.sl-readiness-loader-core,
-.sl-readiness-loader-orbit {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-}
-
-.sl-readiness-loader-ring {
-  border-radius: 999px;
-  transform: translate(-50%, -50%);
-}
-
-.sl-readiness-loader-ring-primary {
-  width: 88px;
-  height: 88px;
-  border: 1px solid rgba(125, 211, 252, 0.25);
-  box-shadow: 0 0 40px rgba(34, 211, 238, 0.15);
-}
-
-.sl-readiness-loader-ring-secondary {
-  width: 58px;
-  height: 58px;
-  border: 1px solid rgba(251, 191, 36, 0.24);
-  animation: readiness-spin 4s linear infinite;
-}
-
-.sl-readiness-loader-core {
-  width: 20px;
-  height: 20px;
-  border-radius: 999px;
-  transform: translate(-50%, -50%);
-  background: radial-gradient(circle, rgba(167, 243, 208, 1) 0%, rgba(45, 212, 191, 0.92) 55%, rgba(45, 212, 191, 0.16) 100%);
-  box-shadow: 0 0 34px rgba(45, 212, 191, 0.35);
-  animation: readiness-pulse 2.2s ease-in-out infinite;
-}
-
-.sl-readiness-loader-orbit {
-  width: 10px;
-  height: 10px;
-  margin-left: -5px;
-  margin-top: -5px;
-  border-radius: 999px;
-  animation: readiness-orbit 2.5s linear infinite;
-}
-
-.sl-readiness-loader-orbit-cyan {
-  background: #67e8f9;
-  box-shadow: 0 0 18px rgba(103, 232, 249, 0.8);
-}
-
-.sl-readiness-loader-orbit-amber {
-  background: #fbbf24;
-  box-shadow: 0 0 18px rgba(251, 191, 36, 0.7);
-  animation-duration: 3.4s;
-  animation-direction: reverse;
-}
-
 /* Staggered children — use on parent container */
 .stagger-children > *:nth-child(1) { animation-delay: 0ms; }
 .stagger-children > *:nth-child(2) { animation-delay: 50ms; }
@@ -196,11 +118,10 @@ pre,
 
 /* ── Card surface styling ───────────────────────────────────────────── */
 .sl-card {
-  background: linear-gradient(180deg, rgba(20, 33, 45, 0.92), rgba(12, 22, 31, 0.92));
+  background: var(--sl-surface);
   border: 1px solid var(--sl-border);
   border-radius: var(--sl-radius);
   box-shadow: var(--sl-shadow);
-  backdrop-filter: blur(18px);
   transition: border-color 0.15s, box-shadow 0.15s, transform 0.15s;
 }
 .sl-card:hover {
@@ -212,15 +133,24 @@ pre,
   transform: translateY(-1px);
 }
 .sl-card-soft {
-  background: linear-gradient(180deg, rgba(22, 36, 49, 0.94), rgba(14, 24, 34, 0.94));
+  background: var(--sl-surface-soft);
   border: 1px solid var(--sl-border);
   border-radius: var(--sl-radius);
 }
 
+/* A <dialog>. The first lines take away what browsers give one. */
 .sl-modal-overlay {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border: 0;
+  background: none;
+  color: var(--sl-text);
+  outline: none;
   position: fixed;
   inset: 0;
-  z-index: 90;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -238,17 +168,47 @@ pre,
   backdrop-filter: blur(18px);
 }
 
-.sl-modal-overlay > * {
-  position: relative;
-  z-index: 1;
+.sl-modal-overlay::backdrop {
+  background: none;
+}
+
+.sl-modal-overlay:not([open]) {
+  display: none;
 }
 
 .sl-modal-frame {
+  position: relative;
+  z-index: 1;
   display: flex;
   min-height: 100%;
   width: 100%;
   align-items: center;
   justify-content: center;
+}
+
+/* Commands, near the top */
+.sl-modal-overlay-top::before {
+  background: rgba(0, 0, 0, 0.6);
+  backdrop-filter: blur(4px);
+}
+
+.sl-modal-overlay-top .sl-modal-frame {
+  align-items: flex-start;
+  padding-top: min(20vh, 160px);
+}
+
+/* The menu on narrow screens, at the lower edge */
+.sl-modal-overlay-bottom {
+  padding: 0;
+}
+
+.sl-modal-overlay-bottom::before {
+  background: rgba(0, 0, 0, 0.62);
+  backdrop-filter: none;
+}
+
+.sl-modal-overlay-bottom .sl-modal-frame {
+  align-items: flex-end;
 }
 
 .sl-modal-panel {
@@ -316,33 +276,14 @@ pre,
   gap: 1.5rem;
 }
 
-.dashboard-widget {
-  position: relative;
-  overflow: hidden;
-  border-radius: var(--sl-radius-lg);
-}
-
-.dashboard-widget-stat {
-  min-height: 172px;
-}
-
-.dashboard-widget-featured {
-  min-height: 220px;
-}
-
-.dashboard-widget-wide {
-  min-height: 184px;
-}
-
 .sl-page-hero {
   position: relative;
   overflow: hidden;
   border: 1px solid rgba(189, 225, 220, 0.18);
   border-radius: var(--sl-radius-xl);
   background:
-    radial-gradient(circle at top left, rgba(45, 212, 191, 0.22), transparent 28%),
-    radial-gradient(circle at bottom right, rgba(251, 146, 60, 0.16), transparent 26%),
-    linear-gradient(180deg, rgba(18, 30, 40, 0.96), rgba(7, 13, 20, 0.98));
+    radial-gradient(circle at top left, rgba(72, 216, 198, 0.13), transparent 32%),
+    linear-gradient(180deg, var(--sl-surface-soft), var(--sl-surface));
   box-shadow: var(--sl-shadow);
 }
 
@@ -415,18 +356,22 @@ pre,
 
 /* ── Button styling ─────────────────────────────────────────────────── */
 .sl-btn-primary {
-  background: linear-gradient(135deg, var(--sl-accent), #14b8a6);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  background: var(--sl-accent);
   color: var(--sl-bg);
   font-weight: 600;
   font-size: 13px;
   padding: 10px 18px;
   border-radius: var(--sl-radius-md);
   transition: background 0.15s, transform 0.1s, box-shadow 0.15s;
-  box-shadow: 0 16px 30px rgba(20, 184, 166, 0.2);
+  box-shadow: 0 10px 24px rgba(72, 216, 198, 0.13);
 }
 .sl-btn-primary:hover {
-  background: linear-gradient(135deg, var(--sl-accent-hover), var(--sl-accent));
-  box-shadow: 0 18px 34px rgba(20, 184, 166, 0.28);
+  background: var(--sl-accent-hover);
+  box-shadow: 0 12px 28px rgba(72, 216, 198, 0.2);
 }
 .sl-btn-primary:active {
   transform: scale(0.97);
@@ -437,18 +382,20 @@ pre,
 }
 
 .sl-btn-secondary {
-  background: linear-gradient(135deg, var(--sl-accent-2), #ea580c);
-  color: var(--sl-bg);
+  background: var(--sl-surface-raised);
+  color: var(--sl-text);
   font-weight: 600;
   font-size: 13px;
   padding: 10px 18px;
   border-radius: var(--sl-radius-md);
   transition: background 0.15s, transform 0.1s, box-shadow 0.15s;
-  box-shadow: 0 16px 30px rgba(234, 88, 12, 0.15);
+  border: 1px solid var(--sl-border);
+  box-shadow: none;
 }
 .sl-btn-secondary:hover {
-  background: linear-gradient(135deg, #fdba74, var(--sl-accent-2));
-  box-shadow: 0 18px 34px rgba(234, 88, 12, 0.22);
+  background: color-mix(in oklab, var(--sl-surface-raised) 82%, var(--sl-accent));
+  border-color: var(--sl-border-hover);
+  box-shadow: none;
 }
 .sl-btn-secondary:active {
   transform: scale(0.97);
@@ -459,6 +406,9 @@ pre,
 }
 
 .sl-btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
   background: rgba(8, 16, 25, 0.36);
   color: var(--sl-muted);
   font-weight: 500;
@@ -552,13 +502,12 @@ pre,
 
 /* ── Focus-visible ring for accessibility ─────────────────────────── */
 :focus-visible {
-  outline: none;
-  box-shadow: var(--sl-focus-ring);
+  outline: 2px solid var(--sl-accent);
+  outline-offset: 1px;
 }
 
-button:focus-visible,
-a:focus-visible,
-input:focus-visible,
+/* A field shows it with its border as well. */
+input:not([type='checkbox'], [type='radio']):focus-visible,
 select:focus-visible,
 textarea:focus-visible {
   outline: none;
@@ -583,35 +532,6 @@ textarea:focus-visible {
 
   .sl-hero-metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 767px) {
-  .dashboard-widget-shell {
-    gap: 0.9rem;
-  }
-
-  .dashboard-widget-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .dashboard-widget-stat {
-    min-height: 148px;
-  }
-
-  .dashboard-widget-featured,
-  .dashboard-widget-wide {
-    min-height: auto;
-  }
-}
-
-@media (max-width: 430px) {
-  .dashboard-widget-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .dashboard-widget-stat {
-    min-height: 136px;
   }
 }
 
@@ -642,7 +562,7 @@ textarea:focus-visible {
 
 .sl-tab-bar > button[data-active="true"] {
   background: var(--sl-accent);
-  color: var(--sl-text);
+  color: var(--sl-bg);
   box-shadow: 0 2px 8px rgba(45, 212, 191, 0.2);
 }
 
@@ -761,6 +681,12 @@ textarea:focus-visible {
   opacity: 1;
 }
 
+/* ── What a row offers ──────────────────────────────────────────── */
+/* It stays out of the way until the mouse is over the row. Where nothing can hover, and for the keyboard, it is there. */
+@media (hover: hover) and (min-width: 40rem) {
+  .group:not(:hover, :focus-within) .sl-hover-action { opacity: 0; }
+}
+
 /* ── Badge / tag ─────────────────────────────────────────────────── */
 .sl-badge {
   display: inline-flex;
@@ -771,6 +697,8 @@ textarea:focus-visible {
   font-size: 11px;
   font-weight: 600;
   line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .sl-badge-success { background: color-mix(in oklab, var(--sl-success) 12%, transparent); color: var(--sl-success); border: 1px solid color-mix(in oklab, var(--sl-success) 20%, transparent); }
 .sl-badge-warning { background: color-mix(in oklab, var(--sl-warning) 12%, transparent); color: var(--sl-warning); border: 1px solid color-mix(in oklab, var(--sl-warning) 20%, transparent); }
@@ -850,29 +778,4 @@ textarea:focus-visible {
 }
 .sl-dropzone-active {
   box-shadow: 0 0 0 4px rgba(45, 212, 191, 0.1);
-}
-
-/* ── Stepper / pipeline progress ─────────────────────────────────── */
-.sl-stepper {
-  display: flex;
-  align-items: center;
-  gap: 0;
-}
-.sl-stepper-step {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 12px;
-  font-size: 12px;
-  font-weight: 500;
-  position: relative;
-}
-.sl-stepper-connector {
-  flex: 1;
-  height: 2px;
-  background: var(--sl-border);
-  min-width: 16px;
-}
-.sl-stepper-connector-active {
-  background: var(--sl-accent);
 }

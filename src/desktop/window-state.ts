@@ -105,4 +105,5 @@ export function trackWindowState(win: BrowserWindow): void {
     clearTimeout(saveTimeout);
     saveWindowState(win);
   });
+  win.on('closed', () => clearTimeout(saveTimeout));
 }

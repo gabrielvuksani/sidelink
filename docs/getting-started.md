@@ -6,17 +6,17 @@ Use this page if you want the shortest reliable path from install to a real Side
 
 - New users who want to run SideLink locally
 - Operators who want the fastest verified setup path
-- Anyone who needs to understand the order: admin bootstrap, Apple ID, device, IPA or source, then install
+- Anyone who needs to understand the order: SideLink login, Apple Account, device, app file or source, then install
 
 ## What You Need
 
 | Requirement | Why it matters |
 | --- | --- |
-| Node.js 20+ | Builds the server, desktop shell, web client, and docs |
-| Python 3.10+ | Powers helper scripts, Apple tooling, and device commands |
-| macOS 11+ | Gives you the most complete real-device and local helper build path |
-| Apple ID | Required for real signing and provisioning |
-| iPhone or iPad | Required for real installs and helper pairing |
+| Node.js 22 (22.12 or later) | Builds the server, desktop shell, web client, and docs |
+| Python 3.11 to 3.14 | Runs the programs that talk to Apple and to your devices |
+| macOS 12+ | The best tested, and needed to build the iPhone app |
+| Apple Account | SideLink signs your apps with it |
+| iPhone or iPad | Your apps go on it, and the iPhone app too |
 
 ## Fastest Local Start
 
@@ -29,9 +29,10 @@ npm run desktop:easy
 
 Use `npm run desktop:easy` if you want the closest thing to the real product loop.
 
-If you only want the backend and browser UI:
+If you only want SideLink in your browser, build the page once first:
 
 ```bash
+npm run build
 npm run dev
 ```
 
@@ -39,14 +40,14 @@ Then open `http://localhost:4010`.
 
 ## First-Run Checklist
 
-1. Create the local admin account.
-2. Add and verify an Apple ID.
-3. Connect a device or refresh device discovery.
-4. Upload an IPA or add a source feed.
-5. Start the install from Overview, Apps, Sources, or the helper.
+1. Create your SideLink login, on the computer SideLink runs on. No screen there? Open the page from another computer and use the setup code from the terminal.
+2. Sign in with your Apple Account.
+3. Connect your iPhone or iPad.
+4. Add an app file or a source.
+5. Start the install from Library, Sources, or the iPhone app.
 
 ::: tip No default login
-SideLink does not ship seeded admin credentials. The first run creates the admin account directly in the setup flow.
+SideLink comes without a login. You create it the first time you open SideLink.
 :::
 
 ## The First Product Loop
@@ -54,40 +55,48 @@ SideLink does not ship seeded admin credentials. The first run creates the admin
 If you want the shortest path to proving the stack works, use this exact order:
 
 1. Launch SideLink.
-2. Finish admin setup.
-3. Open Apple ID settings and sign in.
-4. Go to Devices and refresh until your iPhone appears.
-5. Upload one IPA or add the official source.
+2. Create your SideLink login.
+3. Open Apple Account and sign in.
+4. Open Devices and wait until your iPhone appears.
+5. Add one app file or the official source.
 6. Start an install.
-7. If Apple requests verification, finish 2FA in the install flow or the helper.
+7. If Apple asks for a code, enter it in SideLink on your computer.
+
+## Coming From An Older Version
+
+SideLink cannot renew an app that an older version installed until you review it once. The first screen says how many apps are waiting and when the first one stops working.
+
+1. Choose **Review settings** there, or open Apps.
+2. Check the app, device and Apple Account, choose whether to keep the app's extensions, and confirm.
+
+SideLink then installs the app again over the copy on your device and renews it by itself from there, unless you turn automatic renewal off. If an app is due for renewal and still waiting, SideLink sends the same alert it sends for a failed renewal. That is two days before its end, unless you changed it.
 
 ## Add The Official Source
 
-If you want SideLink apps to show up as a source instead of importing IPAs manually, use the public feed:
+If you want SideLink apps to show up as a source instead of adding app files yourself, use the public feed:
 
 `https://raw.githubusercontent.com/gabrielvuksani/sidelink/main/docs/source/source.json`
 
 That feed currently includes:
 
-- SideLink Helper
+- SideLink Helper, the iPhone app
+- Contrail
 - Cortex
 
 Full instructions live on [official-source](/official-source).
 
-## Pair The iPhone Helper
+## Pair Your iPhone
 
-The iPhone helper is optional, but it is the fastest way to follow installs, submit 2FA, and check refresh state away from the desktop.
+The iPhone app is optional. With it you follow installs, see what is due and enter Apple's codes when you are away from your computer.
 
 Current pairing flow:
 
-1. Open the desktop helper pairing card.
-2. Copy the 6-digit code.
-3. Open the helper on iPhone.
-4. Grant the requested permissions.
-5. Enter the code manually.
-6. Use QR only if camera handoff is faster.
+1. In SideLink on your computer, choose **Pair iPhone**.
+2. Open SideLink on your iPhone.
+3. Allow what it asks for.
+4. Enter the 6 digits, or scan the QR code.
 
-Full helper guidance lives on [ios-helper](/ios-helper).
+More about the iPhone app is on [ios-helper](/ios-helper).
 
 ## Validate Your Setup
 
@@ -110,16 +119,16 @@ npm run verify
 
 | Command | When to use it |
 | --- | --- |
-| `npm run desktop:easy` | Fastest local desktop launch |
-| `npm run dev` | Run the server and browser UI without Electron |
+| `npm run desktop:easy` | Open the desktop app |
+| `npm run dev` | Run SideLink in your browser, without the desktop app |
 | `npm run verify` | Validate the full repo before release or major changes |
-| `npm run source:generate` | Regenerate the official source feed after adding IPAs |
-| `npm run helper:export` | Export the iPhone helper IPA on macOS |
+| `npm run source:generate` | Regenerate the official source feed after adding app files |
+| `npm run helper:export` | Export the iPhone app on a Mac |
 
 ## Where To Go Next
 
 - Want the desktop workflow: [desktop-app](/desktop-app)
-- Want the helper workflow: [ios-helper](/ios-helper)
+- The iPhone app: [ios-helper](/ios-helper)
 - Want the public source and download links: [official-source](/official-source)
 - Need runtime and env settings: [configuration](/configuration)
 - Need recovery steps: [troubleshooting](/troubleshooting)

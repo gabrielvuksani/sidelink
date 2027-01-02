@@ -2,24 +2,13 @@
 // Dependency injection container. All services and their dependencies
 // are wired here, making the entire system testable and manageable.
 //
-// Supports two bootstrap modes:
-//  • createAppContext()      — sync, uses legacy encryption (backward-compat)
-//  • createAppContextAsync() — async, uses OS keychain encryption (preferred)
+// Every start goes through createAppContextAsync(). It gets the key from
+// keychain.ts, which checks it against the saved data. No key can be passed in.
 
 import path from 'node:path';
 import { Database } from './state/database';
-import {
-  createEncryptionProvider,
-  deriveEncryptionKey,
-  createKeychainEncryptionProvider,
-  initKeychain,
-} from './utils/crypto';
-import {
-  getDefaultDataDir,
-  getDefaultUploadDir,
-  getDefaultDbPath,
-  ensureDir,
-} from './utils/paths';
+import { createKeychainEncryptionProvider, initKeychain } from './utils/crypto';
+import { getDefaultDataDir, getDefaultUploadDir, ensurePrivateDir } from './utils/paths';
 import { LogService } from './services/log-service';
 import { IpaService } from './services/ipa-service';
 import { DeviceService } from './services/device-service';
@@ -28,10 +17,11 @@ import { AppleAccountService } from './services/apple-account-service';
 import { ProvisioningService } from './services/provisioning-service';
 import { SchedulerService } from './services/scheduler-service';
 import { SourceService } from './services/source-service';
-import { setAuthLogger } from './apple/apple-auth';
-import { setDeviceLogger } from './adapters/device-adapter';
+import { onInstalledAppsChanged } from './services/installed-app-events';
+import { setAuthLogger } from './apple/auth-logger';
 import { setSignerLogger } from './signing/ts-signer';
-import type { PipelineDeps } from './pipeline';
+import { onPipelineUpdate, type PipelineDeps } from './pipeline';
+import { isInstallJobTerminal } from '../shared/job-lifecycle';
 import type { EncryptionProvider } from './types';
 
 export interface AppContext {
@@ -48,17 +38,18 @@ export interface AppContext {
   pipelineDeps: PipelineDeps;
   dataDir: string;
   uploadDir: string;
+  /** The usual port, when another program had it and SideLink had to use a different one. */
+  portTaken: number | null;
   shutdown(): void;
 }
 
 export interface BootstrapOptions {
   dataDir?: string;
   uploadDir?: string;
-  /** @deprecated Pass encryptionSecret for legacy mode only. Prefer async bootstrap. */
-  encryptionSecret?: string;
-  /** When true, use legacy (sync) encryption even in async bootstrap. */
-  forceLegacyEncryption?: boolean;
+  allowPhysicalDeviceIO?: boolean;
 }
+
+const DATABASE_FILE = 'sidelink.sqlite';
 
 // ── Shared wiring (encryption-agnostic) ──────────────────────────────
 
@@ -66,15 +57,17 @@ function wireServices(
   dataDir: string,
   uploadDir: string,
   encryption: EncryptionProvider,
+  options: Pick<BootstrapOptions, 'allowPhysicalDeviceIO'>,
 ): AppContext {
-  const dbPath = path.join(dataDir, 'sidelink.sqlite');
+  const dbPath = path.join(dataDir, DATABASE_FILE);
 
   // Ensure directories
-  ensureDir(dataDir);
-  ensureDir(uploadDir);
+  ensurePrivateDir(dataDir);
+  ensurePrivateDir(uploadDir);
 
   // Database
   const db = new Database(dbPath, encryption);
+  db.encryptSavedSessions();
 
   // Services (order matters — dependencies first)
   const logs = new LogService(db);
@@ -86,11 +79,6 @@ function wireServices(
     error: (msg) => logs.error('APPLE_AUTH', msg),
   });
 
-  // Route device-adapter logs through LogService
-  setDeviceLogger({
-    warn: (msg) => logs.warn('DEVICE', msg),
-  });
-
   // Route signer logs through LogService
   setSignerLogger({
     warn: (msg) => logs.warn('SIGNER', msg),
@@ -98,9 +86,13 @@ function wireServices(
   });
 
   const ipas = new IpaService(db, uploadDir);
-  const devices = new DeviceService(logs);
+  ipas.findOwnFiles();
+  const devices = new DeviceService(logs, {
+    allowPhysicalDeviceIO: options.allowPhysicalDeviceIO,
+  });
   const auth = new AuthService(db, logs);
   const appleAccounts = new AppleAccountService(db, logs, encryption);
+  appleAccounts.waitWithoutIdentity();
   const provisioning = new ProvisioningService(db, logs);
 
   // Pipeline deps bundle
@@ -110,13 +102,21 @@ function wireServices(
 
   // Scheduler
   const scheduler = new SchedulerService(pipelineDeps, db, logs, devices);
+  devices.onChange(() => scheduler.devicesChanged());
+  appleAccounts.onChange((signedIn) => scheduler.accountsChanged(signedIn));
+  const stopWatchingJobs = onPipelineUpdate(job => {
+    if (isInstallJobTerminal(job.status)) scheduler.placeFreed();
+  });
+  const stopWatchingApps = onInstalledAppsChanged(() => scheduler.appsChanged());
   const sources = new SourceService(db);
 
   return {
     db, encryption, logs, ipas, devices, auth,
     appleAccounts, provisioning, scheduler, sources,
-    pipelineDeps, dataDir, uploadDir,
+    pipelineDeps, dataDir, uploadDir, portTaken: null,
     shutdown() {
+      stopWatchingJobs();
+      stopWatchingApps();
       scheduler.stop();
       devices.stopPolling();
       db.close();
@@ -127,11 +127,7 @@ function wireServices(
 // ── Resolve directories from options / env / defaults ────────────────
 
 function resolveDirs(opts: BootstrapOptions) {
-  const dataDir =
-    opts.dataDir ??
-    process.env.SIDELINK_DATA_DIR ??
-    process.env.DATA_DIR ??
-    getDefaultDataDir();
+  const dataDir = opts.dataDir ?? getDefaultDataDir();
 
   const uploadDir =
     opts.uploadDir ??
@@ -142,49 +138,22 @@ function resolveDirs(opts: BootstrapOptions) {
   return { dataDir, uploadDir };
 }
 
-// ── Sync bootstrap (legacy encryption) ───────────────────────────────
-
-/**
- * Create the full application context with all services wired up.
- * Uses synchronous legacy encryption (SHA-256-derived key).
- * @deprecated Prefer createAppContextAsync() for OS keychain encryption.
- */
-export function createAppContext(opts: BootstrapOptions = {}): AppContext {
+/** Wires everything up with this lock. Only tests bring their own. */
+export function createAppContext(opts: BootstrapOptions & { encryption: EncryptionProvider }): AppContext {
   const { dataDir, uploadDir } = resolveDirs(opts);
-
-  const secret = opts.encryptionSecret ?? deriveEncryptionKey();
-  const encryption = createEncryptionProvider(secret);
-
-  return wireServices(dataDir, uploadDir, encryption);
+  return wireServices(dataDir, uploadDir, opts.encryption, opts);
 }
 
-// ── Async bootstrap (OS keychain encryption — preferred) ─────────────
+/** Opens the database alone, for the commands that only prepare it. */
+export async function openDatabase(): Promise<{ db: Database; dbPath: string }> {
+  const { dataDir } = resolveDirs({});
+  await initKeychain(dataDir);
+  const dbPath = path.join(dataDir, DATABASE_FILE);
+  return { db: new Database(dbPath, createKeychainEncryptionProvider()), dbPath };
+}
 
-/**
- * Create the full application context using OS keychain-backed encryption.
- * Falls back to PBKDF2-based encryption if keytar is not available.
- * This is the preferred bootstrap path for production.
- */
+/** The start of the desktop app, the web server and the maintenance commands. */
 export async function createAppContextAsync(opts: BootstrapOptions = {}): Promise<AppContext> {
-  const { dataDir, uploadDir } = resolveDirs(opts);
-
-  let encryption: EncryptionProvider;
-
-  if (opts.forceLegacyEncryption || opts.encryptionSecret) {
-    // Explicit legacy mode
-    const secret = opts.encryptionSecret ?? deriveEncryptionKey();
-    encryption = createEncryptionProvider(secret);
-  } else {
-    // Initialize OS keychain and create provider. `dataDir` enables the
-    // master-key fingerprint sentinel which aborts startup (with a clear
-    // remediation message) if the keychain now returns a different key
-    // than the one that encrypted the data on disk. Without this, a
-    // silent keychain drift produces "Unsupported state or unable to
-    // authenticate data" errors mid-pipeline that are very hard to
-    // diagnose in situ.
-    await initKeychain(dataDir);
-    encryption = createKeychainEncryptionProvider();
-  }
-
-  return wireServices(dataDir, uploadDir, encryption);
+  await initKeychain(resolveDirs(opts).dataDir);
+  return createAppContext({ ...opts, encryption: createKeychainEncryptionProvider() });
 }

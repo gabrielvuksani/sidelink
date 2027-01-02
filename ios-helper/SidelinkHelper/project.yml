@@ -27,12 +27,14 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: $(SIDELINK_TEAM_ID)
-        CURRENT_PROJECT_VERSION: 1
-        MARKETING_VERSION: 1.0.0
+        CURRENT_PROJECT_VERSION: 5
+        MARKETING_VERSION: 1.1.3
     info:
       path: Sources/App/Info.plist
       properties:
         CFBundleDisplayName: SideLink
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleURLTypes:
           - CFBundleURLName: com.sidelink.ioshelper.sources
             CFBundleURLSchemes:
@@ -50,18 +52,34 @@ targets:
           NSAllowsLocalNetworking: true
         NSBonjourServices:
           - _sidelink._tcp
-        NSLocalNetworkUsageDescription: SideLink Helper discovers and connects to your desktop server on your local network.
+        NSCameraUsageDescription: SideLink scans the QR code on your computer to pair with it.
+        NSLocalNetworkUsageDescription: SideLink finds your computer on your network and talks to it.
         BGTaskSchedulerPermittedIdentifiers:
           - com.sidelink.ioshelper.refresh
           - com.sidelink.ioshelper.refresh.processing
         UIBackgroundModes:
           - fetch
           - processing
+  SidelinkHelperTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+    sources:
+      - path: Tests
+    dependencies:
+      - target: SidelinkHelper
 schemes:
   SidelinkHelper:
     build:
       targets:
         SidelinkHelper: all
+        SidelinkHelperTests: [test]
+    test:
+      targets:
+        - SidelinkHelperTests
     run:
       config: Debug
     archive:

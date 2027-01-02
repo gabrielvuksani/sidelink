@@ -11,7 +11,8 @@
   "appPermissions": {
     "entitlements": [],
     "privacy": [
-      "Calendars: Scan your calendar to detect flight bookings and import them automatically."
+      "Calendars: Scan your calendar to detect flight bookings and import them automatically.",
+      "Location: Find nearby flights and show airport information while you use the app."
     ]
   }
 }

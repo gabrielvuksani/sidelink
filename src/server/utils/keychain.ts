@@ -25,21 +25,77 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { EncryptionProvider } from '../types';
+import { readLockedValues } from '../state/locked-values';
+import { ensurePrivateDir } from './paths';
 
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 16;
 const TAG_LENGTH = 16;
-const KEYTAR_TIMEOUT_MS = 15_000;
-const KEYTAR_RETRY_COUNT = 1;
+// Long enough to type a password into the system's own window.
+const KEYTAR_TIMEOUT_MS = 30_000;
 
 const SERVICE_NAME = 'com.sidelink.secrets';
 const ACCOUNT_NAME = 'master-key';
 const FINGERPRINT_FILENAME = '.master-key.fp';
+const SHORTEST_KEY = 16;
 
-export class KeyFingerprintMismatchError extends Error {
-  constructor(message: string) {
-    super(message);
+const DATA_IS_SAFE = 'Your apps, Apple Accounts and settings are safe. Do not delete them.';
+
+/** SideLink does not start, because it has no key or not the right one. The message says what to do. */
+export abstract class SavedKeyError extends Error {}
+
+export class KeyFingerprintMismatchError extends SavedKeyError {
+  constructor(dataDir: string, isSetByOwner: boolean) {
+    super([
+      ...(isSetByOwner ? [
+        'SIDELINK_ENCRYPTION_KEY is not the key SideLink locked its saved data with.',
+        '',
+        'Set it to the key you used before. If you never set one, remove the setting and start SideLink again.',
+      ] : [
+        'SideLink has another key than the one its saved data was locked with.',
+        '',
+        `This happens when the entry "${SERVICE_NAME}" in the keychain was deleted or changed, or when the data folder came from another computer.`,
+        '',
+        'Put the old keychain entry back, or start SideLink with SIDELINK_ENCRYPTION_KEY set to the key you used before.',
+      ]),
+      '',
+      `${DATA_IS_SAFE} They are in ${dataDir}`,
+    ].join('\n'));
     this.name = 'KeyFingerprintMismatchError';
+  }
+}
+
+export class KeyTooShortError extends SavedKeyError {
+  constructor() {
+    super([
+      `SIDELINK_ENCRYPTION_KEY is too short. It needs at least ${SHORTEST_KEY} characters.`,
+      '',
+      'Set a longer one, or remove the setting and SideLink keeps its key in the keychain. If you used a longer key before, set that one.',
+      '',
+      DATA_IS_SAFE,
+    ].join('\n'));
+    this.name = 'KeyTooShortError';
+  }
+}
+
+/** The keychain has the key to the saved data and does not hand it over. */
+export class KeychainUnansweredError extends SavedKeyError {
+  constructor(cause: unknown) {
+    const system = process.platform === 'darwin' ? 'macOS' : 'Your computer';
+    super([
+      ...(cause instanceof KeychainTimeoutError ? [
+        `${system} asked whether SideLink may use its saved key and has not had an answer.`,
+        '',
+        `Look for a window about the keychain and allow it${process.platform === 'darwin' ? ' (choose Always Allow)' : ''}. Then open SideLink again.`,
+      ] : [
+        `${system} did not give SideLink its saved key: ${cause instanceof Error ? cause.message : String(cause)}`,
+        '',
+        'Open SideLink again and allow it when asked.',
+      ]),
+      '',
+      DATA_IS_SAFE,
+    ].join('\n'));
+    this.name = 'KeychainUnansweredError';
   }
 }
 
@@ -51,91 +107,101 @@ let cachedMasterKey: Buffer | null = null;
 /** Track which source produced the cached key — surfaced in error messages. */
 let cachedMasterKeySource: 'env' | 'keychain' | 'machine' | null = null;
 
+export function shouldBypassKeychain(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.SIDELINK_DISABLE_KEYCHAIN === '1'
+    || env.SIDELINK_SMOKE_TEST === '1'
+    || env.SIDELINK_UI_TEST === '1'
+    || Boolean(env.VITEST);
+}
+
+export interface KeychainOptions {
+  /** Stands in for the real keychain. Tests must not open that one. */
+  keytar?: KeytarLike;
+  timeoutMs?: number;
+}
+
 /**
  * Get or generate the master encryption key.
  *
  * Priority:
- *   1. SIDELINK_ENCRYPTION_KEY env var (explicit override)
- *   2. OS keychain (persistent, secure)
- *   3. Machine-derived key (fallback, deterministic)
+ *   1. The key the owner set, whatever else is set
+ *   2. The machine-derived key, when that is what the saved data was locked with
+ *   3. OS keychain (persistent, secure)
+ *   4. The machine-derived key, on a first start without a keychain
+ *
+ * Saved data never gets another key. When the right one cannot be had, this
+ * throws and SideLink stops.
  */
-async function getMasterKey(): Promise<{ key: Buffer; source: 'env' | 'keychain' | 'machine' }> {
+async function getMasterKey(dataDir: string | null, options: KeychainOptions): Promise<{ key: Buffer; source: 'env' | 'keychain' | 'machine' }> {
   if (cachedMasterKey && cachedMasterKeySource) {
     return { key: cachedMasterKey, source: cachedMasterKeySource };
   }
-
-  if (process.env.SIDELINK_DISABLE_KEYCHAIN === '1'
-    || process.env.SIDELINK_SMOKE_TEST === '1'
-    || process.env.VITEST) {
-    const key = deriveMachineKey();
+  const use = (key: Buffer, source: 'env' | 'keychain' | 'machine') => {
     cachedMasterKey = key;
-    cachedMasterKeySource = 'machine';
-    return { key, source: 'machine' };
+    cachedMasterKeySource = source;
+    return { key, source };
+  };
+
+  const setKey = readSetKey(dataDir);
+  if (setKey) return use(setKey, 'env');
+
+  if (!options.keytar && shouldBypassKeychain()) return use(deriveMachineKey(), 'machine');
+
+  // 2. An earlier start could not use the keychain
+  const fingerprint = readFingerprint(dataDir);
+  const machineKey = deriveMachineKey();
+  if (fingerprint === computeFingerprint(machineKey, 'machine')) return use(machineKey, 'machine');
+  // A restored database can come without its fingerprint. Then its own secrets tell.
+  const lockedValues = fingerprint === null ? lockedValuesIn(dataDir) : [];
+  if (lockedValues.length > 0 && opensAny(machineKey, lockedValues)) return use(machineKey, 'machine');
+
+  // 3. The keychain
+  const hasSavedData = fingerprint !== null || (dataDir !== null && fs.existsSync(path.join(dataDir, 'sidelink.sqlite')));
+  try {
+    const keytar = options.keytar ?? loadKeytar();
+    const timeoutMs = options.timeoutMs ?? KEYTAR_TIMEOUT_MS;
+    const stored = await withKeytarTimeout(keytar.getPassword(SERVICE_NAME, ACCOUNT_NAME), timeoutMs);
+    if (stored) return use(Buffer.from(stored, 'hex'), 'keychain');
+
+    // Making a new key here would only hide that the old one is gone.
+    if (fingerprint !== null || lockedValues.length > 0) throw new KeyFingerprintMismatchError(dataDir!, false);
+
+    const newKey = crypto.randomBytes(32);
+    await withKeytarTimeout(keytar.setPassword(SERVICE_NAME, ACCOUNT_NAME, newKey.toString('hex')), timeoutMs);
+    console.log('[KEYCHAIN] Generated and stored new master key in OS keychain');
+    return use(newKey, 'keychain');
+  } catch (error) {
+    if (error instanceof KeyFingerprintMismatchError) throw error;
+    if (hasSavedData) throw new KeychainUnansweredError(error);
+    console.warn('[KEYCHAIN] The keychain cannot be used, so SideLink uses a key made for this computer:', String(error).slice(0, 200));
+    return use(machineKey, 'machine');
   }
-
-  // 1. Explicit env override
-  const envKey = process.env.SIDELINK_ENCRYPTION_KEY;
-  if (envKey && envKey.length >= 16) {
-    const key = crypto.createHash('sha256').update(envKey).digest();
-    cachedMasterKey = key;
-    cachedMasterKeySource = 'env';
-    return { key, source: 'env' };
-  }
-
-  // 2. Try OS keychain via keytar (with retry + extended timeout)
-  for (let attempt = 0; attempt <= KEYTAR_RETRY_COUNT; attempt++) {
-    try {
-      const keytar = await loadKeytar();
-      if (!keytar) break;
-
-      const stored = await withKeytarTimeout(
-        keytar.getPassword(SERVICE_NAME, ACCOUNT_NAME),
-        'getPassword',
-      );
-      if (stored) {
-        const key = Buffer.from(stored, 'hex');
-        cachedMasterKey = key;
-        cachedMasterKeySource = 'keychain';
-        return { key, source: 'keychain' };
-      }
-
-      // Generate a new random key and store it
-      const newKey = crypto.randomBytes(32);
-      await withKeytarTimeout(
-        keytar.setPassword(SERVICE_NAME, ACCOUNT_NAME, newKey.toString('hex')),
-        'setPassword',
-      );
-      cachedMasterKey = newKey;
-      cachedMasterKeySource = 'keychain';
-      console.log('[KEYCHAIN] Generated and stored new master key in OS keychain');
-      return { key: newKey, source: 'keychain' };
-    } catch (err) {
-      const last = attempt === KEYTAR_RETRY_COUNT;
-      console.warn(
-        `[KEYCHAIN] keytar attempt ${attempt + 1} failed${last ? ' — falling back to machine-derived key' : ', retrying...'}:`,
-        String(err).slice(0, 200),
-      );
-      if (last) break;
-    }
-  }
-
-  // 3. Fallback: machine-derived key with improved derivation
-  const key = deriveMachineKey();
-  cachedMasterKey = key;
-  cachedMasterKeySource = 'machine';
-  return { key, source: 'machine' };
 }
 
 /**
- * Synchronous getter for the master key (for use in createEncryptionProvider).
- * Must call initKeychain() first.
+ * The key the owner set. The web server used to take keys of any length, and
+ * ENCRYPTION_SECRET as an older name. Both still open the data they locked, and
+ * neither locks anything new.
  */
-function getMasterKeySync(): Buffer {
-  if (!cachedMasterKey) {
-    // Synchronous fallback — uses machine-derived key
-    cachedMasterKey = deriveMachineKey();
-    cachedMasterKeySource = 'machine';
+function readSetKey(dataDir: string | null): Buffer | null {
+  const toKey = (text: string) => crypto.createHash('sha256').update(text).digest();
+  const wasUsed = (key: Buffer) => readFingerprint(dataDir) === computeFingerprint(key, 'env') || opensAny(key, lockedValuesIn(dataDir));
+
+  const { SIDELINK_ENCRYPTION_KEY: current, ENCRYPTION_SECRET: older } = process.env;
+  if (current) {
+    const key = toKey(current);
+    if (current.length < SHORTEST_KEY && !wasUsed(key)) throw new KeyTooShortError();
+    return key;
   }
+  if (!older) return null;
+  const key = toKey(older);
+  if (wasUsed(key)) return key;
+  console.warn('[KEYCHAIN] ENCRYPTION_SECRET is not used, because the saved data was not locked with it. Set SIDELINK_ENCRYPTION_KEY to choose a key.');
+  return null;
+}
+
+function getMasterKeySync(): Buffer {
+  if (!cachedMasterKey) throw new Error('initKeychain() has to choose and check the key first.');
   return cachedMasterKey;
 }
 
@@ -149,44 +215,25 @@ function deriveMachineKey(): Buffer {
   return crypto.pbkdf2Sync(seed, 'sidelink-salt-v2', 100_000, 32, 'sha256');
 }
 
-/**
- * Dynamically load keytar (optional dependency).
- * Returns null if keytar is not installed.
- */
 interface KeytarLike {
   getPassword(service: string, account: string): Promise<string | null>;
   setPassword(service: string, account: string, password: string): Promise<void>;
   deletePassword(service: string, account: string): Promise<boolean>;
 }
 
-function withKeytarTimeout<T>(operation: Promise<T>, action: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error(`keytar ${action} timed out after ${KEYTAR_TIMEOUT_MS}ms`));
-    }, KEYTAR_TIMEOUT_MS);
-    timer.unref();
+class KeychainTimeoutError extends Error {}
 
-    operation.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error: unknown) => {
-        clearTimeout(timer);
-        reject(error);
-      },
-    );
+function withKeytarTimeout<T>(operation: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new KeychainTimeoutError('No answer in time')), timeoutMs);
+    timer.unref();
+    operation.then(resolve, reject).finally(() => clearTimeout(timer));
   });
 }
 
-async function loadKeytar(): Promise<KeytarLike | null> {
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const keytar = require('keytar') as KeytarLike;
-    return keytar;
-  } catch {
-    return null;
-  }
+function loadKeytar(): KeytarLike {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  return require('keytar') as KeytarLike;
 }
 
 // ─── Fingerprint sentinel ───────────────────────────────────────────
@@ -201,65 +248,54 @@ function computeFingerprint(key: Buffer, source: string): string {
     .digest('hex');
 }
 
+function readFingerprint(dataDir: string | null): string | null {
+  if (!dataDir) return null; // No data dir context (tests, smoke runs)
+  try {
+    return fs.readFileSync(path.join(dataDir, FINGERPRINT_FILENAME), 'utf8').trim();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    return null;
+  }
+}
+
 /**
- * Verify (or write) the master-key fingerprint at `<dataDir>/.master-key.fp`.
- *
- * On first run the file is created. On every subsequent run the stored
- * fingerprint must match the one derived from the currently-resolved
- * master key — otherwise the caller gets a `KeyFingerprintMismatchError`
- * with a clear remediation, BEFORE the pipeline has a chance to try
- * decrypting anything.
+ * Checks the key before anything is opened or written, and marks the data folder
+ * with it. The same mark as last time is enough. Without a mark the secrets in
+ * the database tell. A key the owner set is judged by those too when the mark is
+ * another one, because the web server used to lock data without leaving a mark.
  */
 function verifyOrPersistFingerprint(dataDir: string | null, key: Buffer, source: string): void {
-  if (!dataDir) return; // No data dir context (tests, smoke runs) → skip.
-  const fpPath = path.join(dataDir, FINGERPRINT_FILENAME);
+  if (!dataDir) return;
   const current = computeFingerprint(key, source);
+  const existing = readFingerprint(dataDir);
+  if (existing === current) return;
 
-  let existing: string | null = null;
+  const isSetByOwner = source === 'env';
+  const lockedValues = lockedValuesIn(dataDir);
+  if ((existing !== null && !isSetByOwner) || (lockedValues.length > 0 && !opensAny(key, lockedValues))) {
+    throw new KeyFingerprintMismatchError(dataDir, isSetByOwner);
+  }
   try {
-    existing = fs.readFileSync(fpPath, 'utf8').trim();
+    ensurePrivateDir(dataDir);
+    fs.writeFileSync(path.join(dataDir, FINGERPRINT_FILENAME), current, { mode: 0o600 });
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-      throw err;
-    }
+    console.warn('[KEYCHAIN] Could not persist master-key fingerprint:', (err as Error).message);
   }
+}
 
-  if (existing === null) {
+function lockedValuesIn(dataDir: string | null): string[] {
+  return dataDir ? readLockedValues(path.join(dataDir, 'sidelink.sqlite')) : [];
+}
+
+function opensAny(key: Buffer, values: string[]): boolean {
+  return values.some((value) => {
     try {
-      fs.mkdirSync(dataDir, { recursive: true });
-      fs.writeFileSync(fpPath, current, { mode: 0o600 });
-    } catch (err) {
-      console.warn('[KEYCHAIN] Could not persist master-key fingerprint:', (err as Error).message);
+      decryptWith(key, value);
+      return true;
+    } catch {
+      return false;
     }
-    return;
-  }
-
-  if (existing !== current) {
-    throw new KeyFingerprintMismatchError(
-      [
-        'Master encryption key does not match the fingerprint recorded at',
-        `  ${fpPath}`,
-        '',
-        'The data in this SideLink data directory was encrypted by a different key',
-        'than the one your OS keychain (or SIDELINK_ENCRYPTION_KEY env var) currently',
-        'returns. This typically happens when:',
-        '  • The macOS / Windows / Linux keychain entry was deleted or changed',
-        '  • The data dir was copied from another machine',
-        '  • A previous run fell back to a machine-derived key (no keychain)',
-        '',
-        `Current key source: ${source}`,
-        '',
-        'To recover:',
-        '  1. Restore the original keychain entry (preferred), OR',
-        '  2. Set SIDELINK_ENCRYPTION_KEY to a previously-working secret and restart, OR',
-        '  3. Wipe the data directory to start fresh — this will lose installed-app',
-        '     records, Apple sessions, and saved certificates:',
-        `       rm -rf "${dataDir}"`,
-        '',
-        'Refusing to start so the pipeline does not fail mid-flight.',
-      ].join('\n'),
-    );
-  }
+  });
 }
 
 // ─── Initialization ─────────────────────────────────────────────────
@@ -271,8 +307,8 @@ function verifyOrPersistFingerprint(dataDir: string | null, key: Buffer, source:
  * fingerprint file is created; on subsequent runs a mismatch throws
  * `KeyFingerprintMismatchError` before any pipeline code runs.
  */
-export async function initKeychain(dataDir?: string): Promise<void> {
-  const { key, source } = await getMasterKey();
+export async function initKeychain(dataDir?: string, options: KeychainOptions = {}): Promise<void> {
+  const { key, source } = await getMasterKey(dataDir ?? null, options);
   verifyOrPersistFingerprint(dataDir ?? null, key, source);
 }
 
@@ -280,8 +316,7 @@ export async function initKeychain(dataDir?: string): Promise<void> {
 
 /**
  * Create an EncryptionProvider backed by the OS keychain.
- * Must call initKeychain() before first use for async key resolution.
- * Falls back to synchronous machine-derived key if not initialized.
+ * initKeychain() has to run first.
  */
 export function createKeychainEncryptionProvider(): EncryptionProvider {
   return {
@@ -301,81 +336,25 @@ export function createKeychainEncryptionProvider(): EncryptionProvider {
     },
 
     decrypt(ciphertext: string): string {
-      const key = getMasterKeySync();
-      const combined = Buffer.from(ciphertext, 'base64');
-
-      const iv = combined.subarray(0, IV_LENGTH);
-      const tag = combined.subarray(IV_LENGTH, IV_LENGTH + TAG_LENGTH);
-      const encrypted = combined.subarray(IV_LENGTH + TAG_LENGTH);
-
-      const decipher = crypto.createDecipheriv(ALGORITHM, key, iv);
-      decipher.setAuthTag(tag);
-
-      const decrypted = Buffer.concat([
-        decipher.update(encrypted),
-        decipher.final(),
-      ]);
-
-      return decrypted.toString('utf8');
+      return decryptWith(getMasterKeySync(), ciphertext);
     },
   };
 }
 
-// ─── Legacy Compatibility ───────────────────────────────────────────
+function decryptWith(key: Buffer, ciphertext: string): string {
+  const combined = Buffer.from(ciphertext, 'base64');
 
-/**
- * The old encryption provider (kept for migration).
- * Uses a provided secret with single SHA-256 (weak).
- */
-export function createLegacyEncryptionProvider(secret: string): EncryptionProvider {
-  const key = crypto.createHash('sha256').update(secret).digest();
+  const iv = combined.subarray(0, IV_LENGTH);
+  const tag = combined.subarray(IV_LENGTH, IV_LENGTH + TAG_LENGTH);
+  const encrypted = combined.subarray(IV_LENGTH + TAG_LENGTH);
 
-  return {
-    encrypt(plaintext: string): string {
-      const iv = crypto.randomBytes(IV_LENGTH);
-      const cipher = crypto.createCipheriv(ALGORITHM, key, iv);
-      const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
-      const tag = cipher.getAuthTag();
-      return Buffer.concat([iv, tag, encrypted]).toString('base64');
-    },
+  const decipher = crypto.createDecipheriv(ALGORITHM, key, iv, { authTagLength: TAG_LENGTH });
+  decipher.setAuthTag(tag);
 
-    decrypt(ciphertext: string): string {
-      const combined = Buffer.from(ciphertext, 'base64');
-      const iv = combined.subarray(0, IV_LENGTH);
-      const tag = combined.subarray(IV_LENGTH, IV_LENGTH + TAG_LENGTH);
-      const encrypted = combined.subarray(IV_LENGTH + TAG_LENGTH);
-      const decipher = crypto.createDecipheriv(ALGORITHM, key, iv);
-      decipher.setAuthTag(tag);
-      return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
-    },
-  };
-}
+  const decrypted = Buffer.concat([
+    decipher.update(encrypted),
+    decipher.final(),
+  ]);
 
-/**
- * Derive a legacy encryption key (for migration from old DB format).
- */
-export function deriveLegacyKey(): string {
-  const envKey = process.env.SIDELINK_ENCRYPTION_KEY;
-  if (envKey && envKey.length >= 16) return envKey;
-  const seed = `sidelink:${os.hostname()}:${os.userInfo().username}:machine-key`;
-  return crypto.createHash('sha256').update(seed).digest('hex');
-}
-
-/**
- * Attempt to migrate encrypted values from legacy to new encryption.
- * Tries to decrypt with legacy provider, re-encrypts with new provider.
- * Returns the re-encrypted value, or the original if migration fails.
- */
-export function migrateEncryptedValue(
-  encryptedValue: string,
-  legacyProvider: EncryptionProvider,
-  newProvider: EncryptionProvider,
-): string {
-  try {
-    const plaintext = legacyProvider.decrypt(encryptedValue);
-    return newProvider.encrypt(plaintext);
-  } catch {
-    // Value may already be encrypted with new provider, or is invalid
-    return encryptedValue;
-  }
+  return decrypted.toString('utf8');
 }

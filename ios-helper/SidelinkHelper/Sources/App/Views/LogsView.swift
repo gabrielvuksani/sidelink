@@ -5,12 +5,15 @@ struct LogsView: View {
     @State private var selectedLevel = ""
     @State private var searchText = ""
 
-    private var levelLabel: String {
-        selectedLevel.isEmpty ? "All Levels" : selectedLevel.capitalized
+    private var state: LoadState { model.loadState(.logs) }
+
+    /// The computer sends only the chosen level. What this device wrote itself is of every level.
+    private var logsOfLevel: [HelperLogEntryDTO] {
+        model.visibleLogs.filter { selectedLevel.isEmpty || $0.level == selectedLevel }
     }
 
     private var filteredLogs: [HelperLogEntryDTO] {
-        model.visibleLogs.filter { entry in
+        logsOfLevel.filter { entry in
             guard !searchText.isEmpty else {
                 return true
             }
@@ -31,15 +34,15 @@ struct LogsView: View {
                 VStack(alignment: .leading, spacing: 24) {
                     VStack(alignment: .leading, spacing: 18) {
                         SidelinkSectionIntro(
-                            eyebrow: "Diagnostics",
-                            title: "Helper activity",
-                            subtitle: "Inspect recent helper events plus in-app activity like source imports, then filter by severity to spot failures quickly."
+                            eyebrow: "Logs",
+                            title: "What SideLink Did",
+                            subtitle: "They help to find out why something failed."
                         )
 
-                        HStack(spacing: 12) {
-                            SidelinkMetricTile(label: "Total", value: "\(model.visibleLogs.count)")
-                            SidelinkMetricTile(label: "Warn", value: String(count(for: "warn")), tint: .slWarning)
-                            SidelinkMetricTile(label: "Errors", value: String(count(for: "error")), tint: .slDanger)
+                        SidelinkTileRow {
+                            SidelinkMetricTile(label: "Total", value: state.number(logsOfLevel.count))
+                            SidelinkMetricTile(label: "Warnings", value: count(for: "warn"), tint: .slWarning)
+                            SidelinkMetricTile(label: "Errors", value: count(for: "error"), tint: .slDanger)
                         }
                     }
                     .liquidPanel()
@@ -47,44 +50,33 @@ struct LogsView: View {
                     VStack(alignment: .leading, spacing: 14) {
                         SidelinkSectionIntro(
                             eyebrow: "Filter",
-                            title: levelLabel,
-                            subtitle: "Change the helper log severity without leaving the screen."
+                            title: "Level",
+                            subtitle: "Choose which messages you see."
                         )
 
                         Picker("Level", selection: $selectedLevel) {
-                            Text("All").tag("")
+                            Text("All Levels").tag("")
                             Text("Info").tag("info")
-                            Text("Warn").tag("warn")
-                            Text("Error").tag("error")
-                            Text("Debug").tag("debug")
+                            Text("Warnings").tag("warn")
+                            Text("Errors").tag("error")
+                            Text("Details").tag("debug")
                         }
-                        .pickerStyle(.segmented)
+                        // Five words do not fit side by side, and segments do not grow with the text.
+                        .labelsHidden()
+                        .pickerStyle(.menu)
                     }
                     .liquidPanel()
 
-                    if filteredLogs.isEmpty {
-                        VStack(spacing: 12) {
-                            Image(systemName: "text.magnifyingglass")
-                                .font(.system(size: 30))
-                                .foregroundStyle(.secondary)
-                            Text(searchText.isEmpty ? "No logs yet" : "No matching logs")
-                                .font(.headline)
-                            Text(searchText.isEmpty
-                                 ? "Run a helper action or refresh to populate recent events."
-                                 : "Try a broader search or switch the severity filter.")
-                                .font(.subheadline)
-                                .multilineTextAlignment(.center)
-                                .foregroundStyle(.secondary)
+                    LoadedList(state: state, isEmpty: logsOfLevel.isEmpty, retry: load) {
+                        if filteredLogs.isEmpty {
+                            NothingHere(icon: "text.magnifyingglass", title: "No Matching Logs", text: "Search for something else, or show all levels.")
+                                .liquidPanel()
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 28)
-                        .liquidPanel()
-                    } else {
                         LazyVStack(spacing: 12) {
                             ForEach(filteredLogs) { entry in
                                 VStack(alignment: .leading, spacing: 12) {
                                     HStack(alignment: .top) {
-                                        PillBadge(text: entry.level.uppercased(), color: color(for: entry.level), small: true)
+                                        PillBadge(text: entry.levelText, color: color(for: entry.level), small: true)
                                         Spacer()
                                         Text(relativeDate(entry.at))
                                             .font(.caption)
@@ -107,6 +99,14 @@ struct LogsView: View {
                                 .liquidPanel()
                             }
                         }
+                    } empty: {
+                        if selectedLevel.isEmpty {
+                            NothingHere(icon: "text.magnifyingglass", title: "No Logs Yet", text: "Lines show up here when SideLink does something.")
+                                .liquidPanel()
+                        } else {
+                            NothingHere(icon: "text.magnifyingglass", title: "No Matching Logs", text: "Show all levels to see more.")
+                                .liquidPanel()
+                        }
                     }
                 }
                 .padding(.horizontal, 20)
@@ -115,9 +115,7 @@ struct LogsView: View {
         }
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchText, prompt: "Search logs")
-        .refreshable {
-            await model.loadHelperLogs(level: selectedLevel.isEmpty ? nil : selectedLevel)
-        }
+        .refreshable { await load() }
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Text("Logs")
@@ -125,23 +123,30 @@ struct LogsView: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    Task {
-                        await model.loadHelperLogs(level: selectedLevel.isEmpty ? nil : selectedLevel)
-                    }
+                    Task { await load() }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
             }
         }
-        .task { await model.loadHelperLogs() }
-        .onChange(of: selectedLevel) { _, newValue in
-            Task { await model.loadHelperLogs(level: newValue.isEmpty ? nil : newValue) }
+        .task { await load() }
+        .onChange(of: selectedLevel) { _, _ in
+            model.showLogs(of: chosenLevel)
+            Task { await load() }
         }
     }
 
-    private func count(for level: String) -> Int {
-        model.visibleLogs.filter { $0.level == level }.count
+    /// Of a level that is not chosen nobody knows how many there are.
+    private func count(for level: String) -> String {
+        guard selectedLevel.isEmpty || selectedLevel == level else { return LoadState.unknownNumber }
+        return state.number(logsOfLevel.filter { $0.level == level }.count)
     }
+
+    private func load() async {
+        await model.loadHelperLogs(level: chosenLevel)
+    }
+
+    private var chosenLevel: String? { selectedLevel.isEmpty ? nil : selectedLevel }
 
     private func color(for level: String) -> Color {
         switch level {

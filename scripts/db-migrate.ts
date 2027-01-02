@@ -1,11 +1,12 @@
-import path from 'node:path';
-import { Database } from '../src/server/state/database';
-import { createEncryptionProvider, deriveEncryptionKey } from '../src/server/utils/crypto';
+import { openDatabase } from '../src/server/context';
 
-const dbPath = process.env.SIDELINK_DB_PATH || path.resolve(process.cwd(), 'tmp/sidelink.sqlite');
+async function main(): Promise<void> {
+  const { db, dbPath } = await openDatabase();
+  db.close();
+  console.log(`The database is up to date: ${dbPath}`);
+}
 
-const encryption = createEncryptionProvider(deriveEncryptionKey());
-const db = new Database(dbPath, encryption);
-db.close();
-
-console.log(`Migrations applied: ${dbPath}`);
+main().catch(error => {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exitCode = 1;
+});

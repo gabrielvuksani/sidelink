@@ -1,6 +1,8 @@
 // ─── Server-only types ──────────────────────────────────────────────
 // Types used only on the server side (not shared with client).
 
+import type { PreparedApp } from './signing/parts';
+
 // Augment Express Request with our auth fields
 declare global {
   namespace Express {
@@ -25,6 +27,14 @@ export interface CommandOptions {
   cwd?: string;
   timeoutMs?: number;
   env?: Record<string, string>;
+  /** Sent on standard input, which is where secrets belong. */
+  input?: string;
+  /**
+   * For a program that asks for something while it runs. It gets each line the
+   * program prints. The answer goes to the program's input, and that line stays
+   * out of `stdout`. Null means the line is no question.
+   */
+  answer?: (line: string) => Promise<string> | null;
 }
 
 /** Audit callback — records every command execution */
@@ -58,21 +68,22 @@ export interface PMD3DeviceEntry {
 
 /** Signing parameters internal to the signer */
 export interface SigningParams {
-  ipaPath: string;
+  /** Unpacked and looked through, see prepareApp. Whoever prepared it cleans it up. */
+  app: PreparedApp;
   certificatePem: string;
   privateKeyPem: string;
+  /** Certificates that may lead to Apple's root. Apple's own unless the signing check brings a made-up one. */
+  intermediatesPem?: string[];
   provisioningProfileData: Buffer;
   targetBundleId: string;
   teamId: string;
   entitlements?: Record<string, unknown>;
-  /** Raw Info.plist data for special slot 1 hash computation */
-  infoPlistData?: Buffer;
-  /** Whether to include app extensions in signing (false = strip PlugIns) */
-  includeExtensions?: boolean;
   /** Per-extension provisioning profiles (keyed by rewritten bundle ID) */
   extensionProfiles?: Array<{ bundleId: string; profileData: Buffer }>;
   /** Custom display name to write into CFBundleDisplayName */
   customDisplayName?: string;
+  /** Nobody gets this one. It is signed to find out whether it can be, see rehearsal.ts. */
+  isRehearsal?: boolean;
 }
 
 /** Result of a signing operation */
@@ -80,6 +91,4 @@ export interface SigningResult {
   signedIpaPath: string;
   effectiveBundleId: string;
   effectiveTeamId: string;
-  workDir: string;
-  cleanup: () => Promise<void>;
 }

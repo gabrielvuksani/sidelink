@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "purpose": "Binds each checked-in Python lock to the exact input and lock bytes used during review; it is not a dependency-resolution proof.",
+  "bindings": [
+    {
+      "lock": "python-bundle/requirements-bootstrap.lock",
+      "lockSha256": "7ee1b0953f534cb4e1ac45cde637f519baf96845059ad23d105dc408c52ba1ab",
+      "inputs": [
+        {
+          "path": "python-bundle/requirements-bootstrap.in",
+          "sha256": "99d7e1a95ffd98a6282ebe5c79e037606c2b4decd18d520aa36074e2d742be8b"
+        }
+      ]
+    },
+    {
+      "lock": "python-bundle/requirements.lock",
+      "lockSha256": "7d30c0e7b221c8ed3f9baaa1971ec7d97d1c03666b29be9a4aeb687f243f5e8d",
+      "inputs": [
+        {
+          "path": "python-bundle/requirements.txt",
+          "sha256": "23ea66979cc7751dcad0b339c6d76ef0fcad1fa5981f5e37b8bf9d607fb3ed5f"
+        },
+        {
+          "path": "python-bundle/requirements-identity.txt",
+          "sha256": "19b2c6aafe3466378cfe4a06f43b4af9c856dfecb1c9012091d15532e5b02c6f"
+        },
+        {
+          "path": "python-bundle/requirements-python.txt",
+          "sha256": "8629d1e6dc20418401f5492be6e4c5a95598e0d659523096a289751335e5c843"
+        }
+      ]
+    },
+    {
+      "lock": "python-bundle/requirements-build.lock",
+      "lockSha256": "2ea7a4daaeab6db3e0a77e6681f273b718d9cdef9ea326cf25ced67ade7c2d47",
+      "inputs": [
+        {
+          "path": "python-bundle/requirements-build.in",
+          "sha256": "d32eb9ae0cfaba9bf66a1030c9bc38394483130e16cb17488766e695927045ae"
+        },
+        {
+          "path": "python-bundle/requirements-python.txt",
+          "sha256": "8629d1e6dc20418401f5492be6e4c5a95598e0d659523096a289751335e5c843"
+        }
+      ]
+    },
+    {
+      "lock": "python-bundle/requirements-identity-build.lock",
+      "lockSha256": "179725ecfebfb2f6859f098d069321346e5dcb1a1047903bde109485662de09a",
+      "inputs": [
+        {
+          "path": "python-bundle/requirements-identity-build.in",
+          "sha256": "f5e102bac10d38e6da04f912910e62003b8deb5934ee946b1bb5dec1123af1a0"
+        },
+        {
+          "path": "python-bundle/requirements-identity.txt",
+          "sha256": "19b2c6aafe3466378cfe4a06f43b4af9c856dfecb1c9012091d15532e5b02c6f"
+        }
+      ]
+    }
+  ]
+}

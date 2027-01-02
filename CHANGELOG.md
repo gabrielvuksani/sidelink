@@ -1,5 +1,124 @@
 # Changelog
 
+## [Unreleased]
+
+- After you update, open Apps on your computer and review each older app once, or it stops renewing.
+- The first screen and the iPhone app say how many apps will stop renewing and by when, and lead to the review. Near expiry, the usual failed-renewal alert goes out.
+- An app can be renewed before it is due: Renew in Apps, `renewEarly` in the API, `--force` on the command line.
+- SideLink makes the identity Apple asks for with Apple's library for the Mac. Apple refuses the one for Android, which SideLink used before. After you update, sign in once: Apple asks for one new code. Your apps and certificates stay.
+- This computer keeps its identity at Apple, also when SideLink is updated. A damaged file is set aside, and the log says so.
+- The part that makes the identity never goes online. SideLink asks only Apple, also for the library. The server of somebody else is no longer needed.
+- Apple locks accounts that sign in often, so SideLink signs in less. By itself it does so at most once a day, and not again when Apple refuses or does not answer. With your presses it is at most four times an hour and six times a day. A refused password is not sent again for a day. A new identity is tried without an account before your password goes out with it.
+- When SideLink is cut off in the middle of a sign-in, for example by a power cut, it does not know what Apple said. It waits an hour, and asks you first whether Apple has locked the account.
+- When SideLink can no longer read a saved Apple password, it asks you to enter it once more, on your computer and in the iPhone app.
+- The iPhone app waits for a sign-in as long as your computer needs, also when you close its window, and you can use the rest of the app meanwhile. When you leave the app meanwhile, it looks at what your computer says before it asks you to sign in again.
+- **Enter the code** only opens the code. When that is over, the page and the iPhone app say so, and signing in again is a press of your own. A code that ends while it is on the screen goes, also when you add an account for the first time.
+- A code that you enter in time counts, also when Apple takes longer to answer. When you ask for a new one, every screen says where to look for it, and what you type meanwhile stays. The iPhone app keeps an open code for each Apple Account.
+- SideLink uses one Apple team for each Apple Account, and no longer renews an app of another team with it. It says so, and that the app you install in its place starts without its data.
+- When Apple refuses a sign-in before it looks at the password, SideLink says so instead of blaming the password, says what to do, and does not try again by itself. An Apple Account that waits for you says why, on your computer and in the iPhone app.
+- On Windows, the part that makes the machine identity works. Before, Windows stopped it, and signing in to Apple ended with half a message.
+- On Windows, a password or a user name with a letter such as é or ü no longer gets in the way of signing in. Before, Apple could get such a password garbled and call it wrong.
+- A saved Apple session is checked before SideLink signs in again.
+- An App ID or device that Apple already knows is adopted instead of failing.
+- `NOTICE` and the packaged app list the bundled Python parts and their licenses.
+- Signing needs no extra tools, and leaves your own keychain alone.
+- Signing works on a Mac without Xcode. An app can take half a minute longer there.
+- The Windows app can pair your device and read its details.
+- The Windows and Linux apps sign an app like a Mac does. Before, they damaged its program.
+- The Windows and Linux apps find the new version when they update themselves. Before, they asked for files that were not there.
+- The Linux app needs a system as new as Ubuntu 24.04 or Debian 13.
+- An install or renewal in the last two weeks of the signing certificate gets a new one first. When Apple has no room for both, the apps signed with the old one are renewed right after. When there is no new one, your apps use the one that still works, and SideLink tries again later. However many apps you have, it asks Apple only a few times a day, and it says when it asks again.
+- When a part of an app cannot be signed, the install stops and names that part.
+- SideLink tries to sign an app on your computer before it asks Apple for anything. A file that cannot be signed is stopped there. So is an app that is made for a simulator, locked for an App Store account, or too new for your device. Before, it could use up an App ID and a certificate.
+- When the file of an app was changed after you uploaded it, SideLink installs nothing and says so. Before, it installed the other app under the old name.
+- SideLink installs an app without its watch app or App Clip, because it cannot sign those, and says so. Before, a device could refuse the whole app.
+- A file with more than one app in it is refused. Before, SideLink could sign another app than the one it showed.
+- SideLink says when the computer has too little free space to sign an app, before it starts.
+- Every program and library in an app is signed, wherever it lies. That includes a framework inside another one, and a library next to the program as in apps built for testing.
+- A very large app has time enough to be signed, also on a slow or busy Mac. Before, unpacking stopped after a minute.
+- The largest app file is 2 GB. The page said 4 GB, but a file above 2 GB was called broken after the upload. Unpacked, an app can take up to 4 GB.
+- On Windows and Linux, signing a large app no longer takes several times its size in memory, and SideLink keeps answering meanwhile.
+- When Apple wants a code or refuses your password, SideLink asks you once and waits, instead of trying again and again. One code works for every waiting app, a wrong one ends nothing, and you can ask for a new one or get it by text message.
+- SideLink ends a certificate only when that helps: when Apple has no room for a new one, or when your app lasts longer without an older one of SideLink's own. Apps signed with it may not open until they are renewed.
+- A cancelled install changes nothing more at Apple, and neither does one whose device has left in the middle.
+- The certificate and the App IDs of an app that is being installed cannot be replaced or deleted until that is done.
+- Setting the clock of your computer makes no wait shorter or longer.
+- Apple decides how many App IDs you can make. SideLink only counts.
+- An app file or Apple Account that is in use cannot be deleted. A broken app file says what is wrong with it.
+- A renewal counts only when the app lasts longer than before, or when it replaces a certificate that has ended. An install that has started on the device can no longer be cancelled.
+- Automatic renewal has one switch for your computer and all paired devices. You can change it on the computer or in the iPhone app. If you had turned it off in the iPhone app, the setting of your computer counts now, so check it after you update. The iPhone app also goes by the setting of a computer with an older SideLink.
+- Automatic renewal checks soon after a device appears. An app whose renewal keeps failing is tried less often, and you hear about each problem once.
+- The same app file, uploaded again after you deleted it, connects to its apps again.
+- The desktop app stays on port 4010, so a paired iPhone finds it after a restart.
+- The first login can only be made on the computer SideLink runs on, or with a code from its terminal. A reset ends every session and every iPhone's access, except one paired through `SIDELINK_HELPER_TOKEN`: that one stays until you change the setting.
+- Signing out ends that browser's open pages. A new password ends all of them.
+- Your saved Apple session is encrypted, and other users of the computer cannot read SideLink's data.
+- Downloads follow links that move, but never to your computer or home network.
+- SideLink asks Apple to make or end something only once. Without a clear answer it checks Apple's list before it asks again. It waits one minute for an answer, and then the next install goes on.
+- SideLink looks at Apple's list before it decides anything about a certificate. When somebody else ended SideLink's, it says so before it installs anything. The page Apple Account and the iPhone app then call it "Not seen at Apple". Replace on the page Apple Account gets you out of that: SideLink goes by what Apple says about that one certificate, and you can press it again when Apple gave no clear answer.
+- You can get a new certificate four times in an hour and six times in a day for each Apple Account. Replace counts, and so do Install and Renew when they need a new one. After that SideLink says when it works again. What SideLink or the iPhone app renews by itself does not count.
+- When Apple ends your sign-in early, SideLink signs in again once and goes on, also for Replace, but only once a day and only when the last sign-in worked. Otherwise, or if Apple wants a code, the page Apple Account asks you at once.
+- Once something is done, no page and no phone asks you for it again. Until then Today keeps asking, and it says why a renewal failed.
+- When SideLink cannot renew an app as it is, Apps, Today and the iPhone app say the same about it and what helps: a review, its file, or a new install.
+- SideLink asks Apple for nothing while it cannot see the device. When you press Install or Renew, it looks for the device once more.
+- When your disk is full, SideLink saves the end of an install as soon as there is room, and goes on with the next app. Before, renewals could stop until you started it again.
+- When something does not work, the message on your computer also says what to do, and stays long enough to be read. When SideLink does not take an app file, the reason stays on the page until you choose another one.
+- When a list does not load, the page says so, keeps what it had and has a button to try again. Before, Library could say that you have no app files.
+- Install keeps to the app, the devices and the Apple Account you chose. When one of them is gone, it says so and waits for a new choice. Before, it could choose another one for you.
+- Trying an install again takes only the devices where it failed. When SideLink's answer gets lost, the install stays in the window until there is one, and the app is not installed twice.
+- What you type into your own source stays when the page reloads or you open another one. Adding an app that is there already keeps its texts and its other versions. When the source was changed in another window, you see what is there now and choose.
+- A question before something is removed names the app and the device, and says everything that is lost.
+- When signing out does not work, SideLink says so, and that you are still signed in.
+- Looking at the pairing code in a second window no longer replaces it, and a code that is over cannot be copied.
+- An upload or an import that fails after you left Library says so, and its link is still there.
+- The desktop app asks before it quits in the middle of an install or a renewal. Reset SideLink asks too, and deletes everything also when you quit meanwhile.
+- On Linux, opening SideLink a second time no longer leaves a second one running.
+- When you quit SideLink right after the start, it ends. Before, it could show an error or stay.
+- The icon in the menu bar of a Mac is SideLink's mark. Before, it was a black square.
+- When SideLink cannot look for devices, it says so. Before, it looked as if none were connected. A device counts as connected only when SideLink sees it now.
+- Importing settings brings back your own source too, and says what was added, what was there already and what failed. It goes on when you leave the page.
+- An app whose file is gone from your computer asks for it, and takes the same file again. A file you added stays in Library, also when SideLink cannot connect it to its app at once.
+- One source with a mistake no longer stops the others, and a beta is not offered over the finished version.
+- Browse on Sources shows every app. Before, it stopped after 120.
+- When your saved settings do not load, Settings says so and has a button to try again. Before, Save could then remove your webhook address. The switch for automatic renewal no longer jumps back when somebody changes it on a phone meanwhile.
+- On your computer, Tab stays inside an open window, and the focus goes back to the button that opened it. Import on Sources works with the keyboard. Where a browser cannot copy, SideLink says what to do instead.
+- A refused sign-in and a list that does not load are read out to people who use a screen reader.
+- In the last day of an app whose iPhone or iPad is out of reach, Today and the notice on your computer say to bring it back.
+- "Hide successful ones" in Activity leaves the renewals in which nothing was done.
+- Long names fit in the Install window and on Devices, also on a narrow screen.
+- On a narrow screen Install is in the bar at the bottom and covers nothing any more. The bar no longer hides "Delete selected" in Library.
+- SideLink does not start with a key that cannot open your saved accounts. It says which key it needs.
+- When the database is damaged, SideLink says so and what to do. Before, it could be only "file is not a database". An old database that has log lines of deleted tasks opens.
+- Every app that is due says what happens next, in Apps, on Today and in the iPhone app: what it waits for, and when SideLink tries again. It also says when Apple has locked your account.
+- When an older certificate cuts a renewal short, the app still gets the time it can, and SideLink tries for more later.
+- Setup asks for your first app file only once, and you can choose it with the keyboard. Enter sends the sign-in to Apple, there and on the page Apple Account.
+- SideLink's own source is there from the start, without a press on Refresh.
+- A build number is no longer taken for a version, so you are not offered an older app as an update.
+- When a device refuses an app, SideLink says why, and gets a new profile when the old one was the reason.
+- The Sources page on your computer shows your sources and their apps. Before, it stayed empty.
+- The desktop app shows more pictures of the apps in a source, and a sign of its own where one does not load.
+- A source or a link on your home network works over https too.
+- A certificate says "Ends soon" from a week before its end, on your computer and in the iPhone app.
+- The iPhone app loads the pictures of a source only over https.
+- SideLink says everything in plain words, and the same words on your computer and in the iPhone app. Renewing is always called renewing: the button Refresh on an app is now Renew.
+- At the largest text sizes, buttons, badges and boxes in the iPhone app stand under each other, so every word can be read.
+- The iPhone app from 0.8.6 has to be paired again once after you update it. It says so in Today. Your apps and Apple Accounts are still on your computer.
+- In the iPhone app, a file or a link opens the page of that app first. It says which device and Apple Account will be used, and you change them in Settings. Before, it was installed at once.
+- A large app file over slow Wi-Fi is no longer cut off after 5 minutes. An upload can take up to 3 hours.
+- When a file from your iPhone is too large or the pairing is over, the iPhone app can say so. Before, that answer could get lost on the way.
+- When your computer could not look for devices, the iPhone app says what helps. On Windows that can be iTunes.
+- You can move or copy SideLink's data folder. It finds its app files in the new place, and a copy never deletes the files of the original.
+- The iPhone app says at the top of Installed which apps need you and what to do. It asks Apple for your App IDs only when you press Check with Apple, and says so when that does not work. It shows each device's own dates, and offers Cancel only while something can still be cancelled. It says where Apple's code went, can ask for an SMS, and never stops an install because of its own count.
+- When something you pressed in the iPhone app does not work, the top of the screen says why, and it stays there until you close it.
+- An install, renewal or reactivation that got no answer is kept in the iPhone app, also when you close it. Today says what became of it, and Retry Install no longer starts a second one.
+- The iPhone app no longer shows an older answer in place of a newer one.
+- Before you remove an Apple Account, the iPhone app names every app that SideLink can then no longer renew, and until when it works. The question also says that a lock or a wait stays, so nobody removes an account to get around it.
+- In the iPhone app you can enter Apple's code for an install and for a renewal. When Apple sends another code, what you typed for the one before goes, and the window says so.
+- In the iPhone app you can try a source that does not load again, or remove it. What you type for the next link or source stays when the one before it is done.
+- Delete for an App ID in the iPhone app asks Apple once for each press.
+- Your computer, the iPhone app and the official source agree on which version of an app is newer. A preview no longer counts as newer than the release.
+- In the API, `PUT /sources/self-hosted` needs the header `If-Match` with the version it replaces.
+
 ## [0.8.9] - 2026-05-07
 
 ### Fix two concurrency failures uncovered by the v0.8.8 dev-log run

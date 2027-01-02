@@ -1,8 +1,8 @@
 import { Router } from 'express';
 import type { AppContext } from '../context';
-import type { SourceManifest } from '../../shared/types';
 import { listTrustedSources } from '../services/shared-backend';
 import communitySourcesData from '../data/community-sources.json';
+import { AppError } from '../utils/errors';
 
 export function sourceRoutes(ctx: AppContext): Router {
   const router = Router();
@@ -14,7 +14,7 @@ export function sourceRoutes(ctx: AppContext): Router {
   router.post('/', async (req, res, next) => {
     const url = String(req.body?.url ?? '').trim();
     if (!url) {
-      return res.status(400).json({ ok: false, error: 'url is required' });
+      return res.status(400).json({ ok: false, error: 'Enter an address' });
     }
 
     try {
@@ -72,14 +72,13 @@ export function sourceRoutes(ctx: AppContext): Router {
 
   router.put('/self-hosted', (req, res, next) => {
     try {
-      const manifest = req.body as SourceManifest;
-      if (!manifest || typeof manifest.name !== 'string' || !Array.isArray(manifest.apps)) {
-        return res.status(400).json({ ok: false, error: 'Invalid source manifest payload' });
-      }
-      ctx.sources.setSelfHostedManifest(manifest);
-      return res.json({ ok: true });
+      // A proxy that packs the answers marks the version as weak. It is still the same one.
+      const seen = req.get('If-Match')?.replace(/^W\//, '');
+      if (!seen) throw new AppError('SOURCE_VERSION_MISSING', 'This save does not say which version of your source it replaces, so nothing was saved. Load the page again', 428);
+      const { source, version } = ctx.sources.replaceSelfHosted(req.body, seen);
+      res.set('ETag', version).json({ ok: true, data: source });
     } catch (error) {
-      return next(error);
+      next(error);
     }
   });
 

@@ -3,6 +3,7 @@
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
+const { assertSupportedNodeVersion } = require('./check-node-version.cjs');
 
 const rootDir = path.resolve(__dirname, '..');
 const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
@@ -12,6 +13,7 @@ const run = (command, args) => {
   const result = spawnSync(command, args, {
     cwd: rootDir,
     env: process.env,
+    shell: process.platform === 'win32',
     stdio: 'inherit'
   });
 
@@ -39,7 +41,7 @@ const checkNodeNative = () => {
 
   return {
     ok: (result.status ?? 1) === 0,
-    output: [result.stdout, result.stderr].filter(Boolean).join('\n').trim()
+    output: [result.stdout, result.stderr, result.error?.message].filter(Boolean).join('\n').trim()
   };
 };
 
@@ -53,12 +55,13 @@ const tryPrebuild = () => {
 
 const rebuildForNode = () => {
   // eslint-disable-next-line no-console
-  console.log('[node:preflight] No prebuild available. Rebuilding better-sqlite3 from source (requires C++ compiler)...');
+  console.log('[node:preflight] Installing the Node binding from the locked package (upstream prebuild or C++ build)...');
   fs.rmSync(betterSqliteBuildDir, { recursive: true, force: true });
-  run(npmCmd, ['rebuild', 'better-sqlite3', '--build-from-source']);
+  run(npmCmd, ['rebuild', 'better-sqlite3']);
 };
 
 const main = () => {
+  assertSupportedNodeVersion();
   const first = checkNodeNative();
   if (first.ok) {
     // eslint-disable-next-line no-console
@@ -76,7 +79,8 @@ const main = () => {
     }
   }
 
-  // Fall back to compiling from source
+  // The package installer downloads its own versioned prebuild first,
+  // then compiles from source if one is unavailable.
   rebuildForNode();
 
   const second = checkNodeNative();

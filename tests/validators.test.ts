@@ -105,7 +105,7 @@ describe('Request Validators', () => {
   });
 
   describe('appleSignIn', () => {
-    it('passes valid Apple ID', async () => {
+    it('passes valid Apple Account', async () => {
       const result = await runValidator(validators.appleSignIn, {
         appleId: 'user@icloud.com',
         password: 'mypassword',
@@ -113,7 +113,7 @@ describe('Request Validators', () => {
       expect(result.nextCalled).toBe(true);
     });
 
-    it('rejects non-email Apple ID', async () => {
+    it('rejects non-email Apple Account', async () => {
       const result = await runValidator(validators.appleSignIn, {
         appleId: 'not-an-email',
         password: 'mypassword',

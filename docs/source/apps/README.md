@@ -13,6 +13,11 @@ If you want this folder to behave like a live drop zone while you work, run `npm
 
 The source feed is also regenerated during `npm run verify`, so you can't forget.
 
+The script stops, and writes nothing, when:
+
+- a picture that belongs in this repository is missing, or is in Apple's own PNG format, which browsers cannot show
+- the app file asks for a permission that `appPermissions.privacy` does not name
+
 ## Multiple versions
 
 If you add multiple `.ipa` files with the same bundle ID, the generator keeps them under one app entry and appends multiple `versions[]` entries instead of failing on a duplicate bundle ID.
@@ -46,7 +51,7 @@ All fields are optional. Anything you omit gets a sensible default.
   "versionDescription":   "What's new",         // default: "Version X.Y.Z"
   "appPermissions": {
     "entitlements": ["com.apple.security.application-groups"],
-    "privacy": ["Camera: Used for AR features"]
+    "privacy": ["Camera: Used for AR features"] // one for each NS…UsageDescription in Info.plist
   }
 }
 ```
@@ -72,6 +77,6 @@ If the app is meant to be visible to normal users, add a companion JSON file so 
 - a human-readable description
 - version notes
 - a dedicated icon URL
-- explicit privacy permission descriptions when relevant
+- a line for each permission the app asks for
 
 Without the companion JSON, the generator only has what it can infer from the IPA itself.

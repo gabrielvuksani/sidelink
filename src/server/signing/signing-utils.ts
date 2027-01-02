@@ -4,7 +4,9 @@
 
 import path from 'node:path';
 import fs from 'node:fs/promises';
+import { nameInApp } from '../utils/app-file';
 import { parsePlistFile, writePlistFile } from '../utils/plist';
+import { SigningError, describeError } from '../utils/errors';
 
 // ─── Constants ──────────────────────────────────────────────────────
 
@@ -34,23 +36,26 @@ export async function rewriteBundleIdentifiers(
   const plists = await findInfoPlists(appPath);
 
   for (const plistPath of plists) {
-    try {
-      const plist = await parsePlistFile(plistPath);
-      const currentId = String(plist['CFBundleIdentifier'] || '');
+    // One that cannot be read names nothing (e.g., binary-only frameworks)
+    const plist = await parsePlistFile(plistPath).catch(() => ({} as Record<string, unknown>));
+    const currentId = String(plist['CFBundleIdentifier'] || '');
 
-      if (currentId === from) {
-        plist['CFBundleIdentifier'] = to;
-      } else if (currentId.startsWith(from + '.')) {
-        // Sub-bundle: remap prefix
-        plist['CFBundleIdentifier'] = to + currentId.slice(from.length);
-      } else {
-        continue; // Not related to our bundle
-      }
-
-      await writePlistFile(plistPath, plist);
-    } catch {
-      // Skip plists that can't be parsed (e.g., binary-only frameworks)
+    if (currentId === from) {
+      plist['CFBundleIdentifier'] = to;
+    } else if (currentId.startsWith(from + '.')) {
+      // Sub-bundle: remap prefix
+      plist['CFBundleIdentifier'] = to + currentId.slice(from.length);
+    } else {
+      continue; // Not related to our bundle
     }
+
+    await writePlistFile(plistPath, plist).catch((error: unknown) => {
+      const holder = path.basename(path.dirname(plistPath));
+      // With its old identifier a phone refuses an app or an extension. For the rest it does not matter.
+      if (/\.(?:app|appex)$/.test(holder)) {
+        throw new SigningError('INFO_NOT_WRITTEN', `SideLink could not write its own identifier into the Info.plist of ${nameInApp(holder)} (${describeError(error)}). Try again, or get the app from another source.`);
+      }
+    });
   }
 }
 
@@ -71,6 +76,32 @@ export async function findInfoPlists(dir: string): Promise<string[]> {
   }
 
   return results;
+}
+
+// ─── Program Names ──────────────────────────────────────────────────
+
+/**
+ * An app file names the program of the app and of each extension. A path there
+ * could make a signer change a file outside its work folder, so only plain file
+ * names pass, by the rules of every system.
+ */
+export async function assertPlainProgramNames(dir: string): Promise<void> {
+  for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      await assertPlainProgramNames(fullPath);
+    } else if (entry.name.toLowerCase() === 'info.plist') {
+      // A file that cannot be read as a plist names no program.
+      const plist = await parsePlistFile(fullPath).catch(() => null);
+      const name = String(plist?.['CFBundleExecutable'] || 'none');
+      if (name === '.' || name === '..' || path.posix.basename(name) !== name || path.win32.basename(name) !== name) {
+        throw new SigningError(
+          'UNSAFE_PROGRAM_NAME',
+          'This app file has an unsafe program name, so SideLink did not sign it. Get the app from a source you trust.',
+        );
+      }
+    }
+  }
 }
 
 // ─── Entitlement Building ───────────────────────────────────────────

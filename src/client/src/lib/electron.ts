@@ -28,7 +28,9 @@ export interface SidelinkElectronAPI {
   markRendererReady(): void;
   quit(): void;
   relaunch(): void;
-  resetFresh(): Promise<void>;
+  /** False when somebody let a task go on instead. */
+  resetFresh(): Promise<boolean>;
+  recoverDashboardAccess(request: { username: string; newPassword: string }): Promise<{ status: 'recovered' | 'cancelled' }>;
 
   // Window controls
   minimize(): void;
@@ -46,7 +48,6 @@ export interface SidelinkElectronAPI {
   onUpdaterEvent(callback: (event: UpdaterEvent) => void): () => void;
 
   // Native dialogs
-  openFile(opts?: { title?: string; filters?: Array<{ name: string; extensions: string[] }>; multiple?: boolean; directory?: boolean }): Promise<string[] | null>;
   saveFile(opts?: { title?: string; defaultPath?: string; filters?: Array<{ name: string; extensions: string[] }> }): Promise<string | null>;
   showMessage(opts: { type?: string; title?: string; message: string; detail?: string; buttons?: string[] }): Promise<number>;
 
@@ -94,32 +95,4 @@ export function openExternal(url: string): void {
   } else {
     window.open(url, '_blank', 'noopener,noreferrer');
   }
-}
-
-/**
- * Show a native file open dialog (Electron only).
- * Returns null in browser mode.
- */
-export async function pickFile(opts?: {
-  title?: string;
-  filters?: Array<{ name: string; extensions: string[] }>;
-}): Promise<string[] | null> {
-  const api = getElectronAPI();
-  if (!api) return null;
-  return api.openFile({
-    title: opts?.title ?? 'Select File',
-    filters: opts?.filters,
-    multiple: false,
-  });
-}
-
-/**
- * Pick an IPA file specifically.
- */
-export async function pickIpaFile(): Promise<string | null> {
-  const paths = await pickFile({
-    title: 'Select IPA File',
-    filters: [{ name: 'iOS App', extensions: ['ipa'] }],
-  });
-  return paths?.[0] ?? null;
 }

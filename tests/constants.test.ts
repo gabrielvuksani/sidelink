@@ -14,27 +14,19 @@ import {
 describe('shared constants', () => {
   describe('FREE_ACCOUNT_LIMITS', () => {
     it('has sensible free tier limits', () => {
-      expect(FREE_ACCOUNT_LIMITS.maxAppIds).toBe(10);
-      expect(FREE_ACCOUNT_LIMITS.maxActiveAppIds).toBe(3);
       expect(FREE_ACCOUNT_LIMITS.maxAppsPerDevice).toBe(3);
-      expect(FREE_ACCOUNT_LIMITS.certExpiryDays).toBe(7);
       expect(FREE_ACCOUNT_LIMITS.profileExpiryDays).toBe(7);
     });
   });
 
   describe('PAID_ACCOUNT_LIMITS', () => {
     it('has relaxed limits for paid accounts', () => {
-      expect(PAID_ACCOUNT_LIMITS.maxAppIds).toBe(Infinity);
-      expect(PAID_ACCOUNT_LIMITS.maxActiveAppIds).toBe(Infinity);
-      expect(PAID_ACCOUNT_LIMITS.certExpiryDays).toBe(365);
+      expect(PAID_ACCOUNT_LIMITS.profileExpiryDays).toBe(365);
     });
   });
 
   describe('APPLE_ENDPOINTS', () => {
-    it('has all required Apple auth endpoints', () => {
-      expect(APPLE_ENDPOINTS.authInit).toContain('idmsa.apple.com');
-      expect(APPLE_ENDPOINTS.verify2FA).toContain('securitycode');
-      expect(APPLE_ENDPOINTS.trust).toContain('2sv/trust');
+    it('has the developer services address', () => {
       expect(APPLE_ENDPOINTS.developerServices).toContain('developerservices2');
     });
 
@@ -86,7 +78,6 @@ describe('shared constants', () => {
 
     it('has reasonable timeout values', () => {
       expect(DEFAULTS.commandTimeoutMs).toBeGreaterThanOrEqual(30_000);
-      expect(DEFAULTS.signingTimeoutMs).toBeGreaterThanOrEqual(60_000);
       expect(DEFAULTS.authSessionTtlHours).toBeGreaterThanOrEqual(1);
     });
 

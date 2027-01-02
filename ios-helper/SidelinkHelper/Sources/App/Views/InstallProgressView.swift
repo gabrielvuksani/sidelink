@@ -1,12 +1,22 @@
 import SwiftUI
 
+/// The small word beside a step. The sign before the step is green or red, and these words have to be read.
+func installStepWordColor(_ status: String) -> Color {
+    switch status {
+    case "running": return .slAccent
+    case "failed": return Color(uiColor: .label)
+    default: return .slMuted
+    }
+}
+
 struct InstallProgressView: View {
     let job: InstallJobDetailDTO
     let logs: [InstallJobLogDTO]
     @Binding var twoFACode: String
     var onSubmitTwoFA: () -> Void
-    var onRetry: () -> Void
     var isSubmitting: Bool
+    var codeNews: String? = nil
+    var commandDisabledReason: String? = nil
     var showsVerboseLogs: Bool = true
     @State private var showVerboseLogs = true
 
@@ -14,117 +24,89 @@ struct InstallProgressView: View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Install Progress")
+                    Text("Steps")
                         .font(.headline)
-                    Text("Live status for the current install job")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Text(statusLabel(job.status))
+                Text(job.statusText)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(statusColor(job.status))
+                    .foregroundStyle(statusTone.color)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
-                    .background(statusColor(job.status).opacity(0.12), in: Capsule())
+                    .background(statusTone.color.opacity(0.12), in: .badge)
             }
-
-            // if job.status == "completed" {
-            //     VStack(spacing: 8) {
-            //         Image(systemName: "checkmark.seal.fill")
-            //             .font(.system(size: 36))
-            //             .foregroundStyle(.green)
-            //         Text("App Installed")
-            //             .font(.headline)
-            //             .foregroundStyle(.green)
-            //     }
-            //     .frame(maxWidth: .infinity)
-            //     .padding(.vertical, 8)
-            //     .onAppear { triggerSuccessHaptic() }
-            // } else if job.status == "failed" {
-            //     VStack(spacing: 8) {
-            //         Image(systemName: "xmark.octagon.fill")
-            //             .font(.system(size: 36))
-            //             .foregroundStyle(.red)
-            //         Text("Install Failed")
-            //             .font(.headline)
-            //             .foregroundStyle(.red)
-            //         if let error = job.error, !error.isEmpty {
-            //             Text(SidelinkLogRedaction.sanitize(error))
-            //                 .font(.caption)
-            //                 .foregroundStyle(.secondary)
-            //                 .multilineTextAlignment(.center)
-            //         }
-            //         Button {
-            //             onRetry()
-            //         } label: {
-            //             Label("Retry", systemImage: "arrow.clockwise")
-            //         }
-            //         .buttonStyle(.bordered)
-            //         .controlSize(.small)
-            //         .disabled(isSubmitting)
-            //     }
-            //     .frame(maxWidth: .infinity)
-            //     .padding(.vertical, 8)
-            //     .onAppear { triggerErrorHaptic() }
-            // } else {
-            //     HStack {
-            //         Text("Status")
-            //             .foregroundStyle(.secondary)
-            //         Spacer()
-            //         Text(statusLabel(job.status))
-            //             .font(.subheadline.bold())
-            //             .foregroundStyle(statusColor(job.status))
-            //     }
-            // }
 
             if job.status == "waiting_2fa" {
                 VStack(alignment: .leading, spacing: 12) {
-                    Label("Verification Required", systemImage: "lock.shield.fill")
+                    Label("Apple wants a code", systemImage: "lock.shield.fill")
                         .font(.headline)
                         .foregroundStyle(.orange)
-                    Text(twoFAMessage)
+                    Text(job.detail)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    TextField("6-digit 2FA code", text: $twoFACode)
+                    if let codeNews {
+                        Text(codeNews)
+                            .font(.caption.weight(.semibold))
+                    }
+                    TextField("6-digit code", text: $twoFACode)
+                        .accessibilityLabel("Code from Apple")
                         .keyboardType(.numberPad)
                         .textContentType(.oneTimeCode)
                         .font(.system(.title3, design: .monospaced).weight(.semibold))
                         .sidelinkField()
+                        .disabled(commandDisabledReason != nil)
                     Button {
                         onSubmitTwoFA()
                     } label: {
                         Label("Submit Code", systemImage: "checkmark.circle")
                             .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(twoFACode.count != 6 || isSubmitting)
+                    .sidelinkProminentButton()
+                    .disabled(twoFACode.count != 6 || isSubmitting || commandDisabledReason != nil)
+                    .accessibilityHint(commandDisabledReason ?? "Sends this code to your computer.")
+                    if let commandDisabledReason {
+                        Label(commandDisabledReason, systemImage: "clock.badge.exclamationmark")
+                            .labelStyle(.sidelinkMessage)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .accessibilityElement(children: .combine)
+                    }
                 }
                 .padding(16)
                 .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
             }
 
             ForEach(job.steps) { step in
-                HStack(spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
                     stepIcon(for: step.status)
-                        .frame(width: 22)
-                    Text(stepDisplayName(step.name))
-                        .font(.subheadline)
-                    Spacer()
-                    Text(step.status.capitalized)
-                        .font(.caption)
-                        .foregroundStyle(stepStatusColor(step.status))
+                        .sidelinkIconColumn()
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 10) {
+                            Text(installStepLabel(step.name))
+                                .font(.subheadline)
+                                .foregroundStyle(step.status == "pending" ? Color.slMuted : .primary)
+                            Spacer()
+                            Text(installStepStateLabel(step.status, jobStatus: job.status))
+                                .font(.caption)
+                                .foregroundStyle(installStepWordColor(step.status))
+                        }
+                        if let note = step.note {
+                            Text(note)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                 }
-                .opacity(step.status == "pending" ? 0.5 : 1.0)
                 .padding(.vertical, 2)
             }
 
-            if job.status == "completed" {
+            if job.status == "completed", job.operationKind == .install {
                 VStack(alignment: .leading, spacing: 8) {
-                    Label("Trust Developer Profile", systemImage: "person.badge.shield.checkmark")
+                    Label("If the App Does Not Open", systemImage: "person.badge.shield.checkmark")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.orange)
-                    Text("If the app shows a \"Verify App\" error on first launch, open **Settings → General → VPN & Device Management** and tap **Trust** on the developer profile.")
+                    Text("The first time, your device may ask you to verify the app. Open **Settings → General → VPN & Device Management**, choose your Apple Account and tap **Trust**.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -135,9 +117,9 @@ struct InstallProgressView: View {
 
             if showsVerboseLogs && !logs.isEmpty {
                 DisclosureGroup(isExpanded: $showVerboseLogs) {
-                    InstallVerboseLogConsole(logs: logs, maxHeight: 210)
+                    InstallVerboseLogConsole(logs: logs, state: .loaded, maxHeight: 210)
                 } label: {
-                    Label("Verbose Install Log", systemImage: "terminal")
+                    Label("Log", systemImage: "terminal")
                 }
                 .padding(.top, 6)
             }
@@ -166,83 +148,37 @@ struct InstallProgressView: View {
         }
     }
 
-    private func stepDisplayName(_ name: String) -> String {
-        let map: [String: String] = [
-            "validate": "Validate IPA",
-            "authenticate": "Authenticate",
-            "provision": "Provision Profile",
-            "sign": "Sign App",
-            "install": "Install to Device",
-            "register": "Register App",
-        ]
-        return map[name.lowercased()] ?? name.capitalized
+    private var statusTone: TodayLedgerTone {
+        installStatusTone(job.status, outcome: job.outcome)
     }
-
-    private func stepStatusColor(_ status: String) -> Color {
-        switch status {
-        case "completed": return .green
-        case "running": return .blue
-        case "failed": return .red
-        case "skipped": return .secondary
-        default: return .secondary
-        }
-    }
-
-    private func statusLabel(_ status: String) -> String {
-        switch status {
-        case "queued": return "Queued"
-        case "running": return "Running"
-        case "waiting_2fa": return "Waiting for 2FA"
-        case "completed": return "Completed"
-        case "failed": return "Failed"
-        default: return status.capitalized
-        }
-    }
-
-    private func statusColor(_ status: String) -> Color {
-        switch status {
-        case "completed": return .green
-        case "failed": return .red
-        case "waiting_2fa": return .orange
-        case "running": return .blue
-        default: return .secondary
-        }
-    }
-
-    private var twoFAMessage: String {
-        switch job.currentStep {
-        case "provision":
-            return "Apple needs a fresh verification code before provisioning can continue. Approve the trusted-device prompt if it appears, then enter the 6-digit code here."
-        default:
-            return "SideLink is waiting on Apple account verification. Enter the 6-digit code from your trusted device or SMS to resume the install."
-        }
-    }
-
-    private func triggerSuccessHaptic() {
-        let generator = UINotificationFeedbackGenerator()
-        generator.notificationOccurred(.success)
-    }
-
-    private func triggerErrorHaptic() {
-        let generator = UINotificationFeedbackGenerator()
-        generator.notificationOccurred(.error)
-    }
-
 }
 
 struct InstallVerboseLogConsole: View {
     let logs: [InstallJobLogDTO]
+    let state: LoadState
     let maxHeight: CGFloat
+    var retry: () async -> Void = {}
 
     private var visibleLogs: ArraySlice<InstallJobLogDTO> {
         logs.suffix(220)
     }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let problem = state.problem {
+                MayBeOutOfDate(text: logs.isEmpty ? "The log did not load. \(problem)" : "The log may be out of date. \(problem)", retry: retry)
+            }
+            if !logs.isEmpty || state.problem == nil {
+                console
+            }
+        }
+    }
+
+    private var console: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 if logs.isEmpty {
-                    Text("Waiting for live install output…")
+                    Text(state == .loaded ? "Nothing in the log yet." : "Loading the log…")
                         .font(.system(size: 11, weight: .regular, design: .monospaced))
                         .foregroundStyle(Color(red: 0.62, green: 0.67, blue: 0.74))
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -250,7 +186,7 @@ struct InstallVerboseLogConsole: View {
                 } else {
                     LazyVStack(alignment: .leading, spacing: 6) {
                         if logs.count > visibleLogs.count {
-                            Text("Showing latest \(visibleLogs.count) of \(logs.count) log lines.")
+                            Text("The last \(visibleLogs.count) of \(logs.count) lines.")
                                 .font(.system(size: 11, weight: .regular, design: .monospaced))
                                 .foregroundStyle(Color(red: 0.62, green: 0.67, blue: 0.74))
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -284,10 +220,10 @@ struct InstallVerboseLogConsole: View {
     }
 
     private func logLine(_ line: InstallJobLogDTO) -> String {
-        let time = String(line.at.suffix(8))
+        let time = SidelinkDateFormatting.timeOfDay(line.at)
         let sanitizedMessage = SidelinkLogRedaction.sanitize(line.message)
         if let step = line.step {
-            return "[\(time)] [\(step)] \(sanitizedMessage)"
+            return "[\(time)] [\(installStepLabel(step))] \(sanitizedMessage)"
         }
         return "[\(time)] \(sanitizedMessage)"
     }

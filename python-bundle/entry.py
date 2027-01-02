@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
 """
-Sidelink Unified Python Entry Point
-====================================
-Single binary that bundles anisette, GSA auth, and pymobiledevice3.
-Dispatched via --command argument.
+The entry point of sidelink-python, the bundled program for Apple sign-in and
+for talking to phones. Its --command says which. The machine identity comes from
+a program of its own, see programs.py.
 
-This gets compiled into a standalone executable via PyInstaller so
-end users never need to install Python.
+PyInstaller makes a program of this, so nobody has to install Python.
 
 Usage:
-  sidelink-python --command anisette
   sidelink-python --command gsa-auth      < request.json
-  sidelink-python --command pmd3 usbmux list --usb
+  sidelink-python --command pmd3 usbmux list
+  sidelink-python --command check
   sidelink-python --command version
 """
 
@@ -21,17 +19,31 @@ import argparse
 import importlib
 import importlib.util
 import os
+import types
 import warnings
 
 warnings.filterwarnings(
     'ignore',
     message='Unable to find acceptable character detection dependency.*',
 )
+# requests knows chardet only up to version 5. The newer one that comes along works too.
+warnings.filterwarnings('ignore', message="urllib3 .* doesn't match a supported version!")
 
-def load_gsa_helper_module():
-    """Load the bundled GSA helper module in both frozen and development modes."""
+def leave_out_the_tunnel_driver():
+    """
+    On Windows pymobiledevice3 loads a network driver, wintun.dll, before it does
+    anything else. It is for tunnels, which SideLink never opens, and it has terms
+    of its own. So the program comes without it.
+    """
+    if sys.platform == 'win32':
+        sys.modules['pytun_pmd3'] = types.ModuleType('pytun_pmd3')
+        sys.modules['pytun_pmd3'].TunTapDevice = None
+
+
+def load_helper_module(module_name, filename, asset_directory):
+    """Load a bundled helper script in both frozen and development modes."""
     try:
-        return importlib.import_module('sidelink_gsa_auth')
+        return importlib.import_module(module_name)
     except ImportError:
         pass
 
@@ -54,9 +66,9 @@ def load_gsa_helper_module():
         if not root:
             continue
         for candidate in [
-            os.path.join(root, 'gsa_helper_assets', 'gsa-auth-helper.py'),
-            os.path.join(root, 'sidelink_gsa_auth', 'gsa-auth-helper.py'),
-            os.path.join(root, 'scripts', 'gsa-auth-helper.py'),
+            os.path.join(root, asset_directory, filename),
+            os.path.join(root, module_name, filename),
+            os.path.join(root, 'scripts', filename),
         ]:
             normalized = os.path.normpath(candidate)
             if normalized in seen:
@@ -68,7 +80,7 @@ def load_gsa_helper_module():
         if not os.path.isfile(helper_path):
             continue
 
-        spec = importlib.util.spec_from_file_location('sidelink_gsa_auth_runtime', helper_path)
+        spec = importlib.util.spec_from_file_location(f'{module_name}_runtime', helper_path)
         if spec is None or spec.loader is None:
             continue
 
@@ -76,16 +88,21 @@ def load_gsa_helper_module():
         spec.loader.exec_module(module)
         return module
 
-    raise ImportError('Could not locate bundled GSA auth helper script')
+    raise ImportError(f'Could not locate bundled helper script: {filename}')
+
+def load_gsa_helper_module():
+    return load_helper_module('sidelink_gsa_auth', 'gsa-auth-helper.py', 'gsa_helper_assets')
+
 
 def main():
     parser = argparse.ArgumentParser(description='Sidelink Python Helper')
     parser.add_argument('--command', required=True,
-                        choices=['anisette', 'gsa-auth', 'pmd3', 'version', 'check'],
+                        choices=['gsa-auth', 'pmd3', 'version', 'check'],
                         help='Which helper to run')
     parser.add_argument('rest', nargs=argparse.REMAINDER, help='Additional arguments for pmd3')
 
     args = parser.parse_args()
+    leave_out_the_tunnel_driver()
 
     if args.command == 'version':
         print(json.dumps({
@@ -99,11 +116,12 @@ def main():
     if args.command == 'check':
         # Verify all dependencies are available
         checks = {}
-        for mod_name in ['anisette', 'srp', 'pbkdf2', 'requests', 'cryptography', 'pymobiledevice3']:
+        phone_commands = [f'pymobiledevice3.cli.{name}' for name in ('usbmux', 'lockdown', 'remote', 'apps', 'provision')]
+        for mod_name in ['srp', 'pbkdf2', 'requests', 'cryptography', 'truststore', 'pymobiledevice3', *phone_commands]:
             try:
                 importlib.import_module(mod_name)
                 checks[mod_name] = True
-            except ImportError as e:
+            except Exception as e:
                 checks[mod_name] = str(e)
 
         try:
@@ -116,12 +134,9 @@ def main():
         except Exception as e:
             checks['gsa_auth'] = str(e)
 
-        print(json.dumps({'ok': all(v is True for v in checks.values()), 'modules': checks}))
-        return
-
-    if args.command == 'anisette':
-        run_anisette()
-        return
+        whole = all(v is True for v in checks.values())
+        print(json.dumps({'ok': whole, 'modules': checks}))
+        sys.exit(0 if whole else 1)
 
     if args.command == 'gsa-auth':
         run_gsa_auth()
@@ -131,54 +146,14 @@ def main():
         run_pmd3(args.rest)
         return
 
-def run_anisette():
-    """Generate anisette headers — same logic as scripts/anisette-helper.py"""
-    try:
-        import truststore
-        truststore.inject_into_ssl()
-    except ImportError:
-        pass
-
-    try:
-        from anisette import Anisette
-    except ImportError:
-        print(json.dumps({'error': 'anisette package not installed'}))
-        sys.exit(1)
-
-    try:
-        ani = Anisette.init()
-        headers = ani.get_data()
-        print(json.dumps(headers))
-    except Exception as e:
-        print(json.dumps({'error': str(e)}))
-        sys.exit(1)
-
 def run_gsa_auth():
-    """Run GSA auth commands — reads JSON from stdin, writes JSON to stdout.
-    
-    This is the same protocol as scripts/gsa-auth-helper.py but imported
-    directly rather than spawned as a separate script.
-    """
-    # Read request from stdin
-    input_data = sys.stdin.read()
-    if not input_data.strip():
-        print(json.dumps({'error': 'No input provided'}))
-        sys.exit(1)
-
-    try:
-        request = json.loads(input_data)
-    except json.JSONDecodeError as e:
-        print(json.dumps({'error': f'Invalid JSON input: {str(e)}'}))
-        sys.exit(1)
-
+    """Run sign-in commands with the same helper and errors development uses."""
     try:
         helper_module = load_gsa_helper_module()
-        handle_command = getattr(helper_module, 'handle_command')
-        result = handle_command(request)
-        print(json.dumps(result))
     except Exception as e:
-        print(json.dumps({'error': str(e), 'error_type': type(e).__name__}))
+        print(json.dumps({'error': True, 'error_code': -102, 'error_message': str(e)}))
         sys.exit(1)
+    helper_module.main()
 
 def run_pmd3(extra_args):
     """Run pymobiledevice3 commands by delegating to its CLI."""

@@ -3,33 +3,38 @@ import UniformTypeIdentifiers
 
 struct InstalledTab: View {
     @ObservedObject var model: HelperViewModel
+    @ScaledMetric(relativeTo: .caption) private var helpIconSize: CGFloat = 24
     @State private var deleteConfirmation: DestructiveConfirmation?
     @State private var showImportOptions = false
     @State private var showImportURLSheet = false
     @State private var showFileImporter = false
     @State private var isRefreshingSurface = false
     @State private var isRefreshingAllInstalls = false
+    @State private var appleSheetMode: AppleAccountSheetMode?
+    @State private var importTask: Task<Void, Never>?
+    @State private var importedFile: IpaArtifactDTO?
+    @State private var showsImportedFile = false
+
+    /// On every device, because Renew All renews them all. Those on the device for new installs come first.
+    private var apps: [InstalledAppDTO] {
+        let isChosen = { (app: InstalledAppDTO) in app.deviceUdid == model.selectedDeviceUdid }
+        return model.installedApps.filter(isChosen) + model.installedApps.filter { !isChosen($0) }
+    }
 
     private var activeApps: [InstalledAppDTO] {
-        model.installedApps.filter { ($0.status ?? "active") != "deactivated" }
+        apps.filter(\.isActive)
     }
 
     private var deactivatedApps: [InstalledAppDTO] {
-        model.installedApps.filter { ($0.status ?? "active") == "deactivated" }
+        apps.filter { !$0.isActive }
     }
 
-    private var weeklyIdsUsed: Int {
-        model.config?.freeAccountUsage?.weeklyAppIdsUsedByAccount?.values.reduce(0, +) ?? 0
-    }
+    private var appsState: LoadState { model.loadState(.apps) }
+    private var filesState: LoadState { model.loadState(.files) }
 
-    private var hiddenConsumers: Int {
-        model.appIds.filter { appId in
-            !model.installedApps.contains(where: {
-                $0.accountId == appId.accountId &&
-                $0.originalBundleId == appId.originalBundleId &&
-                ($0.status ?? "active") != "deactivated"
-            })
-        }.count
+    /// App IDs no app on a phone needs. Nil when an older computer does not say.
+    private var unusedAppIds: Int? {
+        model.appIds.contains { $0.inUse == nil } ? nil : model.appIds.filter { $0.inUse == false }.count
     }
 
     var body: some View {
@@ -47,7 +52,7 @@ struct InstalledTab: View {
                         VStack(spacing: 10) {
                             ProgressView()
                                 .controlSize(.large)
-                            Text(isRefreshingAllInstalls ? "Refreshing all apps..." : "Refreshing...")
+                            Text(isRefreshingAllInstalls ? "Asking your computer to renew all apps..." : "Refreshing...")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.secondary)
                         }
@@ -108,19 +113,32 @@ struct InstalledTab: View {
             } message: {
                 Text(deleteConfirmation?.message ?? "")
             }
-            .confirmationDialog("Import App", isPresented: $showImportOptions, titleVisibility: .visible) {
-                Button("Import from URL") {
+            .confirmationDialog("Import an App File", isPresented: $showImportOptions, titleVisibility: .visible) {
+                Button("Import from a Link") {
                     showImportURLSheet = true
                 }
-                Button("Upload from Files") {
+                Button("Choose in Files") {
                     showFileImporter = true
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Add an IPA from a remote URL or pick one from Files, then SideLink will open the install console automatically.")
+                Text("Its page opens, and you can install it there.")
             }
-            .sheet(isPresented: $showImportURLSheet) {
-                InstalledImportURLSheet(model: model)
+            .sheet(isPresented: $showImportURLSheet, onDismiss: { showsImportedFile = importedFile != nil }) {
+                InstalledImportURLSheet(model: model) { importedFile = $0 }
+                    .keepsProblems(of: model)
+            }
+            .sheet(item: $appleSheetMode) { mode in
+                AppleAccountSheet(model: model, mode: mode)
+                    .keepsProblems(of: model)
+            }
+            .navigationDestination(isPresented: $showsImportedFile) {
+                if let importedFile {
+                    AppDetailView(model: model, ipa: importedFile)
+                }
+            }
+            .onChange(of: showsImportedFile) { _, isShown in
+                if !isShown { importedFile = nil }
             }
             .fileImporter(
                 isPresented: $showFileImporter,
@@ -134,17 +152,22 @@ struct InstalledTab: View {
 
     private var installedContent: some View {
         VStack(spacing: 24) {
+            if let importTask {
+                SendingAppFile { importTask.cancel() }
+                    .padding(.horizontal, 20)
+            }
+            needsOwnerCard
             installedHero
             developerTrustBanner
-            ppqTroubleshootingSection
+            doesNotOpenSection
             installedControlStrip
 
             if !model.appIdUsage.isEmpty {
                 quotaBoard
             }
 
-            if let limits = model.config?.freeAccountLimits {
-                signingLimitsCard(limits)
+            if let limits = model.config?.freeAccountLimits, let apps = model.freeAppsOnSelectedDevice {
+                signingLimitsCard(limits, used: apps.used)
             }
 
             installedSections
@@ -152,41 +175,68 @@ struct InstalledTab: View {
         }
     }
 
+    /// Today sends people here to review an app, so what to do comes first.
     @ViewBuilder
-    private var ppqTroubleshootingSection: some View {
-        if !activeApps.isEmpty {
-            DisclosureGroup {
-                VStack(alignment: .leading, spacing: 16) {
-                    Text("Apple's PPQ system checks sideloaded apps against their servers. If the bundle ID matches a known App Store app or your certificate is flagged, the app will show \"Unable to Verify App\".")
+    private var needsOwnerCard: some View {
+        let stopped = activeApps.filter { model.stop(of: $0) != nil }
+        if !stopped.isEmpty {
+            VStack(alignment: .leading, spacing: 14) {
+                Label(
+                    stopped.count == 1 ? "1 app needs you" : "\(stopped.count) apps need you",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.headline)
+                .foregroundStyle(Color.slWarning)
+
+                let steps = RenewalStop.allCases.flatMap { stop in stopped.filter { model.stop(of: $0) == stop }.compactMap(model.whatToDo) }
+                ForEach(steps.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }, id: \.self) { step in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(stopped.filter { model.whatToDo($0) == step }.map(nameAndPlace).formatted(.list(type: .and)))
+                            .font(.subheadline.weight(.semibold))
+                        Text(step)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+
+                // One that has to be installed again cannot be renewed after that either.
+                let waiting = stopped.filter { model.stop(of: $0) != .installAgain }.count
+                if waiting > 0 {
+                    Text("SideLink cannot renew \(waiting == 1 ? "it" : "them") until then.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .liquidPanel()
+            .padding(.horizontal, 20)
+        }
+    }
 
-                    VStack(alignment: .leading, spacing: 12) {
-                        ppqFixRow(
-                            icon: "checkmark.shield",
-                            color: .green,
-                            title: "Randomize Bundle IDs",
-                            detail: "Use the \"Randomize Bundle ID\" toggle when installing. This is enabled by default in SideLink."
-                        )
-                        ppqFixRow(
-                            icon: "arrow.triangle.2.circlepath",
-                            color: .blue,
-                            title: "Rotate Certificate",
-                            detail: "In the desktop app, go to Apple ID → Certificates → Rotate to create a fresh signing certificate."
-                        )
-                        ppqFixRow(
-                            icon: "iphone",
-                            color: .purple,
-                            title: "Toggle Developer Mode",
-                            detail: "Settings → Privacy & Security → Developer Mode. Toggle off, restart, then re-enable when prompted."
-                        )
-                        ppqFixRow(
-                            icon: "network",
-                            color: .orange,
-                            title: "Block PPQ Servers",
-                            detail: "Use NextDNS or AdGuard to block ppq.apple.com to prevent Apple from verifying the developer certificate."
-                        )
-                    }
+    @ViewBuilder
+    private var doesNotOpenSection: some View {
+        if !activeApps.isEmpty {
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 12) {
+                    helpRow(
+                        icon: "network",
+                        color: .orange,
+                        title: "Check the Internet Connection",
+                        detail: "Your device has to be online while you trust an app for the first time."
+                    )
+                    helpRow(
+                        icon: "calendar",
+                        color: .blue,
+                        title: "Look at the Date",
+                        detail: "An expired app does not open. Its card below says when it expires. Renew it, then it opens again."
+                    )
+                    helpRow(
+                        icon: "checkmark.seal",
+                        color: .green,
+                        title: "Look at the Certificate",
+                        detail: "In Settings here, open Certificates. If yours has ended, go to Apple Account in SideLink on your computer, replace it there, then renew your apps."
+                    )
                 }
                 .padding(.top, 8)
             } label: {
@@ -195,27 +245,29 @@ struct InstalledTab: View {
                         .font(.body.weight(.medium))
                         .foregroundStyle(.orange)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("App Verification Troubleshooting")
+                        Text("It Still Does Not Open?")
                             .font(.subheadline.weight(.semibold))
-                        Text("Fix \"Unable to Verify App\" errors")
+                        Text("What else to look at, also with \"Unable to Verify App\"")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                    .multilineTextAlignment(.leading)
                 }
             }
-            .tint(.secondary)
+            // The title takes this colour too.
+            .tint(Color.primary)
             .padding(16)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
             .padding(.horizontal, 20)
         }
     }
 
-    private func ppqFixRow(icon: String, color: Color, title: String, detail: String) -> some View {
+    private func helpRow(icon: String, color: Color, title: String, detail: String) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: icon)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(color)
-                .frame(width: 24, height: 24)
+                .frame(width: helpIconSize, height: helpIconSize)
                 .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -229,14 +281,12 @@ struct InstalledTab: View {
 
     @ViewBuilder
     private var installedSections: some View {
-        if model.isLoading && model.installedApps.isEmpty {
-            VStack(spacing: 10) {
-                SkeletonRow(lineCount: 2)
-                SkeletonRow(lineCount: 2)
-                SkeletonRow(lineCount: 2)
+        LoadedList(state: appsState, isEmpty: apps.isEmpty, retry: refreshInstalledSurface) {
+            if appsState.problem == nil, let problem = model.loadState(.renewals).problem {
+                MayBeOutOfDate(text: "SideLink could not check when your apps are renewed, so that may be out of date. \(problem)", retry: refreshInstalledSurface)
             }
-            .padding(.horizontal, 20)
-        } else if model.installedApps.isEmpty {
+            appSections
+        } empty: {
             VStack(spacing: 16) {
                 ZStack {
                     Circle()
@@ -246,10 +296,10 @@ struct InstalledTab: View {
                         .font(.system(size: 48))
                         .foregroundStyle(.secondary.opacity(0.4))
                 }
-                Text("No installed apps")
+                Text("No Installed Apps")
                     .font(.title3.bold())
                     .foregroundStyle(.secondary)
-                Text("Import an IPA with the plus button, or install from Home, Search, or Sources. Signed apps will appear here with expiry tracking and refresh actions.")
+                Text("Add an app file with the plus button, or install one from Search or Sources.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -257,64 +307,20 @@ struct InstalledTab: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 40)
-        } else if !activeApps.isEmpty {
-            VStack(alignment: .leading, spacing: 12) {
-                SidelinkSectionIntro(eyebrow: "Installed", title: "Active installs", subtitle: "Apps currently managed by SideLink, with expiry and refresh actions front and center.")
-                    .padding(.horizontal, 20)
-
-                LazyVStack(spacing: 12) {
-                    ForEach(activeApps) { install in
-                        installedAppCard(install)
-                            .padding(.horizontal, 20)
-                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                Button(role: .destructive) {
-                                    deleteConfirmation = DestructiveConfirmation(
-                                        title: "Remove App",
-                                        message: "Remove \(install.appName ?? install.originalBundleId) from your installed apps? This cannot be undone.",
-                                        buttonLabel: "Remove"
-                                    ) {
-                                        Task { await model.deleteInstalledApp(install.id) }
-                                    }
-                                } label: {
-                                    Label("Remove", systemImage: "trash")
-                                }
-                            }
-                    }
-                }
-            }
         }
+        .padding(.horizontal, 20)
 
-        if !deactivatedApps.isEmpty {
+        if !model.unmanagedInstalledApps.isEmpty || model.loadState(.otherApps).problem != nil {
             VStack(alignment: .leading, spacing: 12) {
-                SidelinkSectionIntro(eyebrow: "Archive", title: "Deactivated", subtitle: "Keep rarely used apps nearby without spending an active free-account slot.")
+                SidelinkSectionIntro(eyebrow: "On \(model.deviceName(model.selectedDeviceUdid))", title: "Not from SideLink", subtitle: "SideLink does not renew these.")
                     .padding(.horizontal, 20)
 
-                LazyVStack(spacing: 12) {
-                    ForEach(deactivatedApps) { install in
-                        installedAppCard(install)
-                            .padding(.horizontal, 20)
-                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                Button(role: .destructive) {
-                                    deleteConfirmation = DestructiveConfirmation(
-                                        title: "Remove App",
-                                        message: "Remove \(install.appName ?? install.originalBundleId) from your installed apps? This cannot be undone.",
-                                        buttonLabel: "Remove"
-                                    ) {
-                                        Task { await model.deleteInstalledApp(install.id) }
-                                    }
-                                } label: {
-                                    Label("Remove", systemImage: "trash")
-                                }
-                            }
-                    }
+                LoadedList(state: model.loadState(.otherApps), isEmpty: model.unmanagedInstalledApps.isEmpty, retry: refreshInstalledSurface) {
+                    EmptyView()
+                } empty: {
+                    EmptyView()
                 }
-            }
-        }
-
-        if !model.unmanagedInstalledApps.isEmpty {
-            VStack(alignment: .leading, spacing: 12) {
-                SidelinkSectionIntro(eyebrow: "Device Inventory", title: "Installed outside SideLink", subtitle: "These apps are present on the selected device but are not being tracked for signing or refresh. This mirrors the desktop installed audit view.")
-                    .padding(.horizontal, 20)
+                .padding(.horizontal, 20)
 
                 LazyVStack(spacing: 10) {
                     ForEach(model.unmanagedInstalledApps) { app in
@@ -330,7 +336,7 @@ struct InstalledTab: View {
                                     .lineLimit(1)
                             }
                             Spacer()
-                            PillBadge(text: "Untracked", color: .slWarning, small: true)
+                            PillBadge(text: "Not renewed", color: .slWarning, small: true)
                         }
                         .padding(16)
                         .liquidPanel()
@@ -341,17 +347,39 @@ struct InstalledTab: View {
         }
     }
 
+    @ViewBuilder
+    private var appSections: some View {
+        if !activeApps.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                SidelinkSectionIntro(eyebrow: "Installed", title: "Active Apps", subtitle: "SideLink installed these and renews them where it can.")
+
+                LazyVStack(spacing: 12) {
+                    ForEach(activeApps) { install in
+                        installedAppCard(install)
+                    }
+                }
+            }
+        }
+
+        if !deactivatedApps.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                SidelinkSectionIntro(eyebrow: "Deactivated", title: "Not on a Device", subtitle: "SideLink kept their install settings, so you can put them back, but not the data that was in them.")
+
+                LazyVStack(spacing: 12) {
+                    ForEach(deactivatedApps) { install in
+                        installedAppCard(install)
+                    }
+                }
+            }
+        }
+    }
+
     private var librarySection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SidelinkSectionIntro(eyebrow: "Library", title: "Ready to install", subtitle: "Your imported IPAs stay here so you can jump back into signing without leaving this tab.")
+            SidelinkSectionIntro(eyebrow: "Library", title: "Ready to Install", subtitle: "Your app files, saved on your computer.")
                 .padding(.horizontal, 20)
 
-            if model.ipas.isEmpty {
-                Text("Imported IPAs and uploaded files live here once you add them from the plus button.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 20)
-            } else {
+            LoadedList(state: filesState, isEmpty: model.ipas.isEmpty, retry: refreshInstalledSurface) {
                 LazyVStack(spacing: 0) {
                     ForEach(model.ipas) { ipa in
                         NavigationLink {
@@ -360,38 +388,54 @@ struct InstalledTab: View {
                             libraryRow(ipa)
                         }
                         .buttonStyle(.plain)
-                        .padding(.horizontal, 20)
                     }
                 }
+            } empty: {
+                Text("Add an app file with the plus button.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
+            .padding(.horizontal, 20)
         }
     }
 
     private var installedHero: some View {
         VStack(alignment: .leading, spacing: 18) {
-            SidelinkSectionIntro(eyebrow: "Installed", title: "A sharper view of what SideLink manages", subtitle: "Active installs, expiry risk, and your ready-to-sign library stay visible without the clutter of every unrelated device app.")
+            SidelinkSectionIntro(eyebrow: "Installed", title: "Your Apps", subtitle: "When each one expires, and your app files.")
 
-            HStack(spacing: 12) {
-                SidelinkStatusTile(label: "Active", value: "\(activeApps.count)", detail: "Managed installs", tint: .slAccent)
-                SidelinkStatusTile(label: "Library", value: "\(model.ipas.count)", detail: "Ready to sign", tint: .slAccent2)
-                SidelinkStatusTile(label: "Hidden", value: "\(hiddenConsumers)", detail: "Extra App IDs", tint: .slWarning)
+            SidelinkTileRow {
+                SidelinkStatusTile(label: "Active", value: appsState.number(activeApps.count), detail: "Installed apps", tint: .slAccent)
+                SidelinkStatusTile(label: "Library", value: filesState.number(model.ipas.count), detail: "App files", tint: .slAccent2)
+                if let unusedAppIds {
+                    SidelinkStatusTile(label: "Unused", value: model.loadState(.appIds).number(unusedAppIds), detail: "App IDs", tint: .slWarning)
+                }
             }
         }
         .liquidPanel()
         .padding(.horizontal, 20)
     }
 
-    private var quotaBoard: some View {
+    var quotaBoard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            SidelinkSectionIntro(eyebrow: "Quota", title: "App ID consumers", subtitle: "Free-account pressure comes from App IDs, not just the installs you can see. Extensions and leftover identifiers surface here too.")
+            SidelinkSectionIntro(eyebrow: "Apple Account", title: "App IDs", subtitle: "Each app and each extension needs one, and a free Apple Account can only make a few each week.")
                 .padding(.horizontal, 20)
+
+            CheckAppIDsWithAppleButton(model: model)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .padding(.horizontal, 20)
+
+            if let problem = model.loadState(.appIds).problem {
+                MayBeOutOfDate(text: "This may be out of date. \(problem)", retry: model.loadAppIds)
+                    .padding(.horizontal, 20)
+            }
 
             VStack(spacing: 12) {
                 ForEach(model.appIdUsage) { usage in
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(usage.appleId)
+                                AddressText(usage.appleId)
                                     .font(.subheadline.bold())
                                 Text(usage.teamId)
                                     .font(.caption.monospaced())
@@ -401,10 +445,7 @@ struct InstalledTab: View {
                             PillBadge(text: "\(appIdConsumers(for: usage.accountId).count) IDs", color: .slAccent2, small: true)
                         }
 
-                        VStack(alignment: .leading, spacing: 8) {
-                            quotaMeter(label: "Active App IDs", used: usage.active, limit: usage.maxActive)
-                            quotaMeter(label: "Created This Week", used: usage.weeklyCreated, limit: usage.maxWeekly)
-                        }
+                        quotaMeter(label: "Made by SideLink in the last 7 days", used: usage.weeklyCreated, limit: usage.weeklyLimit)
 
                         VStack(spacing: 8) {
                             ForEach(appIdConsumers(for: usage.accountId)) { consumer in
@@ -416,9 +457,16 @@ struct InstalledTab: View {
                                             .font(.caption2.monospaced())
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
+                                        if let app = consumer.usedBy {
+                                            Text("Used by \(app)")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
                                     }
                                     Spacer()
-                                    PillBadge(text: consumerBadgeText(for: consumer), color: consumerBadgeColor(for: consumer), small: true)
+                                    if consumer.inUse == false {
+                                        PillBadge(text: "Unused", color: .slWarning, small: true)
+                                    }
                                 }
                                 .padding(12)
                                 .background((Color.white.opacity(0.05)), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -432,44 +480,31 @@ struct InstalledTab: View {
         }
     }
 
-    private func signingLimitsCard(_ limits: HelperConfigDTO.FreeAccountLimitsDTO) -> some View {
+    private func signingLimitsCard(_ limits: HelperConfigDTO.FreeAccountLimitsDTO, used: Int) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 20) {
                 SlotGaugeRing(
-                    used: activeApps.count,
+                    used: used,
                     total: limits.maxActiveApps,
                     size: 72
                 )
-                .accessibilityLabel("Installed app slots")
+                .accessibilityLabel("Apps on \(model.signingDeviceDisplayName)")
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Signing Status")
+                    Text("Room on the Device")
                         .font(.headline)
-                    Text("\(activeApps.count) of \(limits.maxActiveApps) active slots in use")
+                    Text("\(used) of \(limits.maxActiveApps) apps on \(model.signingDeviceDisplayName)")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    if model.isAtFreeSlotLimit {
-                        PillBadge(text: "Limit Reached", color: .slWarning, small: true)
+                    if used >= limits.maxActiveApps {
+                        PillBadge(text: "Apple may refuse more", color: .slWarning, small: true)
                     }
                 }
                 Spacer()
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Weekly App IDs")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    LinearGaugeBar(
-                        fraction: min(1, Double(weeklyIdsUsed) / Double(max(limits.maxNewAppIdsPerWeek, 1))),
-                        height: 6
-                    )
-                    Text("\(weeklyIdsUsed) / \(limits.maxNewAppIdsPerWeek)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-
-                Text("Certificates last \(limits.certValidityDays) days on free accounts.")
+                Text("Apps installed with a free Apple Account last \(limits.certValidityDays) days, then they need a renewal.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -482,10 +517,10 @@ struct InstalledTab: View {
     private var developerTrustBanner: some View {
         if !activeApps.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                Label("Verify App?", systemImage: "person.badge.shield.checkmark")
+                Label("If an App Does Not Open", systemImage: "person.badge.shield.checkmark")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.orange)
-                Text("If a newly installed app shows a \"Verify App\" error, open **Settings → General → VPN & Device Management** and tap **Trust** on the developer profile. This is required once per signing certificate.")
+                Text("The first time, your device may ask you to verify the app. Open **Settings → General → VPN & Device Management**, choose your Apple Account and tap **Trust**. You do this once for each certificate.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -497,8 +532,11 @@ struct InstalledTab: View {
     }
 
     private var installedControlStrip: some View {
-        HStack(alignment: .center, spacing: 14) {
+        SidelinkRow(spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
+                if let condition = mostUrgentCondition {
+                    PillBadge(text: condition.text, color: condition.color, small: true)
+                }
                 Text(controlStripTitle)
                     .font(.subheadline.weight(.semibold))
                 Text(controlStripSubtitle)
@@ -518,7 +556,7 @@ struct InstalledTab: View {
                     } else {
                         Image(systemName: "arrow.triangle.2.circlepath")
                     }
-                    Text(isRefreshingAllInstalls ? "Refreshing" : "Refresh All")
+                    Text(isRefreshingAllInstalls ? "Asking" : "Renew All")
                         .font(.caption.weight(.semibold))
                 }
                 .padding(.horizontal, 12)
@@ -526,13 +564,7 @@ struct InstalledTab: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(!model.isPaired || activeApps.isEmpty || isRefreshingAllInstalls)
-        }
-        .overlay(alignment: .topTrailing) {
-            if let mostUrgent = mostUrgentRefreshState {
-                PillBadge(text: mostUrgentRefreshText(for: mostUrgent), color: mostUrgentRefreshColor(for: mostUrgent), small: true)
-                    .padding(12)
-            }
+            .disabled(!model.isPaired || !activeApps.contains { model.stop(of: $0) == nil } || isRefreshingAllInstalls)
         }
         .liquidPanel()
         .padding(.horizontal, 20)
@@ -541,24 +573,18 @@ struct InstalledTab: View {
     private func handleImportSelection(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
-            guard let url = urls.first else { return }
-            Task {
+            guard let url = urls.first, importTask == nil else { return }
+            importTask = Task {
                 let didAccess = url.startAccessingSecurityScopedResource()
-                defer {
-                    if didAccess {
-                        url.stopAccessingSecurityScopedResource()
-                    }
+                // iOS would stop a long upload when the screen goes dark.
+                UIApplication.shared.isIdleTimerDisabled = true
+                importedFile = await model.importFile(at: url)
+                UIApplication.shared.isIdleTimerDisabled = false
+                if didAccess {
+                    url.stopAccessingSecurityScopedResource()
                 }
-
-                do {
-                    let fileName = url.lastPathComponent
-                    let data = try await Task.detached(priority: .userInitiated) {
-                        try Data(contentsOf: url, options: [.mappedIfSafe])
-                    }.value
-                    await model.importLocalIpa(fileName: fileName, fileData: data)
-                } catch {
-                    model.errorMessage = error.localizedDescription
-                }
+                importTask = nil
+                showsImportedFile = importedFile != nil
             }
         case .failure(let error):
             model.errorMessage = error.localizedDescription
@@ -571,7 +597,6 @@ struct InstalledTab: View {
         isRefreshingSurface = true
         defer { isRefreshingSurface = false }
         await model.refreshAll()
-        await model.loadAppIds(sync: true)
     }
 
     @MainActor
@@ -584,50 +609,67 @@ struct InstalledTab: View {
 
     private var controlStripTitle: String {
         if isRefreshingAllInstalls {
-            return "Refreshing every managed app"
+            return "Asking your computer to renew your apps"
         }
         if isRefreshingSurface {
-            return "Refreshing installed status"
+            return "Updating this list"
         }
-        if activeApps.isEmpty {
-            return "Your install surface is ready"
+        if activeApps.isEmpty, appsState == .loaded {
+            return "No Active Apps"
         }
-        return "Keep managed apps current"
+        return "Renew Your Apps"
     }
 
     private var controlStripSubtitle: String {
         if isRefreshingAllInstalls {
-            return "SideLink is re-queueing refreshes across your managed installs."
+            return "This takes a moment."
         }
         if isRefreshingSurface {
-            return "Pulling the latest device, expiry, and library state from your paired server."
+            return "SideLink asks your computer how your apps are."
         }
         if activeApps.isEmpty {
-            return "Pull to refresh anytime, or use the plus button to import another IPA into your library."
+            return appsState == .loaded
+                ? "Add an app file with the plus button, or install one from Search or Sources."
+                : "SideLink does not know your apps yet."
         }
-        return "Use Refresh All when certificates are getting close, and pull to refresh for a quick state sync."
+        if !activeApps.contains(where: { model.stop(of: $0) == nil }) {
+            return "These apps need you first. The top of this screen says what to do."
+        }
+        if model.automaticRenewal == false {
+            return "Automatic renewal is off. Renew All renews the apps that are due. Pull down to update this list."
+        }
+        return "Your computer renews apps by itself when they are due. Renew All starts that now. Pull down to update this list."
     }
 
     // MARK: - App Card with Expiry Progress
-    private func installedAppCard(_ install: InstalledAppDTO) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
+    func installedAppCard(_ install: InstalledAppDTO) -> some View {
+        let stop = stopToEndNow(install)
+        let hasMainButton = stop == nil || (stop == .signIn && model.account(of: install)?.signInWay != .onComputer)
+        let doneOnComputer = hasMainButton || stop == .installAgain ? nil : model.whatToDo(install)
+        // What to do on the computer stands where the button would be, and only there.
+        let words = doneOnComputer == nil ? install.renewalWords(model.renewalState(of: install)) : nil
+        return VStack(alignment: .leading, spacing: 10) {
+            SidelinkRow(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(install.appName ?? install.originalBundleId)
                         .font(.headline)
-                    if let version = install.appVersion, !version.isEmpty {
-                        Text("v\(version)")
+                    if let version = install.versionText {
+                        Text(version)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 6) {
-                    healthBadge(for: install.expiresAt)
+                    if install.mayNotOpen {
+                        statusBadge("May not open", icon: "xmark.seal", color: .slDanger)
+                    } else {
+                        healthBadge(for: install.expiresAt)
+                    }
                     if isExpired(install.expiresAt) {
                         PillBadge(text: "Expired", color: .slDanger, small: true)
                     }
-                    if (install.status ?? "active") == "deactivated" {
+                    if !install.isActive {
                         PillBadge(text: "Deactivated", color: .slWarning, small: true)
                     }
                 }
@@ -637,109 +679,201 @@ struct InstalledTab: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            // Expiry progress bar
-            VStack(alignment: .leading, spacing: 4) {
-                LinearGaugeBar(fraction: expiryFraction(for: install.expiresAt), height: 6)
-
-                HStack(spacing: 4) {
-                    Image(systemName: "clock")
-                        .font(.caption2)
-                    Text(countdownText(for: install.expiresAt))
-                        .font(.caption)
-                }
-                .foregroundStyle(healthColor(for: install.expiresAt))
-            }
-
-            HStack(spacing: 16) {
-                if let lastRefresh = install.lastRefreshAt {
-                    Label(relativeDate(lastRefresh), systemImage: "arrow.clockwise")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                Label("\(install.refreshCount)×", systemImage: "repeat")
-                    .font(.caption2)
+            if model.hasSeveralDevices {
+                Label(install.isActive ? model.deviceName(install.deviceUdid) : "Was on \(model.deviceName(install.deviceUdid))", systemImage: "iphone")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
-            if let refreshState = autoRefreshState(for: install) {
-                HStack(spacing: 12) {
-                    SidelinkStatusTile(
-                        label: "Auto Refresh",
-                        value: refreshState.refreshInProgress ? "Running" : (refreshState.needsRefresh ? "Due Soon" : "Scheduled"),
-                        detail: refreshState.lastError ?? mostUrgentRefreshText(for: refreshState),
-                        tint: mostUrgentRefreshColor(for: refreshState)
-                    )
-                    SidelinkStatusTile(
-                        label: "Expiry",
-                        value: refreshState.isExpired ? "Expired" : countdownText(for: refreshState.expiresAt),
-                        detail: refreshState.lastRefreshAt.map(relativeDate) ?? "No refresh recorded yet",
-                        tint: healthColor(for: refreshState.expiresAt)
-                    )
+            // Without its certificate no day count is true, so the card says what happens next.
+            if install.mayNotOpen {
+                Text(["The certificate it was signed with has ended.", words].compactMap { $0 }.joined(separator: " "))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .font(.subheadline)
+                    .foregroundStyle(Color.slDanger)
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    LinearGaugeBar(fraction: expiryFraction(for: install.expiresAt), height: 6)
+
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock")
+                            .font(.caption2)
+                        Text(countdownText(for: install.expiresAt))
+                            .font(.caption)
+                    }
+                    .foregroundStyle(healthColor(for: install.expiresAt))
                 }
             }
 
-            HStack(spacing: 12) {
-                if (install.status ?? "active") == "deactivated" {
-                    Button {
-                        SidelinkHaptics.impact()
-                        Task { await model.reactivateInstalledApp(install.id) }
-                    } label: {
-                        Label("Reactivate", systemImage: "bolt.badge.a")
-                            .font(.caption.bold())
-                            .frame(maxWidth: .infinity)
+            if install.lastRefreshAt != nil || install.renewalsText != nil {
+                HStack(spacing: 16) {
+                    if let lastRefresh = install.lastRefreshAt {
+                        Label(relativeDate(lastRefresh), systemImage: "arrow.clockwise")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .tint(.slAccent)
-                } else {
-                    Button {
-                        SidelinkHaptics.impact()
-                        Task { await model.triggerRefresh(installId: install.id) }
-                    } label: {
-                        Label("Refresh", systemImage: "arrow.triangle.2.circlepath")
-                            .font(.caption.bold())
-                            .frame(maxWidth: .infinity)
+                    if let renewals = install.renewalsText {
+                        Text(renewals)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .tint(.slAccent)
-                    .accessibilityLabel("Refresh app signing")
-
-                    Button {
-                        SidelinkHaptics.impact(.light)
-                        Task { await model.deactivateInstalledApp(install.id) }
-                    } label: {
-                        Label("Deactivate", systemImage: "pause.circle")
-                            .font(.caption.bold())
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                 }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
 
-                Button(role: .destructive) {
-                    SidelinkHaptics.impact(.light)
-                    deleteConfirmation = DestructiveConfirmation(
-                        title: "Remove App",
-                        message: "Remove \(install.appName ?? install.originalBundleId) from your installed apps? This cannot be undone.",
-                        buttonLabel: "Remove"
-                    ) {
-                        Task { await model.deleteInstalledApp(install.id) }
+            if let refreshState = model.autoRefreshStates.state(of: install) {
+                let condition = RenewalCondition(refreshState, stop: install.renewalStop, automaticRenewal: model.automaticRenewal)
+                let isOff = (refreshState.automaticRenewal ?? model.automaticRenewal) == false
+                SidelinkTileRow {
+                    SidelinkStatusTile(
+                        label: "Renewal",
+                        value: condition == .failed && isOff ? RenewalCondition.byHand.schedule : condition.schedule,
+                        detail: condition == .failed ? refreshState.lastError : condition.text,
+                        tint: condition.color
+                    )
+                    if !install.mayNotOpen {
+                        SidelinkStatusTile(
+                            label: "Expires",
+                            value: refreshState.isExpired ? "Expired" : countdownText(for: refreshState.expiresAt),
+                            detail: refreshState.lastRefreshAt.map(relativeDate) ?? "Not renewed yet",
+                            tint: healthColor(for: refreshState.expiresAt)
+                        )
                     }
-                } label: {
-                    Label("Remove", systemImage: "trash")
-                        .font(.caption.bold())
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+            }
+
+            // With an ended certificate they stand further up.
+            if !install.mayNotOpen, let words {
+                Text(words)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let doneOnComputer {
+                Label {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Do This on Your Computer")
+                            .font(.subheadline.weight(.semibold))
+                        Text(doneOnComputer)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    Image(systemName: "desktopcomputer")
+                        .foregroundStyle(Color.slWarning)
+                }
+                .labelStyle(.sidelinkMessage)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityElement(children: .combine)
+                .sidelinkInsetPanel()
+            }
+
+            // The longest line that fits. At large text sizes the buttons stand under each other.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    mainAction(for: install)
+                    // Without a main button these two fill the line, as on every other card.
+                    otherActions(for: install, in: hasMainButton ? .line : .pair)
+                }
+                VStack(spacing: 10) {
+                    mainAction(for: install)
+                    HStack(spacing: 12) {
+                        otherActions(for: install, in: .pair)
+                    }
+                }
+                VStack(spacing: 10) {
+                    mainAction(for: install)
+                    otherActions(for: install, in: .stack)
+                }
             }
         }
         .liquidPanel()
     }
 
-    private var mostUrgentRefreshState: AutoRefreshStateDTO? {
-        model.autoRefreshStates.sorted { lhs, rhs in
-            refreshPriority(lhs) > refreshPriority(rhs)
-        }.first
+    @ViewBuilder
+    private func mainAction(for install: InstalledAppDTO) -> some View {
+        switch stopToEndNow(install) {
+        case .signIn where model.account(of: install)?.signInWay != .onComputer:
+            mainButton("Sign In Again", systemImage: "person.badge.key") {
+                Task {
+                    guard await model.stillNeedsSignIn(install) else { return }
+                    appleSheetMode = model.account(of: install).map { .signIn(to: $0, pending: model.appleCode(for: $0.appleId)) } ?? .reauth(accountId: install.accountId, opensCode: false)
+                }
+            }
+        case .some:
+            // Nothing here can end it, and the card says above where it is done.
+            EmptyView()
+        case nil where install.isActive:
+            mainButton("Renew", systemImage: "arrow.triangle.2.circlepath") {
+                Task { await model.triggerRefresh(installId: install.id) }
+            }
+            .disabled(install.renewalStop != nil)
+        case nil:
+            mainButton("Reactivate", systemImage: "bolt.badge.a") {
+                Task { await model.reactivateInstalledApp(install.id) }
+            }
+        }
+    }
+
+    private func mainButton(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
+        Button {
+            SidelinkHaptics.impact()
+            action()
+        } label: {
+            Label(title, systemImage: systemImage)
+                .font(.caption.bold())
+                .frame(maxWidth: .infinity)
+        }
+        .sidelinkProminentButton()
+        .controlSize(.small)
+    }
+
+    private enum ActionLayout {
+        case line, pair, stack
+    }
+
+    @ViewBuilder
+    private func otherActions(for install: InstalledAppDTO, in layout: ActionLayout) -> some View {
+        if install.isActive {
+            Button {
+                SidelinkHaptics.impact(.light)
+                deleteConfirmation = DestructiveConfirmation(
+                    title: "Deactivate App",
+                    message: install.deactivationQuestion(on: model.deviceName(install.deviceUdid)),
+                    buttonLabel: "Deactivate"
+                ) {
+                    Task { await model.deactivateInstalledApp(install.id) }
+                }
+            } label: {
+                Label("Deactivate", systemImage: "pause.circle")
+                    .font(.caption.bold())
+                    .fixedSize(horizontal: layout != .stack, vertical: false)
+                    .frame(maxWidth: layout == .line ? nil : .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+
+        Button(role: .destructive) {
+            SidelinkHaptics.impact(.light)
+            deleteConfirmation = DestructiveConfirmation(
+                title: "Stop Tracking App",
+                message: install.stopTrackingQuestion(on: model.deviceName(install.deviceUdid)),
+                buttonLabel: "Stop Tracking"
+            ) {
+                Task { await model.deleteInstalledApp(install.id) }
+            }
+        } label: {
+            Label("Stop Tracking", systemImage: "trash")
+                .font(.caption.bold())
+                .fixedSize(horizontal: layout != .stack, vertical: false)
+                .frame(maxWidth: layout == .line ? nil : .infinity)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+    }
+
+    private var mostUrgentCondition: RenewalCondition? {
+        activeApps.compactMap { app in
+            model.autoRefreshStates.state(of: app).map { RenewalCondition($0, stop: app.renewalStop, automaticRenewal: model.automaticRenewal) }
+        }.max { $0.rawValue < $1.rawValue }
     }
 
     // MARK: - Helpers
@@ -756,19 +890,28 @@ struct InstalledTab: View {
         return max(0, 1.0 - (remaining / totalDays))
     }
 
-    @ViewBuilder
-    private func healthBadge(for iso: String) -> some View {
-        let label = healthLabel(for: iso)
-        let color = healthColor(for: iso)
-        let icon = healthIcon(for: iso)
+    /// Nothing to do for its owner while the computer is at work on it. One that has to be installed again stays so.
+    private func stopToEndNow(_ install: InstalledAppDTO) -> RenewalStop? {
+        if install.renewalStop == .installAgain { return .installAgain }
+        return model.autoRefreshStates.state(of: install)?.refreshInProgress == true ? nil : model.stop(of: install)
+    }
 
+    private func nameAndPlace(_ install: InstalledAppDTO) -> String {
+        let name = install.appName ?? install.originalBundleId
+        return model.hasSeveralDevices ? "\(name) on \(model.deviceName(install.deviceUdid))" : name
+    }
+
+    private func healthBadge(for iso: String) -> some View {
+        statusBadge(healthLabel(for: iso), icon: healthIcon(for: iso), color: healthColor(for: iso))
+    }
+
+    private func statusBadge(_ label: String, icon: String, color: Color) -> some View {
         Label(label.uppercased(), systemImage: icon)
             .font(.caption2.bold())
             .foregroundStyle(color)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .background(color.opacity(0.12))
-            .clipShape(Capsule())
+            .background(color.opacity(0.12), in: .badge)
     }
 
     private func countdownText(for iso: String) -> String {
@@ -797,7 +940,7 @@ struct InstalledTab: View {
         let remainingDays = expires.timeIntervalSinceNow / 86_400
         if remainingDays <= 0 { return "expired" }
         if remainingDays < 1 { return "critical" }
-        if remainingDays <= 3 { return "expiring" }
+        if expires.timeIntervalSinceNow <= model.renewalWindow { return "expiring" }
         return "healthy"
     }
 
@@ -823,122 +966,65 @@ struct InstalledTab: View {
         SidelinkDateFormatting.relativeDate(iso)
     }
 
-    private func autoRefreshState(for install: InstalledAppDTO) -> AutoRefreshStateDTO? {
-        model.autoRefreshStates.first { $0.installedAppId == install.id || $0.bundleId == install.bundleId }
-    }
-
-    private func refreshPriority(_ state: AutoRefreshStateDTO) -> Int {
-        if state.lastError != nil { return 4 }
-        if state.refreshInProgress { return 3 }
-        if state.isExpired { return 2 }
-        if state.needsRefresh { return 1 }
-        return 0
-    }
-
-    private func mostUrgentRefreshText(for state: AutoRefreshStateDTO) -> String {
-        if let lastError = state.lastError, !lastError.isEmpty {
-            return "Refresh issue"
-        }
-        if state.refreshInProgress {
-            return "Refresh running"
-        }
-        if state.isExpired {
-            return "Expired app"
-        }
-        if state.needsRefresh {
-            return "Needs refresh"
-        }
-        return "Refresh healthy"
-    }
-
-    private func mostUrgentRefreshColor(for state: AutoRefreshStateDTO) -> Color {
-        if let lastError = state.lastError, !lastError.isEmpty {
-            return .slDanger
-        }
-        if state.refreshInProgress {
-            return .slAccent2
-        }
-        if state.isExpired || state.needsRefresh {
-            return .slWarning
-        }
-        return .slSuccess
-    }
-
     private func appIdConsumers(for accountId: String) -> [HelperAppIdDTO] {
         model.appIds
             .filter { $0.accountId == accountId }
             .sorted { $0.createdAt > $1.createdAt }
     }
 
-    private func consumerBadgeText(for appId: HelperAppIdDTO) -> String {
-        if model.installedApps.contains(where: { $0.accountId == appId.accountId && $0.originalBundleId == appId.originalBundleId && ($0.status ?? "active") == "deactivated" }) {
-            return "Deactivated"
-        }
-        if model.installedApps.contains(where: { $0.accountId == appId.accountId && $0.originalBundleId == appId.originalBundleId && ($0.status ?? "active") != "deactivated" }) {
-            return "Tracked"
-        }
-        if model.installedApps.contains(where: { $0.accountId == appId.accountId && appId.originalBundleId.hasPrefix($0.originalBundleId + ".") }) {
-            return "Extension"
-        }
-        return "Hidden"
-    }
-
-    private func consumerBadgeColor(for appId: HelperAppIdDTO) -> Color {
-        switch consumerBadgeText(for: appId) {
-        case "Tracked": return .slSuccess
-        case "Deactivated": return .slMuted
-        case "Extension": return .slWarning
-        default: return .slDanger
-        }
-    }
-
-    private func quotaMeter(label: String, used: Int, limit: Int) -> some View {
+    private func quotaMeter(label: String, used: Int, limit: Int?) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(label)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("\(used) / \(limit)")
+                Text(limit.map { "\(used) / \($0)" } ?? "\(used)")
                     .font(.caption.bold().monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            LinearGaugeBar(
-                fraction: min(1, Double(used) / Double(max(limit, 1))),
-                height: 6
-            )
+            if let limit {
+                LinearGaugeBar(
+                    fraction: min(1, Double(used) / Double(max(limit, 1))),
+                    height: 6
+                )
+            }
         }
     }
 
     private func libraryRow(_ ipa: IpaArtifactDTO) -> some View {
         HStack(spacing: 12) {
-            if let uiImage = SidelinkImageDecoder.decodeBoundedBase64(ipa.iconData) {
-                Image(uiImage: uiImage)
-                    .resizable()
-                    .appIconStyle(size: 44)
-            } else {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(.secondary.opacity(0.12))
-                    .frame(width: 44, height: 44)
-                    .overlay {
-                        Image(systemName: "app.fill")
-                            .foregroundStyle(.secondary)
+            SidelinkRow {
+                HStack(spacing: 12) {
+                    if let uiImage = SidelinkImageDecoder.decodeBoundedBase64(ipa.iconData) {
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .appIconStyle(size: 44)
+                    } else {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(.secondary.opacity(0.12))
+                            .frame(width: 44, height: 44)
+                            .overlay {
+                                Image(systemName: "app.fill")
+                                    .foregroundStyle(.secondary)
+                            }
                     }
-            }
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(ipa.bundleName)
-                    .font(.subheadline.bold())
-                Text("\(ipa.bundleId) · v\(ipa.bundleShortVersion)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(ipa.bundleName)
+                            .font(.subheadline.bold())
+                        Text("\(ipa.bundleId) · v\(ipa.bundleShortVersion)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
 
-            Spacer()
+                Spacer()
 
-            if model.installedApps.contains(where: { $0.bundleId == ipa.bundleId || $0.originalBundleId == ipa.bundleId }) {
-                PillBadge(text: "Installed", color: .slSuccess, small: true)
+                if model.isOnSelectedDevice(bundleId: ipa.bundleId) {
+                    PillBadge(text: "Installed", color: .slSuccess, small: true)
+                }
             }
 
             Image(systemName: "chevron.right")
@@ -949,39 +1035,140 @@ struct InstalledTab: View {
     }
 }
 
-private struct InstalledImportURLSheet: View {
+/// While a file goes to the computer. Everything else can be used meanwhile.
+struct SendingAppFile: View {
+    let cancel: () -> Void
+
+    var body: some View {
+        SidelinkRow {
+            HStack(spacing: 12) {
+                ProgressView()
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Sending the App File")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Keep SideLink open until your computer has it.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityElement(children: .combine)
+
+            Spacer(minLength: 0)
+
+            Button("Cancel", role: .cancel, action: cancel)
+                .buttonStyle(.bordered)
+        }
+        .liquidPanel()
+    }
+}
+
+/// What automatic renewal is doing for an app, least urgent first.
+enum RenewalCondition: Int {
+    case healthy
+    case byHand
+    case due
+    case expired
+    case running
+    case failed
+    case needsOwner
+
+    /// `automaticRenewal` is what the phone knows of the setting. An older computer does not say it for each app.
+    init(_ state: AutoRefreshStateDTO, stop: RenewalStop?, automaticRenewal: Bool? = nil) {
+        if stop ?? state.stop != nil, !state.refreshInProgress {
+            self = .needsOwner
+        } else if state.lastError?.isEmpty == false {
+            self = .failed
+        } else if state.refreshInProgress {
+            self = .running
+        } else if state.isExpired {
+            self = .expired
+        } else {
+            self = state.isDue ?? state.needsRefresh ? .due : (state.automaticRenewal ?? automaticRenewal) == false ? .byHand : .healthy
+        }
+    }
+
+    var text: String {
+        switch self {
+        case .healthy: return "By itself, when due"
+        case .byHand: return "Automatic renewal is off"
+        case .due: return "Due for renewal"
+        case .expired: return "Expired"
+        case .running: return "In progress"
+        case .failed: return "The last one failed"
+        case .needsOwner: return "Needs you"
+        }
+    }
+
+    var schedule: String {
+        switch self {
+        case .healthy, .failed: return "Scheduled"
+        case .byHand: return "By hand"
+        case .due, .expired: return "Due"
+        case .running: return "In progress"
+        case .needsOwner: return "Stopped"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .healthy: return .slSuccess
+        case .byHand: return .slMuted
+        case .due, .expired, .needsOwner: return .slWarning
+        case .running: return .slAccent2
+        case .failed: return .slDanger
+        }
+    }
+}
+
+struct InstalledImportURLSheet: View {
     @ObservedObject var model: HelperViewModel
+    let onImported: (IpaArtifactDTO) -> Void
+    @State private var importTask: Task<Void, Never>?
+    /// The app of the link before, when another link is here already.
+    @State private var added: String?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Import IPA from URL") {
+                if let added {
+                    Label("\(added) is in Library now.", systemImage: "checkmark.circle")
+                        .foregroundStyle(Color.slSuccess)
+                }
+                Section(header: Text("Import from a Link").foregroundStyle(Color.slMuted)) {
                     TextField("https://example.com/app.ipa", text: $model.importURL)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .keyboardType(.URL)
 
-                    Text("Paste a direct IPA download link. SideLink will import it and open the install console immediately.")
+                    Text("Paste a link that leads straight to an .ipa file. Its page opens then, and you can install it there.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
 
                     Button {
-                        Task {
-                            await model.importFromURL()
-                            if model.errorMessage == nil {
-                                dismiss()
-                            }
+                        importTask = Task {
+                            added = nil
+                            guard let imported = await model.importFromURL() else { return }
+                            // The next link stays here until it is sent too.
+                            guard model.importURL.isEmpty else { return added = imported.bundleName }
+                            onImported(imported)
+                            dismiss()
                         }
                     } label: {
-                        Label("Import and Install", systemImage: "square.and.arrow.down")
-                            .frame(maxWidth: .infinity)
+                        if model.isLoading {
+                            ProgressView()
+                                .accessibilityLabel("Importing")
+                                .frame(maxWidth: .infinity)
+                        } else {
+                            Label("Import App File", systemImage: "square.and.arrow.down")
+                                .frame(maxWidth: .infinity)
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .sidelinkProminentButton()
                     .disabled(model.importURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.isLoading)
                 }
             }
-            .navigationTitle("Import App")
+            .navigationTitle("Import an App File")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -989,6 +1176,8 @@ private struct InstalledImportURLSheet: View {
                 }
             }
         }
+        .onDisappear { importTask?.cancel() }
+        .showsProblems(of: model)
         .presentationDetents([.medium])
     }
 }

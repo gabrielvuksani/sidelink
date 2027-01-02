@@ -60,6 +60,24 @@ describe('paths utility', () => {
     });
   });
 
+  describe('findBundledProgram', () => {
+    it.each(['sidelink-python', 'sidelink-identity'] as const)('finds %s as one file and inside its own folder, and not the other one', (program) => {
+      const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue('/workspace');
+      const file = process.platform === 'win32' ? `${program}.exe` : program;
+      const dist = path.join('/workspace', 'python-bundle', 'dist', `${process.platform}-${process.arch}`);
+      const other = program === 'sidelink-python' ? 'sidelink-identity' : 'sidelink-python';
+      for (const place of [path.join(dist, file), path.join(dist, program, file)]) {
+        const existsSpy = vi.spyOn(fs, 'existsSync').mockImplementation((candidate) => candidate === place);
+        const statSpy = vi.spyOn(fs, 'statSync').mockImplementation(() => ({ isFile: () => true }) as fs.Stats);
+        expect(pathsMod.findBundledProgram(program)).toBe(place);
+        expect(pathsMod.findBundledProgram(other)).toBeNull();
+        existsSpy.mockRestore();
+        statSpy.mockRestore();
+      }
+      cwdSpy.mockRestore();
+    });
+  });
+
   describe('getPythonBinaryPath', () => {
     it('prefers a local bundled helper under python-bundle/dist over the venv fallback', () => {
       const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue('/workspace');
@@ -124,14 +142,14 @@ describe('paths utility', () => {
     });
   });
 
-  describe('ensureDir', () => {
+  describe('ensurePrivateDir', () => {
     it('creates and returns the directory path', async () => {
       const fs = await import('node:fs');
       const os = await import('node:os');
       const tmpDir = path.join(os.tmpdir(), `sidelink-test-${Date.now()}`);
 
       try {
-        pathsMod.ensureDir(tmpDir);
+        pathsMod.ensurePrivateDir(tmpDir);
         expect(fs.existsSync(tmpDir)).toBe(true);
       } finally {
         // Cleanup
@@ -145,8 +163,8 @@ describe('paths utility', () => {
       const tmpDir = path.join(os.tmpdir(), `sidelink-test2-${Date.now()}`);
 
       try {
-        pathsMod.ensureDir(tmpDir);
-        pathsMod.ensureDir(tmpDir); // Should not throw
+        pathsMod.ensurePrivateDir(tmpDir);
+        pathsMod.ensurePrivateDir(tmpDir); // Should not throw
         expect(fs.existsSync(tmpDir)).toBe(true);
       } finally {
         try { fs.rmdirSync(tmpDir); } catch { /* ignore */ }

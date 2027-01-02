@@ -14,6 +14,8 @@ struct APIEnvelope<T: Decodable>: Decodable {
     let ok: Bool
     let data: T?
     let error: String?
+    /// Beside the data: what did not work on the way. Only for a question that goes to Apple.
+    let problem: String?
 }
 
 struct PairResponse: Decodable {
@@ -45,7 +47,7 @@ struct HelperConfigDTO: Decodable {
 
     let serverName: String?
     let serverVersion: String?
-    let schedulerEnabled: Bool
+    var schedulerEnabled: Bool
     let schedulerCheckIntervalMs: Int
     let capabilities: CapabilitiesDTO?
     let freeAccountLimits: FreeAccountLimitsDTO?
@@ -74,7 +76,7 @@ struct HelperSourceDTO: Decodable, Identifiable {
     let cachedManifest: SourceManifestDTO?
 }
 
-struct AccountDTO: Decodable, Identifiable {
+struct AccountDTO: Decodable, Identifiable, Equatable {
     let id: String
     let appleId: String
     let teamId: String
@@ -83,6 +85,64 @@ struct AccountDTO: Decodable, Identifiable {
     let status: String
     let lastAuthAt: String?
     let createdAt: String?
+    /// Why it waits for its owner, in the computer's words. An older one says nothing.
+    var waitsBecause: String? = nil
+    /// What its owner has to do. An older computer does not say that.
+    var needs: String? = nil
+
+    enum SignInWay {
+        /// The computer tries again with what it has saved.
+        case saved
+        /// What is saved cannot work, so there has to be something to type.
+        case form
+        /// Only there its owner can say that the account is not locked at Apple.
+        case onComputer
+    }
+
+    var signInWay: SignInWay {
+        switch needs ?? status {
+        case "unlock", "locked": return .onComputer
+        case "password", "session_expired": return .form
+        default: return .saved
+        }
+    }
+
+    /// Only the computer can be told that a locked account is unlocked, so the phone says where to go on.
+    var whyItWaits: String? {
+        if status == "locked" { return RenewalStop.unlock.instruction }
+        guard let waitsBecause, !waitsBecause.isEmpty else { return nil }
+        return signInWay == .onComputer ? "\(waitsBecause) Then go on at your computer." : waitsBecause
+    }
+
+    /// When to sign in again with what is saved does not help: what does.
+    var saysWhatElseHelps: String? { signInWay == .saved ? nil : whyItWaits }
+
+    /// "Personal Team · Free". Without the type while SideLink does not know it.
+    var teamText: String {
+        switch accountType {
+        case "free": return "\(teamName) · Free"
+        case "paid": return "\(teamName) · Paid"
+        default: return teamName
+        }
+    }
+
+    var statusText: String {
+        switch status {
+        case "active": return "Signed in"
+        case "requires_2fa": return "Needs a code"
+        // An older computer meant a sign-in that had ended.
+        case "session_expired": return needs == nil ? "Sign in again" : "Password refused"
+        case "locked": return "Locked"
+        case "unauthenticated": return "Not signed in"
+        default: return "Unknown"
+        }
+    }
+}
+
+/// Whether a code can still be entered. Without a request it is over, maybe because somebody has signed in with it.
+struct AppleCodeStateDTO: Decodable {
+    let request: HelperAppleAuthPayloadDTO?
+    let isSignedIn: Bool
 }
 
 struct HelperAppleAuthPayloadDTO: Decodable {
@@ -97,6 +157,12 @@ struct HelperAppleAuthPayloadDTO: Decodable {
     let status: String?
     let lastAuthAt: String?
     let createdAt: String?
+    /// Where to look for the code and why none was sent, in the computer's words. An older one says neither.
+    var codeHint: String? = nil
+    var codeProblem: String? = nil
+    var msLeft: Int? = nil
+    /// Grows with each code Apple sends for this request.
+    var codesSent: Int? = nil
 
     var account: AccountDTO? {
         guard let id,
@@ -185,47 +251,6 @@ struct AnyCodable: Decodable {
     }
 }
 
-struct InstallJobDTO: Decodable, Identifiable {
-    let id: String
-    let status: String
-    let currentStep: String?
-    let error: String?
-}
-
-struct PipelineStepDTO: Decodable, Identifiable {
-    let name: String
-    let status: String
-    let startedAt: String?
-    let completedAt: String?
-    let error: String?
-
-    var id: String { name }
-}
-
-struct InstallJobDetailDTO: Decodable, Identifiable {
-    let id: String
-    let ipaId: String
-    let deviceUdid: String
-    let accountId: String
-    let includeExtensions: Bool
-    let status: String
-    let currentStep: String?
-    let steps: [PipelineStepDTO]
-    let error: String?
-    let createdAt: String
-    let updatedAt: String
-}
-
-struct InstallJobLogDTO: Decodable, Identifiable {
-    let id: String
-    let jobId: String
-    let step: String?
-    let level: String
-    let message: String
-    let meta: [String: AnyCodable]?
-    let at: String
-}
-
 struct SchedulerSnapshotDTO: Decodable {
     let running: Bool
     let simulatedNow: String
@@ -257,6 +282,85 @@ struct InstalledAppDTO: Decodable, Identifiable {
     let expiresAt: String
     let refreshCount: Int
     let lastRefreshAt: String?
+    var renewalRepairRequired: Bool? = nil
+    var sourceFileMissing: Bool? = nil
+    /// Set when SideLink can never sign the same app again. The reason is for the computer to word, so one that is
+    /// not known here counts too.
+    var mustInstallAgain: String? = nil
+    var installAgainText: String? = nil
+    /// An older SideLink on the computer saved only the build, and then nobody knows the version.
+    var installedBuild: String? = nil
+    var certificateEndedAt: String? = nil
+
+    var isActive: Bool { (status ?? "active") != "deactivated" }
+
+    /// Without its certificate an app may not open, however many days are left.
+    var mayNotOpen: Bool { certificateEndedAt != nil }
+
+    var versionText: String? {
+        if let appVersion, !appVersion.isEmpty { return "v\(appVersion)" }
+        return installedBuild.map { "Build \($0), version unknown" }
+    }
+
+    func isApp(_ otherBundleId: String) -> Bool {
+        bundleId == otherBundleId || originalBundleId == otherBundleId
+    }
+
+    var renewalStop: RenewalStop? {
+        if mustInstallAgain != nil { return .installAgain }
+        guard renewalRepairRequired == true else { return nil }
+        return sourceFileMissing == true ? .missingFile : .review
+    }
+
+    func instruction(for stop: RenewalStop) -> String {
+        stop == .installAgain ? installAgainText ?? stop.instruction : stop.instruction
+    }
+
+    func deactivationQuestion(on device: String) -> String {
+        let later = renewalStop == .installAgain
+            ? "SideLink cannot put this app back later. It can only be installed again, without its data."
+            : "SideLink keeps the install settings, so you can put the app back later, but not its data."
+        return "Take \(appName ?? originalBundleId) off \(device)? The app and the data in it are deleted there. \(later)"
+    }
+
+    func stopTrackingQuestion(on device: String) -> String {
+        let name = appName ?? originalBundleId
+        return isActive
+            ? "Stop tracking \(name) on \(device)? SideLink deletes its install settings and no longer renews it. The app stays there and stops opening when it expires."
+            : "Delete the saved install settings of \(name) for \(device)? The app is not there now\(renewalStop == .installAgain ? "." : ", and SideLink can then no longer put it back.")"
+    }
+
+    func ends(within seconds: TimeInterval, of now: Date = Date()) -> Bool {
+        guard let end = SidelinkDateFormatting.parse(expiresAt) else { return false }
+        return end.timeIntervalSince(now) <= seconds
+    }
+}
+
+/// Why SideLink cannot renew an app until its owner does something.
+enum RenewalStop: CaseIterable {
+    case review
+    case missingFile
+    case certificate
+    case unlock
+    case signIn
+    case installAgain
+
+    var instruction: String {
+        switch self {
+        case .review:
+            return "On your computer, open SideLink, go to Apps and choose Review renewal settings."
+        case .missingFile:
+            return "SideLink no longer has the file. On your computer, open SideLink, go to Library and upload the same file again."
+        case .certificate:
+            return "On your computer, open SideLink, go to Apple Account and replace the certificate."
+        case .unlock:
+            return "Apple has locked your Apple Account. Unlock it at iforgot.apple.com and wait about ten minutes. Then sign in on your computer."
+        case .signIn:
+            return "Sign in to Apple again, in Settings here or on your computer."
+        case .installAgain:
+            return "SideLink cannot renew this app. You can install it again from Library, but the new app starts without its data."
+        }
+    }
 }
 
 struct HelperLogEntryDTO: Decodable, Identifiable {
@@ -265,34 +369,59 @@ struct HelperLogEntryDTO: Decodable, Identifiable {
     let code: String
     let message: String
     let at: String
+
+    var levelText: String {
+        switch level.lowercased() {
+        case "error": return "Error"
+        case "warn": return "Warning"
+        case "debug": return "Detail"
+        default: return "Info"
+        }
+    }
 }
 
 struct HelperAppIdDTO: Decodable, Identifiable {
     let id: String
     let accountId: String
     let teamId: String
-    let portalAppIdId: String
     let bundleId: String
     let name: String
     let originalBundleId: String
     let createdAt: String
     let accountAppleId: String?
     let teamName: String?
+    /// The installed app that needs this App ID. The computer refuses to delete it then.
+    var usedBy: String? = nil
+    /// Nil when an older computer does not say.
+    var inUse: Bool? = nil
 }
 
 struct HelperAppIdUsageDTO: Decodable, Identifiable {
     let accountId: String
     let appleId: String
     let teamId: String
-    let active: Int
     let weeklyCreated: Int
-    let maxActive: Int
-    let maxWeekly: Int
+    /// Only for an Apple ID known to be free. An older SideLink does not send it.
+    let weeklyLimit: Int?
 
     var id: String { accountId }
 }
 
 struct HelperCertificateDTO: Decodable, Identifiable {
+    enum Health {
+        case valid, expiring, notSeen, expired, revoked
+
+        var text: String {
+            switch self {
+            case .valid: return "Valid"
+            case .expiring: return "Ends soon"
+            case .notSeen: return "Not seen at Apple"
+            case .expired: return "Expired"
+            case .revoked: return "Ended early"
+            }
+        }
+    }
+
     let id: String
     let accountId: String
     let teamId: String
@@ -303,6 +432,19 @@ struct HelperCertificateDTO: Decodable, Identifiable {
     let createdAt: String
     let accountAppleId: String?
     let teamName: String?
+    /// SideLink cannot see it at Apple and asks to replace it. No proof that it has ended. An older computer does not say.
+    var notSeenSince: String? = nil
+
+    /// The same number as CERTIFICATE_ENDS_SOON_DAYS on the computer.
+    static let endsSoonDays = 7
+
+    /// A revoked certificate is over, whatever its date says. The date only counts while Apple has it.
+    func health(at now: Date = Date()) -> Health {
+        if revokedAt != nil { return .revoked }
+        guard let end = SidelinkDateFormatting.parse(expiresAt), end > now else { return .expired }
+        if notSeenSince != nil { return .notSeen }
+        return end.timeIntervalSince(now) <= Double(Self.endsSoonDays) * 86_400 ? .expiring : .valid
+    }
 }
 
 struct TrustedSourceDTO: Decodable, Identifiable {
@@ -327,7 +469,9 @@ struct DeviceAppInventoryDTO: Decodable {
 
 struct RefreshAllResponseDTO: Decodable {
     let triggered: Int
+    let alreadyRunning: Int?
     let skipped: Int
+    var needsReview: Int? = nil
     let errors: [String]
 }
 
@@ -372,7 +516,7 @@ struct DeviceDTO: Decodable, Identifiable {
         }
 
         self.id = id
-        self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? "iOS Device"
+        self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? "Unnamed device"
         self.connection = try container.decodeIfPresent(String.self, forKey: .connection) ?? "unknown"
         self.transport = try container.decodeIfPresent(String.self, forKey: .transport) ?? "unknown"
         self.networkName = try container.decodeIfPresent(String.self, forKey: .networkName)
@@ -385,11 +529,6 @@ struct DeviceDTO: Decodable, Identifiable {
 struct HelperArtifactDTO: Decodable {
     let available: Bool
     let message: String?
-}
-
-struct HelperRefreshResponse: Decodable {
-    let ok: Bool
-    let install: InstallCardDTO
 }
 
 struct DiscoveryBroadcastDTO: Decodable {
@@ -415,8 +554,58 @@ struct AutoRefreshStateDTO: Decodable, Identifiable {
     let refreshInProgress: Bool
     let lastRefreshAt: String?
     let lastError: String?
+    /// What holds a due renewal up, and the computer's words for what happens next.
+    var waitsFor: String? = nil
+    var nextStep: String? = nil
+    /// When that is possible, if it is not now.
+    var nextTryAt: String? = nil
+    /// Due, also while automatic renewal is off and `needsRefresh` is false for that reason.
+    var isDue: Bool? = nil
+    var automaticRenewal: Bool? = nil
+    var mayRenewInBackground: Bool? = nil
 
     var id: String { installedAppId }
+
+    /// The waits that only a person can end. The others end by themselves.
+    var stop: RenewalStop? {
+        switch waitsFor {
+        case "certificate": return .certificate
+        case "unlock": return .unlock
+        case "sign-in": return .signIn
+        default: return nil
+        }
+    }
+
+    /// Nobody pressed a button for a renewal in the background, so the computer decides.
+    /// For an older one that does not say, its own wait stands.
+    var asksInBackground: Bool {
+        mayRenewInBackground ?? (needsRefresh && !refreshInProgress && waitsFor == nil)
+    }
+}
+
+extension InstalledAppDTO {
+    /// How often it was renewed. Nothing for an app that never was.
+    var renewalsText: String? {
+        switch refreshCount {
+        case ..<1: return nil
+        case 1: return "Renewed once"
+        default: return "Renewed \(refreshCount) times"
+        }
+    }
+
+    /// What its card says about the renewal, once: what its owner has to do, with the way there, else the computer's words for what happens next.
+    func renewalWords(_ state: AutoRefreshStateDTO?) -> String? {
+        // Only the computer knows from when on somebody can sign in, and its words say it.
+        if renewalStop == nil, state?.stop == .signIn, state?.nextTryAt != nil { return state?.nextStep }
+        return (renewalStop ?? state?.stop).map(instruction) ?? state?.nextStep
+    }
+}
+
+extension [AutoRefreshStateDTO] {
+    /// Two phones can have the same app, each with its own dates.
+    func state(of install: InstalledAppDTO) -> AutoRefreshStateDTO? {
+        first { $0.installedAppId == install.id }
+    }
 }
 
 struct SourceManifestDTO: Decodable {
@@ -473,15 +662,33 @@ struct SourceAppDTO: Decodable, Identifiable {
     let patreon: SourceAppPatreonDTO?
     let size: Double?
 
-    var primaryDownloadURL: String {
-        if let latest = versions?.first?.downloadURL, !latest.isEmpty {
-            return latest
-        }
-        return downloadURL ?? ""
+    /// The version and the file always come from the same place, as on the computer. The fields of the app itself are
+    /// from before `versions` and count without it.
+    private var offered: (version: String?, downloadURL: String?) {
+        if let first = versions?.first, !first.downloadURL.isEmpty { return (first.version, first.downloadURL) }
+        return (version, downloadURL)
     }
 
-    var displayVersion: String {
-        versions?.first?.version ?? version ?? "Unknown"
+    var primaryDownloadURL: String { offered.downloadURL ?? "" }
+
+    var newestVersion: String? { offered.version.flatMap { $0.isEmpty ? nil : $0 } }
+
+    var displayVersion: String { newestVersion ?? "Unknown" }
+
+    /// A source writes one of AltStore's short names. Anything else is its own word and stays.
+    var categoryText: String? {
+        switch category {
+        case nil, "": return nil
+        case "developer": return "Developer"
+        case "entertainment": return "Entertainment"
+        case "games": return "Games"
+        case "lifestyle": return "Lifestyle"
+        case "photo-video": return "Photo & Video"
+        case "social": return "Social"
+        case "utilities": return "Utilities"
+        case "other": return "Other"
+        default: return category
+        }
     }
 
     var id: String { "\(bundleIdentifier)-\(primaryDownloadURL)" }

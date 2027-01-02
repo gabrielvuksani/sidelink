@@ -6,6 +6,8 @@ struct SourcesTab: View {
     @State private var showTrustedSources = false
     @Environment(\.colorScheme) private var colorScheme
 
+    private var state: LoadState { model.loadState(.sources) }
+
     private var officialCatalog: SourceCatalog? {
         model.sourceCatalogs.first(where: { model.isOfficialSourceURL($0.sourceURL) })
     }
@@ -26,6 +28,7 @@ struct SourcesTab: View {
 
                         if let validationMessage = sourceValidationMessage {
                             Label(validationMessage, systemImage: "exclamationmark.triangle.fill")
+                                .labelStyle(.sidelinkMessage)
                                 .font(.footnote.weight(.semibold))
                                 .foregroundStyle(Color.slDanger)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -36,52 +39,46 @@ struct SourcesTab: View {
 
                         if !model.sourceCatalogFailures.isEmpty {
                             VStack(alignment: .leading, spacing: 10) {
-                                SidelinkSectionIntro(eyebrow: "Needs Attention", title: "Some feeds did not load", subtitle: "The official source will stay pinned. Broken feeds will stop being noisy once fixed or removed.")
-                                ForEach(model.sourceCatalogFailures, id: \.self) { failure in
-                                    Label(failure, systemImage: "exclamationmark.triangle.fill")
-                                        .font(.footnote)
-                                        .foregroundStyle(Color.slWarning)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                SidelinkSectionIntro(eyebrow: "Needs you", title: "Some sources did not load", subtitle: "Remove one that no longer works, or try it again.")
+                                ForEach(model.sourceCatalogFailures) { source in
+                                    FailedSourceRow(source: source, retry: { await model.tryAgain(source) }, remove: model.canRemove(source) ? { await model.removeCustomSource(source.url) } : nil)
                                 }
                             }
                             .liquidPanel()
                             .padding(.horizontal, 20)
                         }
 
-                        if model.isLoading && model.sourceCatalogs.isEmpty {
-                            VStack(spacing: 12) {
-                                SkeletonRow(lineCount: 2)
-                                SkeletonRow(lineCount: 2)
-                                SkeletonRow(lineCount: 2)
-                            }
-                            .padding(.horizontal, 20)
-                        } else {
-                            if let officialCatalog {
-                                VStack(alignment: .leading, spacing: 12) {
-                                    SidelinkSectionIntro(eyebrow: "Pinned", title: "Official Source", subtitle: "This feed is always kept in place so SideLink never starts empty.")
-                                    NavigationLink(value: officialCatalog.id) {
-                                        sourceCard(officialCatalog)
+                        // When all of them failed, the card above says so.
+                        if !model.sourceCatalogs.isEmpty || model.sourceCatalogFailures.isEmpty {
+                            LoadedList(state: state, isEmpty: model.sourceCatalogs.isEmpty, retry: { await model.refreshAll() }) {
+                                if let officialCatalog {
+                                    VStack(alignment: .leading, spacing: 12) {
+                                        SidelinkSectionIntro(eyebrow: "Always here", title: "Official Source", subtitle: "It comes with SideLink and cannot be removed.")
+                                        NavigationLink(value: officialCatalog.id) {
+                                            sourceCard(officialCatalog)
+                                        }
+                                        .buttonStyle(.plain)
                                     }
-                                    .buttonStyle(.plain)
                                 }
-                                .padding(.horizontal, 20)
-                            }
 
-                            VStack(alignment: .leading, spacing: 12) {
-                                SidelinkSectionIntro(eyebrow: "Library", title: customCatalogs.isEmpty ? "Your added sources" : "Added sources", subtitle: customCatalogs.isEmpty ? "Trusted sources live one tap away. Add feeds only when you actually want them." : "Only the sources you explicitly added stay here.")
+                                if !customCatalogs.isEmpty {
+                                    VStack(alignment: .leading, spacing: 12) {
+                                        SidelinkSectionIntro(eyebrow: "Yours", title: "Your Sources", subtitle: "The ones you added.")
 
-                                if customCatalogs.isEmpty {
-                                    emptySourcesState
-                                } else {
-                                    LazyVStack(spacing: 12) {
-                                        ForEach(customCatalogs) { catalog in
-                                            NavigationLink(value: catalog.id) {
-                                                sourceCard(catalog)
+                                        LazyVStack(spacing: 12) {
+                                            ForEach(customCatalogs) { catalog in
+                                                NavigationLink(value: catalog.id) {
+                                                    sourceCard(catalog)
+                                                }
+                                                .buttonStyle(.plain)
                                             }
-                                            .buttonStyle(.plain)
                                         }
                                     }
+                                } else if state == .loaded, model.sourceCatalogFailures.isEmpty {
+                                    noSourcesOfYourOwn
                                 }
+                            } empty: {
+                                noSourcesOfYourOwn
                             }
                             .padding(.horizontal, 20)
                         }
@@ -93,8 +90,10 @@ struct SourcesTab: View {
                 await model.refreshAll()
             }
             .navigationBarTitleDisplayMode(.inline)
-            .task {
+            .task(id: model.isPaired) {
                 await model.refreshTrustedSources()
+                // Without a pairing nobody else reads the sources after the first time.
+                if !model.isPaired, model.loadState(.sources) == .loading { await model.refreshSourceCatalogs() }
             }
             .navigationDestination(for: String.self) { catalogId in
                 if let catalog = model.sourceCatalogs.first(where: { $0.id == catalogId }) {
@@ -116,25 +115,31 @@ struct SourcesTab: View {
             }
             .sheet(isPresented: $showImportSheet) {
                 importSheet
+                    .keepsProblems(of: model)
             }
             .sheet(isPresented: $showTrustedSources) {
-                NavigationStack {
-                    TrustedSourcesView(model: model)
-                }
+                trustedSourcesSheet
+                    .keepsProblems(of: model)
             }
         }
     }
 
+    /// Also the ones that did not load. They are still there.
+    private var numberOfSources: String {
+        let count = Set(model.sourceCatalogs.map(\.sourceURL) + model.sourceCatalogFailures.map(\.url)).count
+        return model.sourceCatalogFailures.isEmpty ? state.number(count) : "\(count)"
+    }
+
     private var sourceHero: some View {
         VStack(alignment: .leading, spacing: 18) {
-            SidelinkSectionIntro(eyebrow: "Sources", title: "A quieter source library", subtitle: "The official feed stays pinned, trusted feeds stay out of the way, and you can add more only when you need them.")
+            SidelinkSectionIntro(eyebrow: "Sources", title: "Where Apps Come From", subtitle: "A source is a list of apps you can install.")
 
-            HStack(spacing: 12) {
-                SidelinkMetricTile(label: "Feeds", value: "\(model.sourceCatalogs.count)")
-                SidelinkMetricTile(label: "Trusted", value: "\(model.trustedSources.count)", tint: .slAccent2)
+            SidelinkTileRow {
+                SidelinkMetricTile(label: "Sources", value: numberOfSources)
+                SidelinkMetricTile(label: "Trusted", value: model.loadState(.trustedSources).number(model.trustedSources.count), tint: .slAccent2)
             }
 
-            HStack(spacing: 10) {
+            SidelinkRow(spacing: 10) {
                 Button {
                     showImportSheet = true
                 } label: {
@@ -156,10 +161,17 @@ struct SourcesTab: View {
         .padding(.horizontal, 20)
     }
 
-    private var importSheet: some View {
+    var trustedSourcesSheet: some View {
+        NavigationStack {
+            TrustedSourcesView(model: model)
+        }
+        .showsProblems(of: model)
+    }
+
+    var importSheet: some View {
         NavigationStack {
             Form {
-                Section("Import Source") {
+                Section(header: Text("Add Source").foregroundStyle(Color.slMuted)) {
                     TextField("https://example.com/source.json", text: $model.sourceURLInput)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
@@ -167,26 +179,25 @@ struct SourcesTab: View {
 
                     if let validationMessage = sourceValidationMessage {
                         Label(validationMessage, systemImage: "exclamationmark.triangle")
+                            .labelStyle(.sidelinkMessage)
                             .font(.footnote)
                             .foregroundStyle(Color.slDanger)
                     }
 
                     Button {
                         Task {
-                            await model.addCustomSource()
-                            if model.errorMessage == nil {
-                                showImportSheet = false
-                            }
+                            // The next address stays here until it is sent too.
+                            if await model.addCustomSource(), model.sourceURLInput.isEmpty { showImportSheet = false }
                         }
                     } label: {
-                        Label("Import Source", systemImage: "square.and.arrow.down")
+                        Label("Add Source", systemImage: "square.and.arrow.down")
                             .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .sidelinkProminentButton()
                     .disabled(!canSubmitSource)
                 }
             }
-            .navigationTitle("Import Source")
+            .navigationTitle("Add Source")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -194,6 +205,7 @@ struct SourcesTab: View {
                 }
             }
         }
+        .showsProblems(of: model)
         .presentationDetents([.medium])
     }
 
@@ -206,13 +218,13 @@ struct SourcesTab: View {
         guard let url = URL(string: trimmedSourceURL),
               let scheme = url.scheme?.lowercased(),
               let host = url.host else {
-            return "Enter a valid source URL"
+            return "This is not a web address"
         }
         guard scheme == "https" || scheme == "http" else {
-            return "Source URLs must use http or https"
+            return "The address has to begin with https:// or http://"
         }
         if scheme == "http" && !isLocalHost(host) {
-            return "HTTP sources are only allowed for local-network hosts"
+            return "An address with http:// works only on your home network. Use https://"
         }
         return nil
     }
@@ -279,15 +291,19 @@ struct SourcesTab: View {
         }
     }
 
-    private var emptySourcesState: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("No custom sources yet")
-                .font(.headline)
-            Text("Use Trusted Sources for curated picks, or paste any AltStore-compatible source URL when you actually want it in your library.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+    private var noSourcesOfYourOwn: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SidelinkSectionIntro(eyebrow: "Yours", title: "Your Added Sources", subtitle: "Add one with the buttons above.")
+
+            VStack(alignment: .leading, spacing: 14) {
+                Text("No Sources of Your Own Yet")
+                    .font(.headline)
+                Text("Choose one in Trusted Sources, or paste the address of any source AltStore can read.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .liquidPanel()
         }
-        .liquidPanel()
     }
 
     // MARK: - Source Detail View
@@ -301,9 +317,8 @@ struct SourcesTab: View {
             ScrollView {
                 VStack(spacing: 24) {
                     VStack(alignment: .leading, spacing: 18) {
-                        if let headerURL = catalog.manifest.headerURL,
-                           let url = URL(string: headerURL) {
-                            AsyncImage(url: url) { phase in
+                        if let headerURL = catalog.manifest.headerURL, !headerURL.isEmpty {
+                            SourceImage(url: headerURL) { phase in
                                 switch phase {
                                 case .success(let image):
                                     image.resizable().aspectRatio(contentMode: .fill)
@@ -331,15 +346,14 @@ struct SourcesTab: View {
                             )
                         }
 
-                        HStack(spacing: 12) {
+                        SidelinkTileRow {
                             SidelinkMetricTile(label: "Apps", value: "\(catalog.manifest.apps.count)")
                             SidelinkMetricTile(label: "News", value: "\(catalog.manifest.news?.count ?? 0)", tint: .slAccent2)
                         }
 
-                        if let website = catalog.manifest.website,
-                           let url = URL(string: website) {
+                        if let url = SourceWebsiteURL.checked(catalog.manifest.website) {
                             Link(destination: url) {
-                                Label("Visit Source Website", systemImage: "safari")
+                                Label("Open Its Website", systemImage: "safari")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.sidelinkQuickAction(tint: tint))
@@ -351,9 +365,9 @@ struct SourcesTab: View {
                     if let news = catalog.manifest.news, !news.isEmpty {
                         VStack(alignment: .leading, spacing: 14) {
                             SidelinkSectionIntro(
-                                eyebrow: "Updates",
-                                title: "Source news",
-                                subtitle: "Recent notes and announcements published by this feed."
+                                eyebrow: "News",
+                                title: "From This Source",
+                                subtitle: "Newest first."
                             )
 
                             ScrollView(.horizontal, showsIndicators: false) {
@@ -370,9 +384,9 @@ struct SourcesTab: View {
 
                     VStack(alignment: .leading, spacing: 14) {
                         SidelinkSectionIntro(
-                            eyebrow: "Catalog",
-                            title: "Available apps",
-                            subtitle: "Everything currently exposed by this source, laid out as a browsable shelf."
+                            eyebrow: "Apps",
+                            title: "What It Offers",
+                            subtitle: "Tap one to see more."
                         )
 
                         let columns = [
@@ -405,8 +419,8 @@ struct SourcesTab: View {
         let cardTint = Color(hex: item.tintColor) ?? tint
 
         return VStack(alignment: .leading, spacing: 6) {
-            if let imageURL = item.imageURL, let url = URL(string: imageURL) {
-                AsyncImage(url: url) { phase in
+            if let imageURL = item.imageURL, !imageURL.isEmpty {
+                SourceImage(url: imageURL) { phase in
                     if case .success(let image) = phase {
                         image.resizable().aspectRatio(contentMode: .fill)
                     } else {
@@ -429,7 +443,7 @@ struct SourcesTab: View {
             if let dateStr = item.date {
                 Text(SidelinkDateFormatting.relativeDate(dateStr))
                     .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(Color.slMuted)
             }
         }
         .frame(width: 180)
@@ -464,7 +478,7 @@ struct SourcesTab: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(screenshots.prefix(3)) { ss in
-                            AsyncImage(url: URL(string: ss.imageURL)) { phase in
+                            SourceImage(url: ss.imageURL) { phase in
                                 if case .success(let image) = phase {
                                     image.resizable().aspectRatio(contentMode: .fill)
                                 } else {
@@ -501,16 +515,17 @@ private struct SourceAppDetailView: View {
     let catalog: SourceCatalog
     let app: SourceAppDTO
     @State private var showFullDescription = false
-    @Environment(\.colorScheme) private var colorScheme
 
     private var isInstalled: Bool {
-        model.installedApps.contains {
-            $0.bundleId == app.bundleIdentifier || $0.originalBundleId == app.bundleIdentifier
-        }
+        model.isOnSelectedDevice(bundleId: app.bundleIdentifier)
     }
 
     private var tint: Color {
-        Color(hex: app.tintColor) ?? Color(hex: catalog.manifest.tintColor) ?? .slAccent
+        customTint ?? .slAccent
+    }
+
+    private var customTint: Color? {
+        Color(hex: app.tintColor) ?? Color(hex: catalog.manifest.tintColor)
     }
 
     private var installLabel: String {
@@ -559,7 +574,7 @@ private struct SourceAppDetailView: View {
                             Spacer(minLength: 0)
                         }
 
-                        HStack(spacing: 12) {
+                        SidelinkTileRow {
                             SidelinkMetricTile(label: "Version", value: app.displayVersion)
                             SidelinkMetricTile(label: "Source", value: catalog.manifest.name, tint: .slAccent2)
                             if let size = app.versions?.first?.size ?? app.size, size > 0 {
@@ -573,9 +588,9 @@ private struct SourceAppDetailView: View {
                     if let desc = app.localizedDescription, !desc.isEmpty {
                         VStack(alignment: .leading, spacing: 14) {
                             SidelinkSectionIntro(
-                                eyebrow: "Overview",
+                                eyebrow: "About",
                                 title: subtitleTitle,
-                                subtitle: "The source-provided summary and metadata for this app."
+                                subtitle: "As the source describes it."
                             )
 
                             Text(desc)
@@ -597,15 +612,15 @@ private struct SourceAppDetailView: View {
                     if let screenshots = preferredScreenshots, !screenshots.isEmpty {
                         VStack(alignment: .leading, spacing: 14) {
                             SidelinkSectionIntro(
-                                eyebrow: "Preview",
+                                eyebrow: "Pictures",
                                 title: "Screenshots",
-                                subtitle: "Source artwork for a quick visual check before installing."
+                                subtitle: "From the source."
                             )
 
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 12) {
                                     ForEach(screenshots) { screenshot in
-                                        AsyncImage(url: URL(string: screenshot.imageURL)) { phase in
+                                        SourceImage(url: screenshot.imageURL) { phase in
                                             switch phase {
                                             case .success(let image):
                                                 image.resizable().aspectRatio(contentMode: .fit)
@@ -628,8 +643,8 @@ private struct SourceAppDetailView: View {
                         VStack(alignment: .leading, spacing: 14) {
                             SidelinkSectionIntro(
                                 eyebrow: "History",
-                                title: "Version timeline",
-                                subtitle: "Release notes and compatibility data from the feed."
+                                title: "Versions",
+                                subtitle: "What the source says is new in each one."
                             )
 
                             VStack(spacing: 10) {
@@ -647,7 +662,7 @@ private struct SourceAppDetailView: View {
                                             }
                                             Spacer()
                                             if let minOS = version.minOSVersion, !minOS.isEmpty {
-                                                PillBadge(text: "Min iOS \(minOS)", color: .slMuted, small: true)
+                                                PillBadge(text: "Needs iOS \(minOS)", color: .slMuted, small: true)
                                             }
                                             if let size = version.size, size > 0 {
                                                 PillBadge(text: formatFileSize(size), color: tint, small: true)
@@ -670,9 +685,9 @@ private struct SourceAppDetailView: View {
                     if hasPermissions {
                         VStack(alignment: .leading, spacing: 14) {
                             SidelinkSectionIntro(
-                                eyebrow: "Security",
-                                title: "Permissions",
-                                subtitle: "Entitlements and privacy descriptions surfaced by the source."
+                                eyebrow: "Access",
+                                title: "What the App Asks For",
+                                subtitle: "As written in the source."
                             )
 
                             if let entitlements = app.appPermissions?.entitlements, !entitlements.isEmpty {
@@ -708,9 +723,9 @@ private struct SourceAppDetailView: View {
                         .padding(.horizontal, 20)
                     }
 
-                    if let website = catalog.manifest.website, let url = URL(string: website) {
+                    if let url = SourceWebsiteURL.checked(catalog.manifest.website) {
                         Link(destination: url) {
-                            Label("Open Source Website", systemImage: "safari")
+                            Label("Open the Website", systemImage: "safari")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.sidelinkQuickAction(tint: tint))
@@ -724,23 +739,11 @@ private struct SourceAppDetailView: View {
         }
         .safeAreaInset(edge: .bottom) {
             VStack(spacing: 6) {
-                if let readiness = model.installReadinessMessage {
-                    Label(readiness, systemImage: "info.circle")
-                        .font(.caption2)
-                        .foregroundStyle(Color.slWarning)
-                } else {
-                    Text(model.primarySigningSummary)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
+                InstallNotice(model: model, bundleId: app.bundleIdentifier)
 
                 Button {
                     Task {
-                        await model.installFromSource(
-                            app,
-                            sourceName: catalog.manifest.name,
-                            subtitle: "Installing from \(catalog.manifest.name)"
-                        )
+                        await model.installFromSource(app, sourceName: catalog.manifest.name)
                     }
                 } label: {
                     Label(installLabel, systemImage: isInstalled ? "arrow.clockwise" : "arrow.down.app.fill")
@@ -748,13 +751,12 @@ private struct SourceAppDetailView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(tint)
-                .disabled(model.installReadinessMessage != nil || app.primaryDownloadURL.isEmpty)
+                .sidelinkProminentButton(customTint: customTint)
+                .disabled(!model.canStartInstall || app.primaryDownloadURL.isEmpty)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
-            .background(colorScheme == .dark ? Color.black.opacity(0.88) : Color.white.opacity(0.82))
+            .background(.bar)
         }
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -777,19 +779,7 @@ private struct SourceAppDetailView: View {
         if let subtitle = app.subtitle, !subtitle.isEmpty {
             return subtitle
         }
-        return "About this app"
-    }
-
-    private func infoCell(_ label: String, _ value: String) -> some View {
-        VStack(spacing: 2) {
-            Text(label)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.subheadline.bold())
-                .multilineTextAlignment(.center)
-        }
-        .frame(maxWidth: .infinity)
+        return "About This App"
     }
 
     private func formatFileSize(_ bytes: Double) -> String {

@@ -4,6 +4,8 @@
 
 import { useEffect, useCallback, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { getShortcutNavigation } from '../../../shared/navigation';
+import { topWindow } from '../lib/open-windows';
 
 /** Shortcut definition */
 interface Shortcut {
@@ -31,6 +33,8 @@ export function useKeyboardShortcuts(shortcuts: Shortcut[]) {
       const tag = (e.target as HTMLElement)?.tagName?.toLowerCase();
       if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
       if ((e.target as HTMLElement)?.isContentEditable) return;
+      // They change the page behind an open window.
+      if (topWindow()) return;
 
       for (const s of shortcuts) {
         const metaMatch = s.meta
@@ -56,23 +60,20 @@ export function useKeyboardShortcuts(shortcuts: Shortcut[]) {
 
 /**
  * Default navigation shortcuts for the main layout.
- * Uses number keys 1-8 (with Cmd/Ctrl) for nav items + other global shortcuts.
+ * Uses number keys 1-9 (with Cmd/Ctrl) for authenticated destinations.
  */
 export function useGlobalShortcuts() {
   const navigate = useNavigate();
 
-  const shortcuts: Shortcut[] = useMemo(() => [
-    // Navigation (Cmd/Ctrl + 1-8)
-    { key: '1', meta: true, action: () => navigate('/'),          label: 'Go to Dashboard' },
-    { key: '2', meta: true, action: () => navigate('/apple'),     label: 'Go to Apple ID' },
-    { key: '3', meta: true, action: () => navigate('/devices'),   label: 'Go to Devices' },
-    { key: '4', meta: true, action: () => navigate('/apps'),      label: 'Go to IPAs' },
-    { key: '5', meta: true, action: () => navigate('/install'),   label: 'Go to Install' },
-    { key: '6', meta: true, action: () => navigate('/installed'), label: 'Go to Installed' },
-    { key: '7', meta: true, action: () => navigate('/logs'),      label: 'Go to Logs' },
-    { key: '8', meta: true, action: () => navigate('/settings'),  label: 'Go to Settings' },
-    { key: '9', meta: true, action: () => navigate('/sources'),   label: 'Go to Sources' },
-  ], [navigate]);
+  const shortcuts: Shortcut[] = useMemo(
+    () => getShortcutNavigation().map((destination) => ({
+      key: destination.shortcut,
+      meta: true,
+      action: () => navigate(destination.path),
+      label: `Go to ${destination.label}`,
+    })),
+    [navigate],
+  );
 
   useKeyboardShortcuts(shortcuts);
 }

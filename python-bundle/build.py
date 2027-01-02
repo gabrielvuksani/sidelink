@@ -1,185 +1,146 @@
 #!/usr/bin/env python3
 """
-PyInstaller build script for the Sidelink Python binary.
-
-Produces a single-file executable containing:
-  - Python runtime
-  - anisette, srp, pbkdf2, requests, cryptography, pymobiledevice3
-  - GSA auth helper logic
+Builds the two Python programs that come with the packaged app.
+programs.py says what goes into each, and why there are two.
 
 Usage:
-  python build.py                          # Build for current platform
-  python build.py --output-dir ./dist      # Custom output directory
+  python build.py                          Each program as one file
+  python build.py --onedir                 Each program as a folder, which starts faster
+  python build.py --output-dir ./dist      Somewhere else than dist/<platform>-<arch>
 
-The output binary is named:
-  sidelink-python        (macOS/Linux)
-  sidelink-python.exe    (Windows)
+Each program is made in a new environment of its own, from its own lock, so the
+parts of one cannot get into the other. The output folder gets
+
+  sidelink-identity[.exe]  or  sidelink-identity/sidelink-identity[.exe]
+  sidelink-python[.exe]    or  sidelink-python/sidelink-python[.exe]
+  <program>-LICENSES.txt   for each
 """
 
-import os
-import sys
-import shutil
-import platform
-import subprocess
 import argparse
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import venv
+from pathlib import Path
 
+from licenses import check_notice, write_license_file
+from programs import PROGRAMS, ROOT, check_openssl
 
-def collect_pyinstaller_resources():
-    """Collect package data and native libraries required at runtime."""
-    from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules, copy_metadata
+HERE = Path(__file__).resolve().parent
 
-    datas = []
-    binaries = []
-    hidden_imports = []
-
-    for source, target in collect_data_files('unicorn'):
-        datas.append((source, target))
-
-    for source, target in collect_data_files('anisette'):
-        datas.append((source, target))
-
-    for source, target in collect_dynamic_libs('unicorn'):
-        binaries.append((source, target))
-
-    for package in ('pymobiledevice3', 'readchar', 'wcwidth', 'click', 'typer', 'typer_injector', 'coloredlogs'):
-        for source, target in copy_metadata(package):
-            datas.append((source, target))
-
-    hidden_imports.extend(collect_submodules('unicorn'))
-    hidden_imports.extend(collect_submodules('pymobiledevice3'))
-
-    return datas, binaries, hidden_imports
 
 def get_platform_arch():
     """Get platform-arch identifier matching Node.js conventions."""
-    plat = os.environ.get('SIDELINK_PLATFORM') or sys.platform
-    if plat == 'linux':
-        plat = 'linux'
-    elif plat == 'darwin':
-        plat = 'darwin'
-    elif plat == 'win32':
-        plat = 'win32'
-
-    requested_arch = os.environ.get('SIDELINK_ARCH')
-    if requested_arch:
-        arch = requested_arch
-    else:
+    arch = os.environ.get('SIDELINK_ARCH')
+    if not arch:
         machine = platform.machine().lower()
-        if machine in ('x86_64', 'amd64'):
-            arch = 'x64'
-        elif machine in ('arm64', 'aarch64'):
-            arch = 'arm64'
-        elif machine in ('i386', 'i686', 'x86'):
-            arch = 'ia32'
-        else:
-            arch = machine
+        arch = {'x86_64': 'x64', 'amd64': 'x64', 'arm64': 'arm64', 'aarch64': 'arm64', 'i386': 'ia32', 'i686': 'ia32', 'x86': 'ia32'}.get(machine, machine)
+    return f"{os.environ.get('SIDELINK_PLATFORM') or sys.platform}-{arch}"
 
-    return f'{plat}-{arch}'
+
+def make_environment(program, folder):
+    """A new environment with exactly what the program's lock names."""
+    # A copy of some Pythons, like uv's, does not find its own library. Links are what "python -m venv" makes too.
+    venv.create(folder, clear=True, with_pip=True, symlinks=sys.platform != 'win32')
+    python = folder / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')
+    pip = [str(python), '-m', 'pip']
+    subprocess.check_call([*pip, 'install', '--require-hashes', '-r', str(HERE / 'requirements-bootstrap.lock')])
+    subprocess.check_call([*pip, 'install', '--no-build-isolation', '--require-hashes', '-r', str(HERE / program.lock)])
+    subprocess.check_call([*pip, 'check'])
+    return python
+
+
+def built_program(output_dir, name, as_folder):
+    file_name = f'{name}.exe' if sys.platform == 'win32' else name
+    return output_dir / name / file_name if as_folder else output_dir / file_name
+
+
+def files_inside(built, as_folder):
+    """The name and contents of every file in a finished program."""
+    from PyInstaller.archive.readers import CArchiveReader
+    yield built.name, built.read_bytes()
+    archive = CArchiveReader(str(built))
+    for name, (*_, kind) in archive.toc.items():
+        if kind == 'z':
+            yield from ((module, b'') for module in archive.open_embedded_archive(name).toc)
+        else:
+            yield name, archive.extract(name)
+    if as_folder:
+        yield from ((str(file.relative_to(built.parent)), file.read_bytes()) for file in built.parent.rglob('*') if file.is_file())
+
+
+def drop_windows_guard(built):
+    """
+    The starter of PyInstaller asks Windows for Control Flow Guard, python.exe does not. With it, Windows ends the
+    program without a word as soon as Unicorn works: https://github.com/unicorn-engine/unicorn/issues/2281
+    """
+    import pefile
+    from PyInstaller.utils.win32.winutils import update_exe_pe_checksum
+    guard = pefile.DLL_CHARACTERISTICS['IMAGE_DLLCHARACTERISTICS_GUARD_CF']
+    with pefile.PE(str(built), fast_load=True) as headers:
+        place = headers.OPTIONAL_HEADER.get_field_absolute_offset('DllCharacteristics')
+        flags = headers.OPTIONAL_HEADER.DllCharacteristics & ~guard
+    with open(built, 'r+b') as file:
+        file.seek(place)
+        file.write(flags.to_bytes(2, 'little'))
+    update_exe_pe_checksum(str(built))
+
+
+def build_here(program, output_dir, as_folder):
+    """Runs inside the program's own environment."""
+    work = HERE / 'build' / program.name
+    parts = work / 'parts.json'
+    subprocess.check_call([
+        sys.executable, '-m', 'PyInstaller', '--clean', '--noconfirm',
+        '--distpath', str(output_dir), '--workpath', str(work / 'work'), str(HERE / 'program.spec'),
+    ], cwd=ROOT, env={
+        **os.environ, 'SIDELINK_PROGRAM': program.name, 'SIDELINK_PROGRAM_PARTS': str(parts),
+        'SIDELINK_PROGRAM_LAYOUT': 'folder' if as_folder else 'file',
+    })
+    built = built_program(output_dir, program.name, as_folder)
+    if not built.is_file():
+        raise SystemExit(f'PyInstaller did not make {built}')
+    if program.writes_code and sys.platform == 'win32':
+        drop_windows_guard(built)
+    check_openssl(program, files_inside(built, as_folder))
+    subprocess.check_call([str(built), *program.check])
+    inside = json.loads(parts.read_text(encoding='utf-8'))
+    check_notice(program, inside)
+    write_license_file(output_dir / f'{program.name}-LICENSES.txt', program, inside)
+    print(f'Built {built}')
+
 
 def main():
-    parser = argparse.ArgumentParser(description='Build Sidelink Python binary')
-    parser.add_argument('--output-dir', default=None, help='Output directory for the binary')
-    parser.add_argument('--onefile', action='store_true', default=True, help='Build as single file (default)')
-    parser.add_argument('--onedir', action='store_true', help='Build as directory')
+    parser = argparse.ArgumentParser(description='Build the Python programs of the packaged app')
+    parser.add_argument('--output-dir', type=Path, default=HERE / 'dist' / get_platform_arch())
+    parser.add_argument('--onedir', action='store_true', help='Build each program as a folder')
+    parser.add_argument('--in-environment-of', choices=PROGRAMS, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    output_dir = args.output_dir.resolve()
 
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    project_root = os.path.dirname(script_dir)
-    entry_point = os.path.join(script_dir, 'entry.py')
-    gsa_helper = os.path.join(project_root, 'scripts', 'gsa-auth-helper.py')
+    if args.in_environment_of:
+        build_here(PROGRAMS[args.in_environment_of], output_dir, args.onedir)
+        return
 
-    platform_arch = get_platform_arch()
-    output_dir = args.output_dir or os.path.join(script_dir, 'dist', platform_arch)
-    os.makedirs(output_dir, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    # Everything in this folder is packaged, so an earlier build must not stay.
+    for name in [name for program in PROGRAMS for name in (program, f'{program}.exe', f'{program}-LICENSES.txt')] + ['THIRD-PARTY-LICENSES.txt']:
+        earlier = output_dir / name
+        if earlier.is_dir():
+            shutil.rmtree(earlier)
+        else:
+            earlier.unlink(missing_ok=True)
 
-    print(f'Building sidelink-python for {platform_arch}...')
-    print(f'Output dir: {output_dir}')
+    for program in PROGRAMS.values():
+        python = make_environment(program, HERE / 'build' / program.name / 'env')
+        subprocess.check_call([
+            str(python), str(HERE / 'build.py'), '--in-environment-of', program.name,
+            '--output-dir', str(output_dir), *(['--onedir'] if args.onedir else []),
+        ])
 
-    # Ensure PyInstaller is installed
-    try:
-        import PyInstaller
-    except ImportError:
-        print('Installing PyInstaller...')
-        subprocess.check_call([sys.executable, '-m', 'pip', 'install', 'pyinstaller'])
-
-    datas, binaries, collected_hidden_imports = collect_pyinstaller_resources()
-
-    # Build hidden imports list for CLI dependencies that PyInstaller misses.
-    hidden_imports = [
-        'anisette',
-        'srp',
-        'srp._pysrp',
-        'pbkdf2',
-        'requests',
-        'charset_normalizer',
-        'cryptography',
-        'cryptography.hazmat.primitives.padding',
-        'readchar',
-        'wcwidth',
-    ]
-    hidden_imports.extend(collected_hidden_imports)
-
-    # Build PyInstaller command
-    cmd = [
-        sys.executable, '-m', 'PyInstaller',
-        '--clean',
-        '--noconfirm',
-        '--name', 'sidelink-python',
-        '--distpath', output_dir,
-        '--workpath', os.path.join(script_dir, 'build'),
-        '--specpath', os.path.join(script_dir, 'build'),
-    ]
-
-    if args.onedir:
-        cmd.append('--onedir')
-    else:
-        cmd.append('--onefile')
-        if sys.platform != 'win32':
-            cmd.append('--strip')
-
-    # Add hidden imports
-    for hi in hidden_imports:
-        cmd.extend(['--hidden-import', hi])
-
-    # Add the GSA helper as additional data for the frozen entrypoint loader.
-    if os.path.exists(gsa_helper):
-        datas.append((gsa_helper, 'gsa_helper_assets'))
-
-    sep = ';' if sys.platform == 'win32' else ':'
-
-    for source, target in datas:
-        cmd.extend(['--add-data', f'{source}{sep}{target}'])
-
-    for source, target in binaries:
-        cmd.extend(['--add-binary', f'{source}{sep}{target}'])
-
-    # Entry point
-    cmd.append(entry_point)
-
-    print(f'Running: {" ".join(cmd[:10])}...')
-    result = subprocess.run(cmd, cwd=project_root)
-
-    if result.returncode != 0:
-        print(f'PyInstaller failed with exit code {result.returncode}')
-        sys.exit(1)
-
-    # Verify output
-    exe_name = 'sidelink-python.exe' if sys.platform == 'win32' else 'sidelink-python'
-    output_path = os.path.join(output_dir, exe_name)
-
-    if not os.path.exists(output_path):
-        # PyInstaller might put it in a subdirectory
-        alt_path = os.path.join(output_dir, 'sidelink-python', exe_name)
-        if os.path.exists(alt_path):
-            shutil.move(alt_path, output_path)
-            shutil.rmtree(os.path.join(output_dir, 'sidelink-python'), ignore_errors=True)
-
-    if os.path.exists(output_path):
-        size_mb = os.path.getsize(output_path) / (1024 * 1024)
-        print(f'Built {output_path} ({size_mb:.1f} MB)')
-    else:
-        print(f'Output not found at {output_path}')
-        sys.exit(1)
 
 if __name__ == '__main__':
     main()
