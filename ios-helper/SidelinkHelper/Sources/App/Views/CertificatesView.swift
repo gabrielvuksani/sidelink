@@ -4,16 +4,8 @@ struct CertificatesView: View {
     @ObservedObject var model: HelperViewModel
     @State private var searchText = ""
 
-    private var healthyCount: Int {
-        filteredCertificates.filter { expiryHealth($0.expiresAt) == .healthy }.count
-    }
-
-    private var expiringCount: Int {
-        filteredCertificates.filter { expiryHealth($0.expiresAt) == .expiring }.count
-    }
-
-    private var expiredCount: Int {
-        filteredCertificates.filter { expiryHealth($0.expiresAt) == .expired }.count
+    private func count(_ health: HelperCertificateDTO.Health...) -> String {
+        model.loadState(.certificates).number(filteredCertificates.filter { health.contains($0.health()) }.count)
     }
 
     private var filteredCertificates: [HelperCertificateDTO] {
@@ -35,37 +27,29 @@ struct CertificatesView: View {
                 VStack(alignment: .leading, spacing: 24) {
                     VStack(alignment: .leading, spacing: 18) {
                         SidelinkSectionIntro(
-                            eyebrow: "Signing",
+                            eyebrow: "Apple Account",
                             title: "Certificates",
-                            subtitle: "Track certificate health and expiry without dropping back into a plain utility screen."
+                            subtitle: "The certificates your apps are signed with, and when each one ends."
                         )
 
-                        HStack(spacing: 12) {
-                            SidelinkMetricTile(label: "Healthy", value: "\(healthyCount)", tint: .slSuccess)
-                            SidelinkMetricTile(label: "Expiring", value: "\(expiringCount)", tint: .slWarning)
-                            SidelinkMetricTile(label: "Expired", value: "\(expiredCount)", tint: .slDanger)
+                        SidelinkTileRow {
+                            SidelinkMetricTile(label: "Valid", value: count(.valid), tint: .slSuccess)
+                            SidelinkMetricTile(label: "Ends soon", value: count(.expiring), tint: .slWarning)
+                            SidelinkMetricTile(label: "Ended", value: count(.expired, .revoked), tint: .slDanger)
+                        }
+                        if filteredCertificates.contains(where: { $0.health() == .notSeen }) {
+                            Text("Not seen at Apple: \(count(.notSeen))")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(Color.slWarning)
                         }
                     }
                     .liquidPanel()
 
-                    if filteredCertificates.isEmpty {
-                        VStack(spacing: 12) {
-                            Image(systemName: "checkmark.shield")
-                                .font(.system(size: 36))
-                                .foregroundStyle(.secondary)
-                            Text(searchText.isEmpty ? "No Certificates" : "No matching certificates")
-                                .font(.headline)
-                            Text(searchText.isEmpty
-                                 ? "Certificates are created automatically when you sign in with an Apple ID."
-                                 : "Try a broader search query.")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
+                    LoadedList(state: model.loadState(.certificates), isEmpty: model.certificates.isEmpty, retry: model.loadCertificates) {
+                        if filteredCertificates.isEmpty {
+                            NothingHere(icon: "checkmark.shield", title: "No Matching Certificates", text: "Search for something else.")
+                                .liquidPanel()
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 28)
-                        .liquidPanel()
-                    } else {
                         LazyVStack(spacing: 12) {
                             ForEach(filteredCertificates) { cert in
                                 VStack(alignment: .leading, spacing: 12) {
@@ -78,7 +62,7 @@ struct CertificatesView: View {
                                                 .foregroundStyle(.secondary)
                                         }
                                         Spacer()
-                                        expiryBadge(for: cert.expiresAt)
+                                        healthBadge(cert.health())
                                     }
 
                                     HStack(spacing: 14) {
@@ -89,14 +73,30 @@ struct CertificatesView: View {
                                                 .lineLimit(1)
                                         }
                                         Spacer()
-                                        Label(SidelinkDateFormatting.formattedDate(cert.expiresAt), systemImage: "calendar")
-                                            .font(.caption2)
+                                        if cert.revokedAt == nil {
+                                            Label(SidelinkDateFormatting.formattedDate(cert.expiresAt), systemImage: "calendar")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+
+                                    // The phone cannot replace one, so it says where that is.
+                                    if cert.health() == .notSeen {
+                                        Text("On your computer, open SideLink, go to Apple Account and replace it.")
+                                            .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }
                                 }
                                 .liquidPanel()
                             }
                         }
+                    } empty: {
+                        NothingHere(
+                            icon: "checkmark.shield",
+                            title: "No Certificates",
+                            text: "SideLink makes a certificate when it installs the first app with an Apple Account."
+                        )
+                        .liquidPanel()
                     }
                 }
                 .padding(.horizontal, 20)
@@ -124,26 +124,13 @@ struct CertificatesView: View {
 
     // MARK: - Helpers
 
-    private enum ExpiryHealth { case healthy, expiring, expired }
-
-    private func expiryHealth(_ iso: String) -> ExpiryHealth {
-        guard let date = SidelinkDateFormatting.parse(iso) else { return .expired }
-        let remaining = date.timeIntervalSinceNow / 86_400
-        if remaining <= 0 { return .expired }
-        if remaining <= 7 { return .expiring }
-        return .healthy
-    }
-
-    @ViewBuilder
-    private func expiryBadge(for iso: String) -> some View {
-        switch expiryHealth(iso) {
-        case .healthy:
-            PillBadge(text: "Valid", color: .slSuccess, small: true)
-        case .expiring:
-            PillBadge(text: "Expiring", color: .slWarning, small: true)
-        case .expired:
-            PillBadge(text: "Expired", color: .slDanger, small: true)
+    private func healthBadge(_ health: HelperCertificateDTO.Health) -> some View {
+        let color: Color = switch health {
+        case .valid: .slSuccess
+        case .expiring, .notSeen: .slWarning
+        case .expired, .revoked: .slDanger
         }
+        return PillBadge(text: health.text, color: color, small: true)
     }
 
 }

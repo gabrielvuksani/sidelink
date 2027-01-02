@@ -6,13 +6,20 @@ import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
 
-function resolveBundledPythonBinary(baseDir: string, binaryName: string): string | null {
+/**
+ * The two Python programs that come with the packaged app. What goes into
+ * each, and why there are two: python-bundle/programs.py
+ */
+export type BundledProgram = 'sidelink-python' | 'sidelink-identity';
+
+function resolveBundledProgram(baseDir: string, program: BundledProgram): string | null {
+  const binaryName = `${program}${getExeExtension()}`;
   const directPath = path.join(baseDir, binaryName);
   if (fs.existsSync(directPath) && fs.statSync(directPath).isFile()) {
     return directPath;
   }
 
-  const bundledDirPath = path.join(baseDir, 'sidelink-python', binaryName);
+  const bundledDirPath = path.join(baseDir, program, binaryName);
   if (fs.existsSync(bundledDirPath) && fs.statSync(bundledDirPath).isFile()) {
     return bundledDirPath;
   }
@@ -20,14 +27,10 @@ function resolveBundledPythonBinary(baseDir: string, binaryName: string): string
   return null;
 }
 
-function resolveAnyBundledPythonBinary(binaryName: string): string | null {
-  const resourcesDir = getResourcesPath();
-  const packagedBinary = resolveBundledPythonBinary(path.join(resourcesDir, 'python'), binaryName);
-  if (packagedBinary) {
-    return packagedBinary;
-  }
-
-  return resolveBundledPythonBinary(path.join(process.cwd(), 'python-bundle', 'dist', getPlatformArch()), binaryName);
+/** Where a bundled program is, or null when SideLink runs from source without one. */
+export function findBundledProgram(program: BundledProgram): string | null {
+  return resolveBundledProgram(path.join(getResourcesPath(), 'python'), program)
+    ?? resolveBundledProgram(path.join(process.cwd(), 'python-bundle', 'dist', getPlatformArch()), program);
 }
 
 /**
@@ -97,30 +100,6 @@ export function getDefaultUploadDir(dataDir?: string): string {
 }
 
 /**
- * Get default database path inside the data dir.
- */
-export function getDefaultDbPath(dataDir?: string): string {
-  const envPath = process.env.SIDELINK_DB_PATH;
-  if (envPath) return path.resolve(envPath);
-  return path.join(dataDir || getDefaultDataDir(), 'sidelink.sqlite');
-}
-
-/**
- * Get the temp directory for signing work.
- * Uses os.tmpdir() which is cross-platform.
- */
-export function getSigningTempDir(): string {
-  return path.join(os.tmpdir(), `sidelink-sign-${Date.now()}`);
-}
-
-/**
- * Get the temp directory for general work.
- */
-export function getTempDir(prefix = 'sidelink-'): string {
-  return path.join(os.tmpdir(), `${prefix}${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
-}
-
-/**
  * Get the platform/arch identifier for binary resolution.
  * Returns strings like: 'darwin-arm64', 'win32-x64', 'linux-x64'
  */
@@ -142,10 +121,7 @@ export function getExeExtension(): string {
  * In development: falls back to venv or system python3
  */
 export function getPythonBinaryPath(): string {
-  const exeExt = getExeExtension();
-  const binaryName = `sidelink-python${exeExt}`;
-
-  const bundledPath = resolveAnyBundledPythonBinary(binaryName);
+  const bundledPath = findBundledProgram('sidelink-python');
   if (bundledPath) {
     return bundledPath;
   }
@@ -181,9 +157,7 @@ export function getPythonBinaryPath(): string {
  * Check if we have a bundled Python binary (vs. falling back to system Python).
  */
 export function hasBundledPython(): boolean {
-  const exeExt = getExeExtension();
-  const binaryName = `sidelink-python${exeExt}`;
-  return resolveAnyBundledPythonBinary(binaryName) !== null;
+  return findBundledProgram('sidelink-python') !== null;
 }
 
 /**
@@ -278,11 +252,16 @@ export function getPythonPackagesPath(): string | null {
   return null;
 }
 
+/** Where SideLink puts an iPhone app it built itself. */
+export function getBuiltHelperIpaPath(): string {
+  return path.join(process.cwd(), 'tmp', 'helper', 'SidelinkHelper.ipa');
+}
+
 /**
  * Resolve the path to the bundled helper IPA.
  */
 export function getHelperIpaPath(): string {
-  // Explicit override
+  // Somebody's own file. SideLink only reads it.
   const envPath = process.env.SIDELINK_HELPER_IPA_PATH;
   if (envPath) return path.resolve(envPath);
 
@@ -292,25 +271,37 @@ export function getHelperIpaPath(): string {
   if (fs.existsSync(bundledPath)) return bundledPath;
 
   // Development fallback
-  return path.join(process.cwd(), 'tmp', 'helper', 'SidelinkHelper.ipa');
+  return getBuiltHelperIpaPath();
 }
 
-/**
- * Ensure a directory exists, creating it recursively if needed.
- * Cross-platform replacement for `mkdir -p`.
- */
-export function ensureDir(dir: string): void {
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+/** Creates a folder only this user can open, and closes one an older version left open. */
+export function ensurePrivateDir(dir: string): void {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  makePrivate(dir, 0o700);
+}
+
+/** Windows keeps files private through the user folder, so this changes nothing there. */
+export function makePrivate(target: string, mode: 0o600 | 0o700): void {
+  try {
+    fs.chmodSync(target, mode);
+  } catch (error) {
+    console.warn(`[storage] Could not make ${target} private: ${(error as Error).message}`);
   }
 }
 
-/**
- * Remove a directory recursively.
- * Cross-platform replacement for `rm -rf`.
- */
-export function removeDir(dir: string): void {
-  fs.rmSync(dir, { recursive: true, force: true });
+/** Only a clear "no such file" counts. A disk that cannot be read right now says nothing about the file. */
+export function isFileGone(file: string): boolean {
+  try {
+    return fs.statSync(file, { throwIfNoEntry: false }) === undefined;
+  } catch {
+    return false;
+  }
+}
+
+/** Tells whether a file is still the same one without reading it. The system sets this time with every change, and no program can set it back. Null when it is gone. */
+export function stampOf(file: string): { size: number; changedAtMs: number } | null {
+  const stat = fs.statSync(file, { throwIfNoEntry: false });
+  return stat ? { size: stat.size, changedAtMs: stat.ctimeMs } : null;
 }
 
 /**

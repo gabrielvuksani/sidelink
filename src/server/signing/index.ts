@@ -1,6 +1,7 @@
 import type { SigningParams, SigningResult, CommandAuditWriter } from '../types';
 import { signIpa as signIpaTs } from './ts-signer';
 import { signIpa as signIpaNative } from './signer';
+import { rehearseSigning as rehearse } from './rehearsal';
 import { commandExists } from '../utils/command';
 import { SigningError } from '../utils/errors';
 
@@ -29,13 +30,13 @@ export async function resolveSigningStrategy(options?: {
 		if (platform !== 'darwin') {
 			throw new SigningError(
 				'NATIVE_SIGNING_UNSUPPORTED_PLATFORM',
-				'Native signing requires macOS. Use SIDELINK_SIGNING_STRATEGY=auto or typescript on this platform.',
+				'SIDELINK_SIGNING_STRATEGY=native works only on a Mac. Set it to auto or typescript.',
 			);
 		}
 		if (!(await hasCodesign())) {
 			throw new SigningError(
 				'CODESIGN_NOT_FOUND',
-				'Native signing requested but codesign is unavailable. Install Xcode Command Line Tools or use SIDELINK_SIGNING_STRATEGY=typescript.',
+				'SIDELINK_SIGNING_STRATEGY=native needs the Xcode Command Line Tools. Install them, or set it to typescript.',
 			);
 		}
 		return 'native';
@@ -90,8 +91,15 @@ export async function signIpa(
 	return signIpaTs(params, audit, jobId);
 }
 
+/** Tries to sign an app file with the signer this computer uses, before anything is asked of Apple. */
+export function rehearseSigning(ipaPath: string, extensions: readonly string[] | null, customDisplayName?: string): Promise<void> {
+	return rehearse(signIpa, ipaPath, extensions, customDisplayName);
+}
+
 // Shared signing utilities
 export * from './signing-utils';
+export { removeSigningLeftovers } from './leftovers';
+export { describeLeftOut, prepareApp, type PreparedApp } from './parts';
 
 // Sub-modules
 export * from './macho';

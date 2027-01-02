@@ -1,12 +1,179 @@
 // ─── Security Utilities Tests ─────────────────────────────────────────
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { createRequire } from 'node:module';
+import path from 'node:path';
 import {
+  createConcurrentConnectionLimiter,
+  createHelperReadRateLimit,
+  HELPER_RATE_LIMITS,
   sanitizeString,
   isValidEmail,
   isValidUUID,
   isValidUDID,
+  rateLimit,
 } from '../src/server/utils/security';
+
+const require = createRequire(path.join(process.cwd(), 'tests', 'security.test.ts'));
+
+function versionAtLeast(actual: string, minimum: string): boolean {
+  const actualParts = actual.split('.').map(Number);
+  const minimumParts = minimum.split('.').map(Number);
+  for (let index = 0; index < Math.max(actualParts.length, minimumParts.length); index += 1) {
+    const actualPart = actualParts[index] ?? 0;
+    const minimumPart = minimumParts[index] ?? 0;
+    if (actualPart !== minimumPart) return actualPart > minimumPart;
+  }
+  return true;
+}
+
+describe('upload parser security floors', () => {
+  it('keeps the IPA archive parser above the crafted-allocation fix', () => {
+    const version = require('adm-zip/package.json').version as string;
+    expect(versionAtLeast(version, '0.6.0')).toBe(true);
+  });
+
+  it('keeps the multipart parser above the nested-field and abort-cleanup fixes', () => {
+    const version = require('multer/package.json').version as string;
+    expect(versionAtLeast(version, '2.2.0')).toBe(true);
+  });
+});
+
+describe('rateLimit', () => {
+  it('does not refill before a rolled-back clock recovers past its high-water mark', () => {
+    let now = 100_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const limiter = rateLimit({ maxTokens: 1, refillRate: 1 });
+    const request = { ip: 'clock-test' } as any;
+
+    const run = () => {
+      const headers = new Map<string, string>();
+      let status = 200;
+      let admitted = false;
+      const response = {
+        setHeader(name: string, value: string) {
+          headers.set(name.toLowerCase(), String(value));
+        },
+        status(value: number) {
+          status = value;
+          return response;
+        },
+        json() {
+          return response;
+        },
+      } as any;
+      limiter(request, response, () => { admitted = true; });
+      return { admitted, headers, status };
+    };
+
+    try {
+      expect(run()).toMatchObject({ admitted: true, status: 200 });
+
+      now = 50_000;
+      expect(run()).toMatchObject({ admitted: false, status: 429 });
+
+      now = 60_000;
+      expect(run()).toMatchObject({ admitted: false, status: 429 });
+
+      now = 100_500;
+      const partial = run();
+      expect(partial).toMatchObject({ admitted: false, status: 429 });
+      expect(partial.headers.get('x-ratelimit-remaining')).toBe('0');
+
+      now = 101_000;
+      expect(run()).toMatchObject({ admitted: true, status: 200 });
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('bounds authenticated helper reads per verified token without sharing tokens', async () => {
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_774_694_400_000);
+    const limiter = createHelperReadRateLimit();
+    const request = {
+      destroyed: false,
+      ip: 'shared-lan-address',
+      readableEnded: true,
+    } as any;
+
+    const run = (helperTokenDigest: string) => {
+      const headers = new Map<string, string>();
+      const result: {
+        admitted: boolean;
+        body?: unknown;
+        headers: Map<string, string>;
+        status: number;
+      } = { admitted: false, headers, status: 200 };
+      const response = {
+        locals: { helperTokenDigest },
+        setHeader(name: string, value: string) {
+          headers.set(name.toLowerCase(), String(value));
+        },
+        status(value: number) {
+          result.status = value;
+          return response;
+        },
+        json(value: unknown) {
+          result.body = value;
+          return response;
+        },
+      } as any;
+      limiter(request, response, () => { result.admitted = true; });
+      return result;
+    };
+
+    for (let index = 0; index < HELPER_RATE_LIMITS.authenticatedRead.maxTokens; index += 1) {
+      expect(run('token-a')).toMatchObject({ admitted: true, status: 200 });
+    }
+    const limited = run('token-a');
+    await Promise.resolve();
+    expect(limited).toMatchObject({
+      admitted: false,
+      body: {
+        ok: false,
+        code: 'RATE_LIMITED',
+        error: 'The iPhone app asked too often. Wait a moment and try again.',
+      },
+      status: 429,
+    });
+    expect(limited.headers.get('x-ratelimit-limit'))
+      .toBe(String(HELPER_RATE_LIMITS.authenticatedRead.maxTokens));
+    expect(limited.headers.get('x-ratelimit-remaining')).toBe('0');
+    expect(run('token-b')).toMatchObject({ admitted: true, status: 200 });
+    nowSpy.mockRestore();
+  });
+});
+
+describe('createConcurrentConnectionLimiter', () => {
+  it('enforces an exact per-token boundary and releases every lease at most once', () => {
+    const limiter = createConcurrentConnectionLimiter(HELPER_RATE_LIMITS.sseConnectionsPerToken);
+    const releases = Array.from(
+      { length: HELPER_RATE_LIMITS.sseConnectionsPerToken },
+      () => limiter.tryAcquire('token-a'),
+    );
+
+    expect(releases.every((release) => typeof release === 'function')).toBe(true);
+    expect(limiter.activeCount('token-a')).toBe(HELPER_RATE_LIMITS.sseConnectionsPerToken);
+    expect(limiter.tryAcquire('token-a')).toBeNull();
+
+    const tokenBRelease = limiter.tryAcquire('token-b');
+    expect(tokenBRelease).toBeTypeOf('function');
+    expect(limiter.activeCount('token-b')).toBe(1);
+
+    releases[0]!();
+    releases[0]!();
+    expect(limiter.activeCount('token-a')).toBe(HELPER_RATE_LIMITS.sseConnectionsPerToken - 1);
+    const replacement = limiter.tryAcquire('token-a');
+    expect(replacement).toBeTypeOf('function');
+    expect(limiter.activeCount('token-a')).toBe(HELPER_RATE_LIMITS.sseConnectionsPerToken);
+
+    for (const release of releases.slice(1)) release!();
+    replacement!();
+    tokenBRelease!();
+    expect(limiter.activeCount('token-a')).toBe(0);
+    expect(limiter.activeCount('token-b')).toBe(0);
+  });
+});
 
 describe('sanitizeString', () => {
   it('trims whitespace', () => {

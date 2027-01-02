@@ -15,28 +15,28 @@ export function DoneStep({ onFinish }: { onFinish: () => void }) {
             <path strokeLinecap="round" strokeLinejoin="round" d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
           </svg>
         </div>
-        <p className="text-[var(--sl-text)] text-lg font-semibold mb-2">Setup Complete</p>
+        <p className="text-[var(--sl-text)] text-lg font-semibold mb-2">Setup is done</p>
         <p className="text-[var(--sl-muted)] text-sm">
-          The desktop shell is now through first run. If Apple auth or devices still feel broken after this, the next stop should be diagnostics, not another onboarding loop.
+          If signing in to Apple or finding your device did not work, try again on the pages Apple Account and Devices.
         </p>
       </div>
 
       <div className="mb-6">
         <HelperPairingPanel
-          title="Finish mobile setup"
-          subtitle="Pair the iPhone helper now so you can browse sources, trigger installs, and refresh apps directly from your phone."
+          title="Pair your iPhone"
+          subtitle="With SideLink on your iPhone you can look through sources, start installs and renew apps from there."
           compact
         />
       </div>
 
       <div className="mb-6 grid gap-3 sm:grid-cols-2">
         <Card className="p-3 text-center">
-          <p className="text-xs text-[var(--sl-muted)]">What's Next</p>
-          <p className="text-sm text-[var(--sl-text)] mt-0.5">Go to Install page</p>
+          <p className="text-xs text-[var(--sl-muted)]">What next</p>
+          <p className="text-sm text-[var(--sl-text)] mt-0.5">Install an app from Library</p>
         </Card>
         <Card className="p-3 text-center">
-          <p className="text-xs text-[var(--sl-muted)]">Need help?</p>
-          <p className="text-sm text-[var(--sl-text)] mt-0.5">Check Settings</p>
+          <p className="text-xs text-[var(--sl-muted)]">To change something</p>
+          <p className="text-sm text-[var(--sl-text)] mt-0.5">Open Settings</p>
         </Card>
       </div>
 
@@ -44,7 +44,7 @@ export function DoneStep({ onFinish }: { onFinish: () => void }) {
         onClick={handleFinish}
         className="w-full sl-btn-primary py-3"
       >
-        Open Dashboard &rarr;
+        Open SideLink &rarr;
       </button>
     </div>
   );

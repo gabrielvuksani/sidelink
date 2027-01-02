@@ -1,3 +1,4 @@
+import Network
 import SwiftUI
 
 // MARK: - Shared ISO8601 Formatter
@@ -33,6 +34,14 @@ enum SidelinkDateFormatting {
         guard let date = parse(iso) else { return iso }
         return DateFormatter.localizedString(from: date, dateStyle: .medium, timeStyle: .short)
     }
+
+    /// To the second, on the clock of whoever reads it.
+    static func timeOfDay(_ iso: String, timeZone: TimeZone = .current) -> String {
+        guard let date = parse(iso) else { return iso }
+        var style = Date.FormatStyle(date: .omitted, time: .standard)
+        style.timeZone = timeZone
+        return date.formatted(style)
+    }
 }
 
 // MARK: - File Size Formatting
@@ -54,26 +63,21 @@ enum SidelinkFormatting {
 
 enum SidelinkNetworkUtil {
     static func isLocalHost(_ host: String) -> Bool {
-        let lower = host.lowercased()
-        if lower == "localhost" || lower.hasSuffix(".local") || lower == "::1" {
+        let lower = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if lower == "localhost" || lower.hasSuffix(".local") {
             return true
         }
 
-        if lower.hasPrefix("fe80:") || lower.hasPrefix("fc") || lower.hasPrefix("fd") {
-            return true
+        // Only a real address counts, not a name on the Internet that starts like one.
+        if let address = IPv6Address(lower) {
+            return address.isLoopback || address.isLinkLocal || address.isUniqueLocal
         }
-
-        let parts = lower.split(separator: ".")
-        guard parts.count == 4,
-              let a = Int(parts[0]),
-              let b = Int(parts[1]) else {
+        guard lower.split(separator: ".", omittingEmptySubsequences: false).count == 4, let address = IPv4Address(lower) else {
             return false
         }
-
-        if a == 10 || a == 127 || (a == 192 && b == 168) {
-            return true
-        }
-        return a == 172 && (16...31).contains(b)
+        let bytes = [UInt8](address.rawValue)
+        return bytes[0] == 10 || bytes[0] == 127 || (bytes[0] == 192 && bytes[1] == 168)
+            || (bytes[0] == 172 && (16...31).contains(bytes[1]))
     }
 }
 
@@ -143,4 +147,31 @@ struct DestructiveConfirmation: Identifiable {
     let message: String
     let buttonLabel: String
     let action: () -> Void
+}
+
+/// What stands above every Install button: what is missing, what Apple may refuse, or what is about to happen.
+struct InstallNotice: View {
+    @ObservedObject var model: HelperViewModel
+    let bundleId: String
+
+    var body: some View {
+        if let readiness = model.installReadinessMessage {
+            notice(readiness, systemImage: "info.circle")
+        } else {
+            if let warning = model.freeLimitWarning(bundleId: bundleId) {
+                notice(warning, systemImage: "exclamationmark.triangle")
+            }
+            if let summary = model.primarySigningSummary {
+                Text(summary)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func notice(_ text: String, systemImage: String) -> some View {
+        Label(text, systemImage: systemImage)
+            .font(.caption2)
+            .foregroundStyle(Color.slWarning)
+    }
 }

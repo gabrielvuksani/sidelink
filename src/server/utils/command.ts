@@ -16,15 +16,18 @@ export async function runCommand(
   command: string,
   options: CommandOptions = {},
 ): Promise<CommandResult> {
-  const { args = [], cwd, timeoutMs = DEFAULT_TIMEOUT, env } = options;
+  const { args = [], cwd, timeoutMs = DEFAULT_TIMEOUT, env, input } = options;
   const startedAt = Date.now();
 
   return new Promise<CommandResult>((resolve) => {
     const child = spawn(command, args, {
       cwd: cwd ?? undefined,
       env: env ? { ...process.env, ...env } : process.env,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
     });
+    // A program that exits early closes its input. Its exit code tells the story.
+    child.stdin?.on('error', () => {});
+    child.stdin?.end(input);
 
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
@@ -62,6 +65,9 @@ export async function runCommand(
   });
 }
 
+/** The program was still running when its time was over, so it was ended. */
+export class CommandTimeoutError extends Error {}
+
 /**
  * Run a command and throw if it exits non-zero.
  */
@@ -71,28 +77,13 @@ export async function runCommandStrict(
 ): Promise<CommandResult> {
   const result = await runCommand(command, options);
   if (result.timedOut) {
-    throw new Error(`Command timed out after ${options.timeoutMs ?? DEFAULT_TIMEOUT}ms: ${command}`);
+    throw new CommandTimeoutError(`${command} timed out after ${Math.round((options.timeoutMs ?? DEFAULT_TIMEOUT) / 1000)} seconds`);
   }
   if (result.exitCode !== 0) {
     const msg = result.stderr.trim() || result.stdout.trim() || `exit code ${result.exitCode}`;
-    throw new Error(`Command failed (${result.exitCode}): ${command} — ${msg}`);
+    throw new Error(`${command} failed (${result.exitCode}): ${msg}`);
   }
   return result;
-}
-
-/**
- * Run a command and parse stdout as JSON.
- */
-export async function runCommandJson<T = unknown>(
-  command: string,
-  options: CommandOptions = {},
-): Promise<T> {
-  const result = await runCommandStrict(command, options);
-  try {
-    return JSON.parse(result.stdout) as T;
-  } catch {
-    throw new Error(`Failed to parse JSON from ${command}: ${result.stdout.slice(0, 500)}`);
-  }
 }
 
 /**

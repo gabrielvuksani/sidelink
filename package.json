@@ -23,9 +23,22 @@
     "cross-platform"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=22.12 <23"
   },
+  "packageManager": "npm@11.17.0",
   "overrides": {
+    "electron-updater": {
+      "js-yaml": "4.3.2"
+    },
+    "express": {
+      "qs": "6.16.0",
+      "body-parser": {
+        "qs": "6.16.0"
+      }
+    },
+    "plist": {
+      "@xmldom/xmldom": "0.8.15"
+    },
     "@docsearch/react": {
       "react": "$react",
       "react-dom": "$react-dom",
@@ -38,29 +51,32 @@
   },
   "main": "dist/desktop/main.js",
   "scripts": {
-    "demo": "npm run web",
     "start": "npm run web",
     "postinstall": "node scripts/system-deps-preflight.cjs",
-    "verify": "npm run lint && npm test && npm run source:generate && npm run build && npm run docs:build && npm run doctor",
+    "verify": "npm run lock:verify && npm run lint && npm test && npm run source:generate && npm run build && npm run docs:build && npm run doctor",
     "preweb": "npm run node:preflight",
     "web": "tsx src/server/index.ts",
     "predev": "node scripts/purge-applesidecars.cjs && npm run node:preflight && npm run build:client",
     "dev": "tsx watch src/server/index.ts",
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
     "build:ts": "tsc -p tsconfig.build.json",
-    "build:client": "npx vite build",
+    "build:client": "vite build",
     "build:assets": "node -e \"const fs=require('fs');const p=require('path');fs.mkdirSync('dist/client',{recursive:true});fs.cpSync('src/client/dist','dist/client',{recursive:true})\"",
-    "build": "npm run clean && npm run build:ts && npm run build:client && npm run build:assets",
+    "build": "node scripts/build.cjs",
     "lint": "tsc -p tsconfig.json --noEmit",
     "pretest": "npm run node:preflight",
     "test": "vitest run",
     "pretest:watch": "npm run node:preflight",
     "test:watch": "vitest",
     "node:preflight": "node scripts/node-native-preflight.cjs",
+    "lock:verify": "node scripts/verify-lock-integrity.cjs",
+    "lock:refresh": "node scripts/verify-lock-integrity.cjs --repair",
     "predb:migrate": "npm run node:preflight",
     "db:migrate": "tsx scripts/db-migrate.ts",
     "predb:bootstrap": "npm run node:preflight",
     "db:bootstrap": "tsx scripts/db-bootstrap-admin.ts",
+    "preauth:recover": "npm run node:preflight",
+    "auth:recover": "tsx scripts/recover-dashboard.ts",
     "release": "bash scripts/release.sh",
     "docs:dev": "vitepress dev docs",
     "docs:build": "vitepress build docs",
@@ -72,6 +88,7 @@
     "logs": "tail -f tmp/desktop/sidelink.log",
     "helper:build": "bash scripts/helper-build.sh",
     "helper:export": "bash scripts/helper-export.sh",
+    "helper:artifact": "node scripts/build-helper-artifact.cjs",
     "python:bundle": "node scripts/build-python-bundle.cjs",
     "icon:generate": "python3 scripts/generate-icon-assets.py",
     "source:generate": "node scripts/generate-source.cjs",
@@ -84,27 +101,29 @@
     "desktop:package": "npm run build && npm run python:bundle && npm run desktop:preflight && electron-builder --mac --dir",
     "desktop:package:win": "npm run build && npm run python:bundle && electron-builder --win --dir",
     "desktop:package:linux": "npm run build && npm run python:bundle && electron-builder --linux --dir",
-    "desktop:package:all": "npm run build && npm run python:bundle && electron-builder -mwl",
     "setup": "npm install && npm run verify",
     "purge:sidecars": "node scripts/purge-applesidecars.cjs",
     "preinstall": "node scripts/purge-applesidecars.cjs",
     "prebuild": "node scripts/purge-applesidecars.cjs"
   },
   "dependencies": {
-    "adm-zip": "^0.5.16",
     "better-sqlite3": "^12.9.0",
     "bplist-parser": "^0.3.2",
     "cookie-parser": "^1.4.7",
-    "electron-updater": "^6.3.9",
-    "express": "^4.21.2",
+    "electron-updater": "6.8.9",
+    "express": "4.22.3",
     "keytar": "^7.9.0",
-    "multer": "^2.1.1",
+    "multer": "2.4.0",
     "node-forge": "^1.3.3",
     "plist": "^3.1.0",
     "qrcode.react": "^4.2.0",
-    "uuid": "^14.0.0"
+    "undici": "6.28.1",
+    "uuid": "^14.0.0",
+    "yauzl": "^3.4.0",
+    "yazl": "^3.3.1"
   },
   "devDependencies": {
+    "@electron/asar": "^3.4.1",
     "@tailwindcss/vite": "^4.2.1",
     "@types/adm-zip": "^0.5.7",
     "@types/better-sqlite3": "^7.6.12",
@@ -118,27 +137,35 @@
     "@types/react-dom": "^19.2.3",
     "@types/supertest": "^6.0.2",
     "@types/uuid": "^10.0.0",
+    "@types/yauzl": "^3.4.0",
+    "@types/yazl": "^3.3.1",
     "@vitejs/plugin-react": "^5.1.4",
-    "electron": "^39.8.9",
-    "electron-builder": "^26.0.12",
+    "adm-zip": "0.6.1",
+    "electron": "39.8.10",
+    "electron-builder": "^26.15.3",
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
-    "react-router-dom": "^7.13.1",
+    "react-router-dom": "7.18.2",
     "supertest": "^7.1.1",
     "tailwindcss": "^4.2.1",
     "tsx": "^4.19.3",
     "typescript": "^5.8.2",
-    "vite": "^7.3.1",
+    "vite": "^7.3.6",
     "vitepress": "^1.6.4",
-    "vitest": "^3.0.8"
+    "vitest": "^3.2.7"
   },
   "build": {
     "appId": "com.gabriel.sidelink",
     "productName": "SideLink",
     "beforePack": "./scripts/beforePack.cjs",
     "afterPack": "./scripts/afterPack.cjs",
+    "removePackageScripts": true,
+    "removePackageKeywords": true,
     "files": [
-      "dist/**/*",
+      "dist/build-manifest.json",
+      "dist/desktop/**/*",
+      "dist/server/**/*",
+      "dist/shared/**/*",
       "package.json",
       "node_modules/**/*"
     ],
@@ -147,6 +174,14 @@
       "node_modules/keytar/**"
     ],
     "extraResources": [
+      {
+        "from": "LICENSE",
+        "to": "LICENSE"
+      },
+      {
+        "from": "NOTICE",
+        "to": "NOTICE"
+      },
       {
         "from": "python-bundle/dist/${platform}-${arch}/",
         "to": "python",
@@ -196,6 +231,7 @@
       ],
       "icon": "build/icons/icon.icns",
       "category": "public.app-category.developer-tools",
+      "identity": "-",
       "hardenedRuntime": true,
       "gatekeeperAssess": false,
       "entitlements": "build/entitlements.mac.plist",
@@ -231,6 +267,9 @@
       }
     },
     "win": {
+      "signtoolOptions": {
+        "sign": "./scripts/windows-sign.cjs"
+      },
       "target": [
         {
           "target": "nsis",
@@ -247,6 +286,9 @@
       ],
       "icon": "build/icons/icon.ico"
     },
+    "toolsets": {
+      "appimage": "1.0.3"
+    },
     "linux": {
       "target": [
         {
@@ -262,14 +304,18 @@
           ]
         }
       ],
-      "icon": "build/icons",
+      "icon": "build/icons/icon-512.png",
       "category": "Development"
     },
     "nsis": {
+      "artifactName": "${productName}-Setup-${version}.${ext}",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "installerIcon": "build/icons/icon.ico",
       "uninstallerIcon": "build/icons/icon.ico"
+    },
+    "portable": {
+      "artifactName": "${productName}-${version}.${ext}"
     },
     "publish": {
       "provider": "github",

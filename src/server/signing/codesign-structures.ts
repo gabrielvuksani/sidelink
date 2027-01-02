@@ -8,6 +8,8 @@
 
 import crypto from 'node:crypto';
 import forge from 'node-forge';
+import { buildPlist } from '../utils/plist';
+import { SigningError } from '../utils/errors';
 
 // ─── Magic Numbers ──────────────────────────────────────────────────
 
@@ -50,17 +52,20 @@ export const CS_ADHOC = 0x0002;
 export const CS_GET_TASK_ALLOW = 0x0004;
 export const CS_LINKER_SIGNED = 0x20000;
 
-// Page size (arm64 iOS uses 16 KiB pages)
-export const CS_PAGE_SIZE = 16384;
-export const CS_PAGE_SHIFT = 14;
+// Flags for the program segment
+export const CS_EXECSEG_MAIN_BINARY = 0x1;
+export const CS_EXECSEG_ALLOW_UNSIGNED = 0x10;
+
+// How much of the program each checksum covers, the same as codesign
+export const CS_PAGE_SIZE = 4096;
 
 // ─── Types ──────────────────────────────────────────────────────────
 
 export interface CodeDirectoryParams {
   /** Identifier string (usually the bundle ID) */
   identifier: string;
-  /** Team ID */
-  teamId: string;
+  /** Team ID, where the certificate names one */
+  teamId?: string;
   /** SHA-1 or SHA-256 */
   hashType: number;
   /** Total size of the executable to hash (code limit) */
@@ -73,8 +78,8 @@ export interface CodeDirectoryParams {
   execSegLimit?: number;
   /** Executable segment flags */
   execSegFlags?: number;
-  /** Code hashes (one per page) */
-  codeHashes: Buffer[];
+  /** Code hashes (one per page), one after the other */
+  codeHashes: Buffer;
   /** Special slot hashes (info.plist, requirements, resources, entitlements, etc.) */
   specialHashes: Map<number, Buffer>;
   /** Code signing flags */
@@ -117,11 +122,11 @@ export function buildCodeDirectory(params: CodeDirectoryParams): Buffer {
     : 0;
 
   const nSpecialSlots = maxSpecialSlot;
-  const nCodeSlots = codeHashes.length;
+  const nCodeSlots = codeHashes.length / hashSize;
 
   // Encode strings
   const identBytes = Buffer.from(identifier, 'utf8');
-  const teamIdBytes = Buffer.from(teamId, 'utf8');
+  const teamIdBytes = Buffer.from(teamId ? `${teamId}\0` : '', 'utf8');
 
   // Calculate offsets — per Apple CodeDirectory spec:
   //   [header][ident\0][special hash N]...[special hash 1][code hash 0]...[code hash N][teamId\0]
@@ -133,7 +138,7 @@ export function buildCodeDirectory(params: CodeDirectoryParams): Buffer {
   const hashOffset = specialHashesStart + (nSpecialSlots * hashSize); // points to code hash 0
   const codeHashesStart = hashOffset;
   const teamIdOffset = codeHashesStart + (nCodeSlots * hashSize);
-  const totalSize = teamIdOffset + teamIdBytes.length + 1;
+  const totalSize = teamIdOffset + teamIdBytes.length;
 
   const buf = Buffer.alloc(totalSize, 0);
 
@@ -155,7 +160,7 @@ export function buildCodeDirectory(params: CodeDirectoryParams): Buffer {
   // scatter offset (0 = none)
   buf.writeUInt32BE(0, 44);
   // team ID offset
-  buf.writeUInt32BE(teamIdOffset, 48);
+  buf.writeUInt32BE(teamId ? teamIdOffset : 0, 48);
   // spare3
   buf.writeUInt32BE(0, 52);
   // code limit 64
@@ -182,13 +187,10 @@ export function buildCodeDirectory(params: CodeDirectoryParams): Buffer {
   }
 
   // Write code hashes
-  for (let i = 0; i < nCodeSlots; i++) {
-    codeHashes[i].copy(buf, codeHashesStart + (i * hashSize), 0, hashSize);
-  }
+  codeHashes.copy(buf, codeHashesStart);
 
   // Write team ID (null-terminated)
   teamIdBytes.copy(buf, teamIdOffset);
-  buf.writeUInt8(0, teamIdOffset + teamIdBytes.length);
 
   return buf;
 }
@@ -208,22 +210,42 @@ export function buildEntitlementsBlob(entitlementsPlist: string): Buffer {
   return buf;
 }
 
+function der(tag: number, content: Buffer): Buffer {
+  const { length } = content;
+  if (length < 0x80) return Buffer.concat([Buffer.from([tag, length]), content]);
+  // DER wants the shortest form, so no zero byte in front.
+  const digits = length.toString(16);
+  const size = Buffer.from(digits.length % 2 ? `0${digits}` : digits, 'hex');
+  return Buffer.concat([Buffer.from([tag, 0x80 | size.length]), size, content]);
+}
+
+function derValue(value: unknown): Buffer {
+  if (typeof value === 'boolean') return der(0x01, Buffer.from([value ? 0xff : 0]));
+  if (typeof value === 'string') return der(0x0c, Buffer.from(value));
+  if (typeof value === 'number' && Number.isInteger(value)) {
+    const integer = forge.asn1.integerToDer(value).getBytes();
+    return der(0x02, Buffer.from(integer, 'binary'));
+  }
+  if (Array.isArray(value)) return der(0x30, Buffer.concat(value.map(derValue)));
+  if (value && Object.getPrototypeOf(value) === Object.prototype) return derDictionary(value as Record<string, unknown>);
+  throw new SigningError('ENTITLEMENT_NOT_KNOWN', 'The profile from Apple allows something in a form SideLink does not know.');
+}
+
+function derDictionary(values: Record<string, unknown>): Buffer {
+  const keys = Object.keys(values).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  return der(0xb0, Buffer.concat(keys.map((key) => der(0x30, Buffer.concat([der(0x0c, Buffer.from(key)), derValue(values[key])])))));
+}
+
 /**
- * Build a DER-encoded entitlements blob (CSMAGIC_ENTITLEMENTS_DER).
- * iOS 15+ requires both XML plist and DER-encoded entitlements.
- * We wrap the raw XML plist bytes with the DER magic — the kernel
- * validates the slot hash, not the inner encoding.
+ * The same entitlements in DER, the form iOS 15 and later go by. Without it they
+ * ignore the other one. codesign writes these bytes too.
  */
-export function buildDEREntitlementsBlob(entitlementsPlist: string): Buffer {
-  const plistBytes = Buffer.from(entitlementsPlist, 'utf8');
-  const totalSize = 8 + plistBytes.length;
-  const buf = Buffer.alloc(totalSize);
-
-  buf.writeUInt32BE(CSMAGIC_ENTITLEMENTS_DER, 0);
-  buf.writeUInt32BE(totalSize, 4);
-  plistBytes.copy(buf, 8);
-
-  return buf;
+export function buildDEREntitlementsBlob(entitlements: Record<string, unknown>): Buffer {
+  const content = der(0x70, Buffer.concat([der(0x02, Buffer.from([1])), derDictionary(entitlements)]));
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(CSMAGIC_ENTITLEMENTS_DER, 0);
+  head.writeUInt32BE(8 + content.length, 4);
+  return Buffer.concat([head, content]);
 }
 
 /**
@@ -299,51 +321,51 @@ export function buildSuperBlob(blobs: Map<number, Buffer>): Buffer {
 
 // ─── CMS Signature ──────────────────────────────────────────────────
 
+const { asn1, pki: { oids } } = forge;
+const { UNIVERSAL, CONTEXT_SPECIFIC } = asn1.Class;
+const list = (...items: forge.asn1.Asn1[]) => asn1.create(UNIVERSAL, asn1.Type.SEQUENCE, true, items);
+const set = (...items: forge.asn1.Asn1[]) => asn1.create(UNIVERSAL, asn1.Type.SET, true, items);
+const numbered = (...items: forge.asn1.Asn1[]) => asn1.create(CONTEXT_SPECIFIC, 0, true, items);
+const oid = (id: string) => asn1.create(UNIVERSAL, asn1.Type.OID, false, asn1.oidToDer(id).getBytes());
+const bytes = (data: Buffer) => asn1.create(UNIVERSAL, asn1.Type.OCTETSTRING, false, data.toString('binary'));
+const version = () => asn1.create(UNIVERSAL, asn1.Type.INTEGER, false, asn1.integerToDer(1).getBytes());
+const algorithm = (id: string) => list(oid(id), asn1.create(UNIVERSAL, asn1.Type.NULL, false, ''));
+const toBuffer = (value: forge.asn1.Asn1) => Buffer.from(asn1.toDer(value).getBytes(), 'binary');
+
 /**
- * Create a CMS (PKCS#7) signature over the CodeDirectory using node-forge.
- * This creates a detached signature that Apple's code signing verification expects.
+ * Create a CMS (PKCS#7) signature over the CodeDirectory. It says the same as the
+ * one codesign makes, with the two statements about the checksum that only Apple
+ * knows. node-forge cannot write those, so this puts the parts together itself.
  */
 export function createCMSSignature(
   codeDirectoryData: Buffer,
   certPem: string,
   privateKeyPem: string,
+  issuersPem: string[] = [],
 ): Buffer {
-  const cert = forge.pki.certificateFromPem(certPem);
-  const key = forge.pki.privateKeyFromPem(privateKeyPem);
+  const hash = crypto.createHash('sha256').update(codeDirectoryData).digest();
+  // The phone needs all of them to follow the signature up to Apple's root.
+  const certificates = [certPem, ...issuersPem].map((pem) => asn1.fromDer(new crypto.X509Certificate(pem).raw.toString('binary')));
+  const [, serial, , issuer] = (certificates[0].value as forge.asn1.Asn1[])[0].value as forge.asn1.Asn1[];
 
-  // Create PKCS#7 signed data
-  const p7 = forge.pkcs7.createSignedData();
-  p7.content = forge.util.createBuffer(codeDirectoryData.toString('binary'));
+  const says = (id: string, value: forge.asn1.Asn1) => list(oid(id), set(value));
+  // DER wants the shortest first.
+  const statements = [
+    says(oids.contentType, oid(oids.data)),
+    says(oids.signingTime, asn1.create(UNIVERSAL, asn1.Type.UTCTIME, false, asn1.dateToUtcTime(new Date()))),
+    says(oids.messageDigest, bytes(hash)),
+    says('1.2.840.113635.100.9.2', list(oid(oids.sha256), bytes(hash))),
+    says('1.2.840.113635.100.9.1', bytes(Buffer.from(buildPlist({ cdhashes: [hash.subarray(0, 20)] })))),
+  ];
+  const signature = crypto.sign('sha256', toBuffer(set(...statements)), privateKeyPem);
 
-  p7.addCertificate(cert);
-
-  p7.addSigner({
-    key,
-    certificate: cert,
-    digestAlgorithm: forge.pki.oids.sha256,
-    authenticatedAttributes: [
-      {
-        type: forge.pki.oids.contentType,
-        value: forge.pki.oids.data,
-      },
-      {
-        type: forge.pki.oids.messageDigest,
-        // messageDigest will be auto-computed
-      },
-      {
-        type: forge.pki.oids.signingTime,
-        value: new Date() as unknown as string, // forge accepts Date for signingTime
-      },
-    ],
-  });
-
-  p7.sign({ detached: true });
-
-  // Serialize to DER and wrap in BlobWrapper (magic 0xfade0b01)
-  // as required by Apple's SuperBlob format
-  const asn1 = p7.toAsn1();
-  const der = forge.asn1.toDer(asn1);
-  return buildBlobWrapper(Buffer.from(der.getBytes(), 'binary'));
+  return buildBlobWrapper(toBuffer(list(oid(oids.signedData), numbered(list(
+    version(),
+    set(algorithm(oids.sha256)),
+    list(oid(oids.data)),
+    numbered(...certificates),
+    set(list(version(), list(issuer, serial), algorithm(oids.sha256), numbered(...statements), algorithm(oids.rsaEncryption), bytes(signature))),
+  )))));
 }
 
 /**
@@ -365,20 +387,39 @@ export function computeSpecialSlotHash(data: Buffer, hashType: number): Buffer {
   return crypto.createHash(algorithm).update(data).digest();
 }
 
-/**
- * Compute code page hashes for the executable data.
- */
-export function computeCodeHashes(data: Buffer, pageSize: number, hashType: number): Buffer[] {
-  const algorithm = hashType === CS_HASHTYPE_SHA1 ? 'sha1' : 'sha256';
-  const hashes: Buffer[] = [];
+/** The SHA-256 of each page of a program, taken while its bytes go by in pieces of any size. */
+export class PageHashes {
+  private readonly hashes: Buffer;
+  private done = 0;
+  private page = crypto.createHash('sha256');
+  private filled = 0;
 
-  for (let offset = 0; offset < data.length; offset += pageSize) {
-    const page = data.subarray(offset, Math.min(offset + pageSize, data.length));
-    const hash = crypto.createHash(algorithm).update(page).digest();
-    hashes.push(hash);
+  constructor(codeSize: number) {
+    this.hashes = Buffer.alloc(Math.ceil(codeSize / CS_PAGE_SIZE) * 32);
   }
 
-  return hashes;
+  add(piece: Buffer): void {
+    for (let start = 0; start < piece.length;) {
+      const part = piece.subarray(start, start + CS_PAGE_SIZE - this.filled);
+      this.page.update(part);
+      this.filled += part.length;
+      start += part.length;
+      if (this.filled === CS_PAGE_SIZE) this.finishPage();
+    }
+  }
+
+  /** All of them, one after the other. */
+  end(): Buffer {
+    if (this.filled > 0) this.finishPage();
+    return this.hashes;
+  }
+
+  private finishPage(): void {
+    this.page.digest().copy(this.hashes, this.done);
+    this.done += 32;
+    this.page = crypto.createHash('sha256');
+    this.filled = 0;
+  }
 }
 
 /**

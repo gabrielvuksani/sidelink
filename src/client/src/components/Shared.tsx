@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect, useCallback, useId } from 'react';
 import type { ReactNode, KeyboardEvent } from 'react';
+import { endTime, timeLeft } from '../lib/time-left';
 
 // ─── Shared UI Components ────────────────────────────────────────────
 
@@ -49,19 +50,22 @@ export function StatusBadge({ status }: { status: string }) {
   };
 
   const statusDescriptions: Record<string, string> = {
-    queued: 'Task is queued and waiting to start',
-    running: 'Task is currently running',
-    completed: 'Task completed successfully',
-    failed: 'Task failed with an error',
-    waiting_2fa: 'Waiting for two-factor authentication',
-    active: 'Currently active',
-    requires_2fa: 'Requires two-factor authentication',
-    session_expired: 'Session has expired',
-    locked: 'Account is locked',
-    unauthenticated: 'Not authenticated',
+    queued: 'Waiting to start',
+    running: 'In progress',
+    completed: 'Completed',
+    failed: 'Failed',
+    waiting_2fa: 'Waiting for a code from Apple',
+    active: 'Signed in',
+    requires_2fa: 'Apple wants a code before SideLink can use this Apple Account',
+    session_expired: 'Apple refused the saved password',
+    locked: 'Apple has locked this Apple Account',
+    unauthenticated: 'Not signed in',
   };
 
-  const displayText = status.replace(/_/g, ' ');
+  const displayText = {
+    queued: 'Waiting', running: 'In progress', completed: 'Completed', failed: 'Failed', waiting_2fa: 'Code needed',
+    active: 'Signed in', requires_2fa: 'Code needed', session_expired: 'Password refused', locked: 'Locked', unauthenticated: 'Not signed in',
+  }[status] ?? 'Unknown';
   const description = statusDescriptions[status] ?? `Status: ${displayText}`;
 
   return (
@@ -344,16 +348,18 @@ export function SearchInput({
   const [local, setLocal] = useState(value);
   const timerRef = useRef<number | undefined>(undefined);
 
-  useEffect(() => { setLocal(value); }, [value]);
+  // What is set from outside or cleared counts, and not what was typed just before.
+  const forget = () => { if (timerRef.current) window.clearTimeout(timerRef.current); };
+  useEffect(() => { forget(); setLocal(value); }, [value]);
 
   const handleChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const next = e.target.value;
     setLocal(next);
-    if (timerRef.current) window.clearTimeout(timerRef.current);
+    forget();
     timerRef.current = window.setTimeout(() => onChange(next), debounceMs);
   }, [onChange, debounceMs]);
 
-  useEffect(() => () => { if (timerRef.current) window.clearTimeout(timerRef.current); }, []);
+  useEffect(() => forget, []);
 
   return (
     <div className={`relative ${className}`}>
@@ -369,7 +375,7 @@ export function SearchInput({
       />
       {local && (
         <button
-          onClick={() => { setLocal(''); onChange(''); }}
+          onClick={() => { forget(); setLocal(''); onChange(''); }}
           className="absolute right-3 top-1/2 -translate-y-1/2 text-[var(--sl-muted)] hover:text-[var(--sl-text)] transition-colors"
           aria-label="Clear search"
         >
@@ -382,48 +388,20 @@ export function SearchInput({
   );
 }
 
-/** Horizontal pipeline stepper */
-export function PipelineStepper({
-  steps,
-}: {
-  steps: Array<{ name: string; status: string; error?: string }>;
-}) {
-  return (
-    <div className="flex items-center gap-0 overflow-x-auto pb-1">
-      {steps.map((step, i) => {
-        const isLast = i === steps.length - 1;
-        const statusColor = step.status === 'completed' ? 'text-emerald-400' :
-          step.status === 'running' ? 'text-indigo-400' :
-          step.status === 'waiting_2fa' ? 'text-amber-400' :
-          step.status === 'failed' ? 'text-red-400' : 'text-[var(--sl-muted)]';
-        const connectorColor = step.status === 'completed' ? 'bg-emerald-400/40' : 'bg-[var(--sl-border)]';
-
-        return (
-          <div key={i} className="flex items-center shrink-0">
-            <div className="flex items-center gap-1.5 px-2">
-              <StepIcon status={step.status} />
-              <span className={`text-[11px] font-medium whitespace-nowrap ${statusColor}`}>{step.name}</span>
-            </div>
-            {!isLast && <div className={`w-6 h-[2px] shrink-0 ${connectorColor}`} />}
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
 /** Expiry countdown badge */
-export function ExpiryBadge({ expiresAt }: { expiresAt: string }) {
-  const ms = new Date(expiresAt).getTime() - Date.now();
-  const days = Math.floor(ms / (1000 * 60 * 60 * 24));
-  const hours = Math.floor((ms % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
-  const totalHours = Math.floor(ms / (1000 * 60 * 60));
+export function ExpiryBadge({ expiresAt, certificateEnded = false }: { expiresAt: string; certificateEnded?: boolean }) {
+  const end = endTime(expiresAt);
+  const left = timeLeft(expiresAt);
 
-  if (ms <= 0) return <span className="sl-badge sl-badge-danger">Expired</span>;
-  if (days < 1) return <span className="sl-badge sl-badge-danger">{totalHours < 1 ? '<1h' : `${totalHours}h`} left</span>;
-  if (days <= 3) return <span className="sl-badge sl-badge-warning">{days}d {hours}h left</span>;
-  if (days <= 7) return <span className="sl-badge sl-badge-info">{days}d left</span>;
-  return <span className="sl-badge sl-badge-success">{days}d left</span>;
+  if (end !== null && end <= Date.now()) return <span className="sl-badge sl-badge-danger">Expired</span>;
+  // The days left count for nothing then.
+  if (certificateEnded) return <span className="sl-badge sl-badge-danger">May not open</span>;
+  if (end === null) return <span className="sl-badge sl-badge-warning">{left}</span>;
+  const days = Math.floor((end - Date.now()) / (1000 * 60 * 60 * 24));
+  if (days < 1) return <span className="sl-badge sl-badge-danger">{left}</span>;
+  if (days <= 3) return <span className="sl-badge sl-badge-warning">{left}</span>;
+  if (days <= 7) return <span className="sl-badge sl-badge-info">{left}</span>;
+  return <span className="sl-badge sl-badge-success">{left}</span>;
 }
 
 /** Drag-and-drop file zone */
@@ -467,31 +445,40 @@ export function DropZone({
 /** Collapsible section */
 export function Collapsible({
   title,
+  action,
   defaultOpen = false,
   children,
 }: {
+  /** Stands inside a button, so nothing in it can be pressed. */
   title: ReactNode;
+  /** A link or button of its own, beside that one. */
+  action?: ReactNode;
   defaultOpen?: boolean;
   children: ReactNode;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   return (
     <div>
-      <button
-        onClick={() => setOpen(!open)}
-        aria-expanded={open}
-        className="flex w-full items-center justify-between py-2 text-left"
-      >
-        <span className="text-[13px] font-semibold text-[var(--sl-text)]">{title}</span>
-        <svg className={`h-4 w-4 text-[var(--sl-muted)] transition-transform ${open ? 'rotate-180' : ''}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-          <path strokeLinecap="round" strokeLinejoin="round" d="M19.5 8.25l-7.5 7.5-7.5-7.5" />
-        </svg>
-      </button>
+      {/* On narrow screens the action goes below, so that the words keep the whole width. */}
+      <div className="flex flex-wrap items-center gap-x-3 sm:flex-nowrap">
+        <button
+          onClick={() => setOpen(!open)}
+          aria-expanded={open}
+          className="flex min-w-0 grow basis-full items-center justify-between py-2 text-left sm:basis-0"
+        >
+          <span className="text-[13px] font-semibold text-[var(--sl-text)]">{title}</span>
+          <svg className={`h-4 w-4 shrink-0 text-[var(--sl-muted)] transition-transform ${open ? 'rotate-180' : ''}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+            <path strokeLinecap="round" strokeLinejoin="round" d="M19.5 8.25l-7.5 7.5-7.5-7.5" />
+          </svg>
+        </button>
+        {action}
+      </div>
       <div
         className="grid transition-[grid-template-rows] duration-200 ease-out"
         style={{ gridTemplateRows: open ? '1fr' : '0fr' }}
       >
-        <div className="overflow-hidden">
+        {/* Folded away it is still drawn, so Tab must not stop in it. */}
+        <div className="overflow-hidden" inert={!open}>
           {children}
         </div>
       </div>
@@ -499,17 +486,19 @@ export function Collapsible({
   );
 }
 
-/** Tab bar component with keyboard navigation and ARIA roles */
+/** Tabs with what belongs to the open one. The arrow keys go from tab to tab. */
 export function TabBar({
   tabs,
   active,
   onChange,
   label = 'Tabs',
+  children,
 }: {
   tabs: Array<{ id: string; label: string; count?: number }>;
   active: string;
   onChange: (id: string) => void;
   label?: string;
+  children: ReactNode;
 }) {
   const tabListRef = useRef<HTMLDivElement>(null);
   const idPrefix = useId();
@@ -542,6 +531,7 @@ export function TabBar({
   };
 
   return (
+    <>
     <div
       ref={tabListRef}
       role="tablist"
@@ -557,7 +547,7 @@ export function TabBar({
             role="tab"
             id={`${idPrefix}-tab-${tab.id}`}
             aria-selected={isActive}
-            aria-controls={`${idPrefix}-panel-${tab.id}`}
+            aria-controls={isActive ? `${idPrefix}-panel` : undefined}
             tabIndex={isActive ? 0 : -1}
             data-active={isActive}
             data-tab-id={tab.id}
@@ -572,55 +562,8 @@ export function TabBar({
         );
       })}
     </div>
-  );
-}
-
-// ─── ErrorCard ──────────────────────────────────────────────────────
-
-/** Reusable error card with optional retry action */
-export function ErrorCard({
-  message,
-  onRetry,
-  className = '',
-}: {
-  message: string;
-  onRetry?: () => void;
-  className?: string;
-}) {
-  return (
-    <div
-      role="alert"
-      className={`sl-card flex items-start gap-3 border-red-500/20 bg-red-500/[0.04] p-4 animate-fadeIn ${className}`}
-    >
-      <svg
-        className="h-5 w-5 shrink-0 text-red-400 mt-0.5"
-        fill="none"
-        viewBox="0 0 24 24"
-        stroke="currentColor"
-        strokeWidth={1.5}
-        aria-hidden="true"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"
-        />
-      </svg>
-      <div className="flex-1 min-w-0">
-        <p className="text-[13px] text-red-300 leading-relaxed">{message}</p>
-        {onRetry && (
-          <button
-            onClick={onRetry}
-            className="mt-3 inline-flex items-center gap-1.5 text-[12px] font-semibold text-red-400 hover:text-red-300 transition-colors focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-400 rounded"
-          >
-            <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2} aria-hidden="true">
-              <path strokeLinecap="round" strokeLinejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0l3.181 3.183a8.25 8.25 0 0013.803-3.7M4.031 9.865a8.25 8.25 0 0113.803-3.7l3.181 3.182" />
-            </svg>
-            Retry
-          </button>
-        )}
-      </div>
-    </div>
+    <div role="tabpanel" id={`${idPrefix}-panel`} aria-labelledby={`${idPrefix}-tab-${active}`} className="flex flex-col gap-6">{children}</div>
+    </>
   );
 }
 
@@ -691,7 +634,12 @@ export function PasswordInput({
   required,
   className = '',
   minLength,
+  maxLength,
+  disabled,
+  readOnly,
+  onBlur,
   'aria-label': ariaLabel,
+  'aria-describedby': describedBy,
 }: {
   id?: string;
   value: string;
@@ -702,7 +650,12 @@ export function PasswordInput({
   required?: boolean;
   className?: string;
   minLength?: number;
+  maxLength?: number;
+  disabled?: boolean;
+  readOnly?: boolean;
+  onBlur?: () => void;
   'aria-label'?: string;
+  'aria-describedby'?: string;
 }) {
   const [visible, setVisible] = useState(false);
   return (
@@ -717,15 +670,19 @@ export function PasswordInput({
         autoFocus={autoFocus}
         required={required}
         minLength={minLength}
+        maxLength={maxLength}
+        disabled={disabled}
+        readOnly={readOnly}
+        onBlur={onBlur}
         aria-label={ariaLabel}
-        className={`sl-input pr-10 ${className}`}
+        aria-describedby={describedBy}
+        className={`sl-input pr-11 ${className}`}
       />
       <button
         type="button"
         onClick={() => setVisible((v) => !v)}
-        className="absolute right-3 top-1/2 -translate-y-1/2 text-[var(--sl-muted)] hover:text-[var(--sl-text)] transition-colors"
+        className="absolute right-1 top-1/2 -translate-y-1/2 rounded-md p-2 text-[var(--sl-muted)] hover:text-[var(--sl-text)] transition-colors"
         aria-label={visible ? 'Hide password' : 'Show password'}
-        tabIndex={-1}
       >
         {visible ? (
           <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}><path strokeLinecap="round" strokeLinejoin="round" d="M3.98 8.223A10.477 10.477 0 001.934 12C3.226 16.338 7.244 19.5 12 19.5c.993 0 1.953-.138 2.863-.395M6.228 6.228A10.45 10.45 0 0112 4.5c4.756 0 8.773 3.162 10.065 7.498a10.523 10.523 0 01-4.293 5.774M6.228 6.228L3 3m3.228 3.228l3.65 3.65m7.894 7.894L21 21m-3.228-3.228l-3.65-3.65m0 0a3 3 0 10-4.243-4.243m4.242 4.242L9.88 9.88" /></svg>

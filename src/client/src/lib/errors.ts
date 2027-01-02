@@ -5,13 +5,15 @@
  * Extract a human-readable error message from any thrown value.
  * Works with API errors (have `.data.error`), regular Errors, and unknown.
  */
-export function getErrorMessage(error: unknown, fallback = 'An unexpected error occurred'): string {
+export function getErrorMessage(error: unknown, fallback = 'Something went wrong'): string {
   if (typeof error === 'object' && error !== null) {
     // API error shape: { data: { error: string } }
     if ('data' in error) {
       const apiErr = error as { data?: { error?: string } };
       if (apiErr.data?.error) return apiErr.data.error;
     }
+    // The browser's own words when the connection is lost, such as "Failed to fetch"
+    if (error instanceof TypeError && /fetch|network|load failed/i.test(error.message)) return 'SideLink did not answer. Check that it is still running';
     // Standard Error
     if (error instanceof Error && error.message) return error.message;
     // Object with message property
@@ -28,121 +30,60 @@ export function getErrorMessage(error: unknown, fallback = 'An unexpected error 
 export interface FormattedError {
   title: string;
   description: string;
-  action?: string;
 }
 
-const ERROR_PATTERNS: Array<{ test: RegExp } & FormattedError> = [
+/**
+ * Only for texts that come from iOS, Apple's tools or a program, and that say
+ * nothing to a person. What SideLink says itself is shown as it is, so new
+ * messages belong on the server. tests/client-errors.test.ts goes through all.
+ */
+const TRANSLATIONS: Array<{ test: RegExp } & FormattedError> = [
   {
-    test: /code signature.*verif|ApplicationVerificationFailed|0xe8008001/i,
-    title: 'Code Signature Verification Failed',
-    description: 'The device rejected the app\u2019s code signature. This commonly occurs with complex apps containing multiple extensions or frameworks.',
-    action: 'Try a simpler IPA or use a paid Apple Developer account.',
+    test: /ApplicationVerificationFailed|0xe80080(?:01|14|17|19|1c)|^Code signature verification failed|could not verify the app's code signature/i,
+    title: 'The device refused the signature',
+    description: 'This happens most with apps that have several extensions, on a free Apple Account. Install the app without its extensions.',
   },
   {
-    test: /entitlement.*(?:invalid|mismatch|failed)|0xe800800[56]|MismatchedApplicationIdentifier/i,
-    title: 'Entitlements Mismatch',
-    description: 'The app requests permissions not available in the provisioning profile.',
-    action: 'Some entitlements require a paid developer account.',
+    test: /MismatchedApplicationIdentifier|0xe8008016|^The app's (?:entitlements|bundle identifier)/i,
+    title: 'The device refused what the app asks for',
+    description: 'The app wants something Apple does not allow it with this Apple Account. Some of that needs a paid Apple Developer account.',
   },
   {
-    test: /provisioning.*(?:profile|not found)|0xe8008015/i,
-    title: 'Provisioning Profile Error',
-    description: 'No valid provisioning profile was found for this app and device combination.',
-    action: 'Try re-installing to generate a fresh profile.',
+    test: /^2FA code was not submitted within/i,
+    title: 'No code was entered in time',
+    description: 'Start again and enter the code from Apple within ten minutes.',
   },
   {
-    test: /device.*not.*(?:included|registered)|0xe800801c/i,
-    title: 'Device Not Registered',
-    description: 'This device is not included in the provisioning profile.',
-    action: 'The device should be auto-registered. Try removing and re-adding it.',
+    test: /^(?:Device not connected|The selected device is no longer connected)$/i,
+    title: 'The device is not connected',
+    description: 'Connect it with a cable, or bring it to the same Wi-Fi, and try again.',
   },
   {
-    test: /no pending auth|sign in again/i,
-    title: 'Session Expired',
-    description: 'The Apple account authentication session has expired.',
-    action: 'Re-authenticate your Apple account and try again.',
+    test: /^IPA (?:not found|source is no longer available)$/i,
+    title: 'The app file is gone',
+    description: 'Upload it again, then start again.',
   },
   {
-    test: /2fa.*(?:timeout|not submitted)|TWO_FA_TIMEOUT/i,
-    title: '2FA Timeout',
-    description: 'The two-factor authentication code was not submitted in time.',
-    action: 'Start the installation again and enter the code promptly.',
-  },
-  {
-    test: /device.*not.*connect|DEVICE_NOT_CONNECTED/i,
-    title: 'Device Disconnected',
-    description: 'The target device is no longer connected.',
-    action: 'Reconnect the device via USB and try again.',
-  },
-  {
-    test: /app.*id.*limit|APP_ID_LIMIT/i,
-    title: 'App ID Limit Reached',
-    description: 'Free Apple accounts can only have 10 active App IDs at a time.',
-    action: 'Remove an existing app or its App ID to free up a slot.',
-  },
-  {
-    test: /weekly.*app.*id|APP_ID_WEEKLY_LIMIT/i,
-    title: 'Weekly App ID Limit Reached',
-    description: 'Free Apple accounts can only create 10 new App IDs per rolling 7-day window.',
-    action: 'Wait for the 7-day window to roll forward, or switch to a different Apple account.',
-  },
-  {
-    test: /unable to verify|ppq|verify.*trust.*developer/i,
-    title: 'App Verification Blocked (PPQ)',
-    description: 'Apple\'s PPQ system flagged this app. The bundle ID may match a known App Store app, or the certificate was flagged.',
-    action: 'Re-install with "Randomize Bundle ID" enabled, rotate your certificate, or toggle Developer Mode on the device.',
-  },
-  {
-    test: /APPLE_SESSION_EXPIRED|session.*expired|code.*1100/i,
-    title: 'Apple Session Expired',
-    description: 'The Apple developer session expired during the operation.',
-    action: 'Go to Apple ID settings and re-authenticate your account.',
-  },
-  {
-    test: /certificate|signing.*identity|SIGNING_IDENTITY/i,
-    title: 'Signing Error',
-    description: 'The signing certificate could not be found or is invalid.',
-    action: 'Try re-authenticating your Apple account.',
-  },
-  {
-    test: /IPA.*not found|IPA_NOT_FOUND/i,
-    title: 'IPA Not Found',
-    description: 'The selected IPA file could not be found on the server.',
-    action: 'Re-upload the IPA and try again.',
-  },
-  {
-    test: /server restart/i,
-    title: 'Interrupted',
-    description: 'The installation was interrupted by a server restart.',
-    action: 'Start the installation again.',
+    test: /^Server restarted during pipeline execution$/i,
+    title: 'SideLink was restarted in the middle of this',
+    description: 'Start it again.',
   },
 ];
 
-/**
- * Format a raw pipeline/job error string into a structured,
- * human-friendly error with title, description, and action hint.
- */
+/** What went wrong, for a person. The full text stays available next to it. */
 export function formatJobError(error: string): FormattedError {
-  for (const pattern of ERROR_PATTERNS) {
-    if (pattern.test.test(error)) {
-      return { title: pattern.title, description: pattern.description, action: pattern.action };
-    }
-  }
+  const translation = TRANSLATIONS.find(({ test }) => test.test(error));
+  if (translation) return { title: translation.title, description: translation.description };
 
-  // Fallback: strip common prefixes and clean up
-  let cleaned = error
-    .replace(/^(DeviceError|AppleAuthError|SigningError|PipelineError|ProvisioningError):\s*/i, '');
+  // The last line of a Python error holds the reason.
+  const [, reason] = /Traceback \(most recent call last\)[\s\S]*\n\w*(?:Error|Exception):\s*([^\n]+)\s*$/.exec(error) ?? [];
+  const text = (reason ?? error).trim() || 'It stopped without a reason.';
+  const [title, ...rest] = text.split(/(?<=[.!?])\s+(?=[A-Z0-9])/);
+  return { title, description: rest.join(' ') };
+}
 
-  // Strip pymobiledevice3 tracebacks — extract the final error line
-  const tracebackMatch = cleaned.match(/(?:Error|Exception):\s*(.+?)$/ms);
-  if (tracebackMatch) {
-    cleaned = tracebackMatch[1].trim();
-  }
-
-  if (cleaned.length > 300) cleaned = cleaned.slice(0, 297) + '\u2026';
-
-  return {
-    title: 'Installation Failed',
-    description: cleaned || 'An unexpected error occurred during installation.',
-  };
+/** The same in one line, for a list. */
+export function summarizeJobError(error: string): string {
+  const { title, description } = formatJobError(error);
+  return description ? `${title}${/[.!?]$/.test(title) ? '' : '.'} ${description}` : title;
 }

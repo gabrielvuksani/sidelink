@@ -44,7 +44,7 @@ export class ErrorBoundary extends Component<Props, State> {
                 Something went wrong
               </p>
               <p className="mt-2 text-[12px] leading-relaxed" style={{ color: 'var(--sl-muted)' }}>
-                {this.state.error?.message || 'An unexpected error occurred in this view.'}
+                {this.state.error?.message || 'This page stopped working. Your apps and settings are not affected.'}
               </p>
             </div>
             <div className="flex items-center justify-center gap-3 px-6 py-4">
@@ -52,13 +52,13 @@ export class ErrorBoundary extends Component<Props, State> {
                 onClick={() => this.setState({ hasError: false, error: null })}
                 className="sl-btn-ghost sl-btn-sm"
               >
-                Try Again
+                Try again
               </button>
               <button
                 onClick={() => window.location.reload()}
                 className="sl-btn-primary sl-btn-sm"
               >
-                Reload Page
+                Reload page
               </button>
             </div>
           </div>

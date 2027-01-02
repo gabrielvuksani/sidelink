@@ -2,7 +2,7 @@
 // Local dashboard authentication: admin password, sessions, lockout.
 // This is NOT Apple auth — see apple-account-service.ts for that.
 
-import { randomBytes, scrypt, timingSafeEqual, createHash } from 'node:crypto';
+import { randomBytes, randomInt, scrypt, timingSafeEqual, createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import type { Database } from '../state/database';
 import type { LogService } from './log-service';
@@ -14,9 +14,56 @@ const scryptAsync = promisify(scrypt);
 const LOCKOUT_THRESHOLD = 5;
 const LOCKOUT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const LOCKOUT_DURATION_MS = 15 * 60 * 1000;
+// Without the ones people mix up: 0 and O, 1, I and L.
+const SETUP_CODE_LETTERS = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
+async function hashDashboardPassword(password: string): Promise<string> {
+  const salt = randomBytes(16).toString('hex');
+  const derived = (await scryptAsync(password, salt, 64)) as Buffer;
+  return `${salt}:${derived.toString('hex')}`;
+}
+
+export function validateDashboardRecoveryInput(username: unknown, password: unknown): { username: string; newPassword: string } {
+  if (typeof username !== 'string' || !username.trim() || username !== username.trim() || username.length > 64 || /[\x00-\x1f\x7f]/.test(username)) {
+    throw new AuthError('Enter the username of your SideLink login', 400);
+  }
+  if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
+    throw new AuthError('The password needs 8 to 128 characters', 400);
+  }
+  // Login currently trims input. Reject passwords it could not reproduce,
+  // rather than silently changing the password the owner chose.
+  if (password !== password.trim() || /[\x00-\x1f\x7f]/.test(password)) {
+    throw new AuthError('The password cannot begin or end with a space, or contain control characters', 400);
+  }
+  return { username, newPassword: password };
+}
+
+/** Local owner action only. Never expose this through an HTTP route. */
+export async function recoverDashboardAdmin(
+  db: Pick<Database, 'prepare' | 'runInTransaction'>,
+  username: string,
+  newPassword: string,
+): Promise<void> {
+  validateDashboardRecoveryInput(username, newPassword);
+  const hash = await hashDashboardPassword(newPassword);
+  db.runInTransaction(() => {
+    const user = db.prepare<[string], { id: string }>(
+      "SELECT id FROM users WHERE username = ? AND role = 'admin'",
+    ).get(username);
+    if (!user) throw new AuthError('There is no SideLink login with that username', 404);
+
+    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, user.id);
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
+    db.prepare('DELETE FROM auth_attempts WHERE username = ?').run(username);
+  });
+}
+
 export class AuthService {
+  private setupCode: string | null = null;
+  private showSetupCode: ((code: string) => void) | null = null;
+  private sessionListeners = new Set<() => void>();
+
   constructor(
     private db: Database,
     private logs: LogService,
@@ -26,46 +73,23 @@ export class AuthService {
 
   /**
    * On startup, compare the stored setup version against the running app version.
-   * If the major.minor changed (upgrade or stale dev DB), wipe auth so the
-   * onboarding wizard re-appears instead of a login wall.
-   *
-   * If version detection fails entirely, fall back to checking whether any
-   * valid sessions exist — if an admin exists but nobody has ever logged in
-   * successfully, treat it as stale state and wipe.
+   * Version metadata is advisory migration state only. Credentials and sessions
+   * are user data, so upgrades or missing package metadata must never erase them.
    */
   private migrateAuthOnVersionChange(): void {
     const currentVersion = this.getAppMajorMinor();
+    if (!currentVersion) return;
 
-    if (currentVersion) {
-      const storedVersion = this.db.getSetting('auth_setup_version');
+    const storedVersion = this.db.getSetting('auth_setup_version');
+    if (storedVersion === currentVersion) return;
 
-      if (storedVersion === currentVersion) return; // same version — nothing to do
-
-      if (this.isSetupComplete()) {
-        this.logs.info(LOG_CODES.ADMIN_LOGIN,
-          `App version changed (${storedVersion ?? 'none'} → ${currentVersion}), clearing credentials for fresh setup`);
-        this.resetAllUsers();
-      }
-
-      this.db.setSetting('auth_setup_version', currentVersion);
-      return;
+    this.db.setSetting('auth_setup_version', currentVersion);
+    if (storedVersion) {
+      this.logs.info(
+        LOG_CODES.ADMIN_LOGIN,
+        `SideLink was updated from ${storedVersion} to ${currentVersion}. Your login stays the same`,
+      );
     }
-
-    // Version detection failed — fallback: if admin exists but has no valid
-    // sessions, treat as stale (e.g. leftover dev database or corrupted state)
-    if (this.isSetupComplete() && !this.hasAnyValidSession()) {
-      this.logs.info(LOG_CODES.ADMIN_LOGIN,
-        'Version detection failed and no valid sessions exist — clearing stale credentials for fresh setup');
-      this.resetAllUsers();
-    }
-  }
-
-  private hasAnyValidSession(): boolean {
-    const now = new Date().toISOString();
-    const row = this.db.prepare<[string], { count: number }>(
-      'SELECT COUNT(*) as count FROM sessions WHERE expires_at > ?',
-    ).get(now);
-    return (row?.count ?? 0) > 0;
   }
 
   private getAppMajorMinor(): string | null {
@@ -87,17 +111,15 @@ export class AuthService {
    * Hash a password using scrypt with a random salt.
    */
   async hashPassword(password: string): Promise<string> {
-    const salt = randomBytes(16).toString('hex');
-    const derived = (await scryptAsync(password, salt, 64)) as Buffer;
-    return `${salt}:${derived.toString('hex')}`;
+    return hashDashboardPassword(password);
   }
 
   /**
    * Verify a password against a stored hash.
    */
   async verifyPassword(password: string, storedHash: string): Promise<boolean> {
+    if (!/^[a-f0-9]{32}:[a-f0-9]{128}$/.test(storedHash)) return false;
     const [salt, hash] = storedHash.split(':');
-    if (!salt || !hash) return false;
     const derived = (await scryptAsync(password, salt, 64)) as Buffer;
     const expected = Buffer.from(hash, 'hex');
     return timingSafeEqual(derived, expected);
@@ -116,11 +138,39 @@ export class AuthService {
   }
 
   /**
+   * For a computer without a screen. As long as there is no login, `show` gets
+   * a code that lets someone on another computer make it.
+   */
+  offerSetupCode(show: (code: string) => void): void {
+    this.showSetupCode = show;
+    this.renewSetupCode();
+  }
+
+  private renewSetupCode(): void {
+    this.setupCode = null;
+    if (!this.showSetupCode || this.isSetupComplete()) return;
+    const letters = Array.from({ length: 8 }, () => SETUP_CODE_LETTERS[randomInt(SETUP_CODE_LETTERS.length)]).join('');
+    this.setupCode = letters;
+    this.showSetupCode(`${letters.slice(0, 4)}-${letters.slice(4)}`);
+  }
+
+  /** Who can make the first login besides someone at this computer. */
+  get takesSetupCode(): boolean {
+    return this.setupCode !== null;
+  }
+
+  checkSetupCode(typed: string): boolean {
+    const code = Buffer.from(typed.toUpperCase().replace(/[^A-Z0-9]/g, ''));
+    const expected = Buffer.from(this.setupCode ?? '');
+    return expected.length > 0 && code.length === expected.length && timingSafeEqual(code, expected);
+  }
+
+  /**
    * Create the initial admin user. Only works if no admin exists.
    */
   async setupAdmin(username: string, password: string): Promise<UserSession> {
     if (password.length < 8) {
-      throw new AuthError('Password must be at least 8 characters', 400);
+      throw new AuthError('The password needs at least 8 characters', 400);
     }
     const hash = await this.hashPassword(password);
     const userId = randomBytes(8).toString('hex');
@@ -135,7 +185,7 @@ export class AuthService {
           'SELECT COUNT(*) as count FROM users WHERE role = ?',
         ).get('admin');
         if ((existing?.count ?? 0) > 0) {
-          throw new AuthError('Admin user already exists', 409);
+          throw new AuthError('There is already a SideLink login. Sign in with it', 409);
         }
         this.db.prepare(
           'INSERT INTO users (id, username, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?)',
@@ -145,13 +195,24 @@ export class AuthService {
       if (err instanceof AuthError) throw err;
       const message = err instanceof Error ? err.message : String(err);
       if (/UNIQUE constraint failed/i.test(message)) {
-        throw new AuthError('Admin user already exists', 409);
+        throw new AuthError('There is already a SideLink login. Sign in with it', 409);
       }
       throw err;
     }
 
-    this.logs.info(LOG_CODES.ADMIN_LOGIN, 'Admin user created', { username });
+    this.renewSetupCode();
+    this.logs.info(LOG_CODES.ADMIN_LOGIN, 'SideLink login created', { username });
     return this.createSession(userId);
+  }
+
+  /** Tells open pages to check whether their session is still there. */
+  onSessionsEnded(listener: () => void): () => void {
+    this.sessionListeners.add(listener);
+    return () => { this.sessionListeners.delete(listener); };
+  }
+
+  private sessionsEnded(): void {
+    for (const listener of [...this.sessionListeners]) listener();
   }
 
   // ─── Login / Logout ─────────────────────────────────────────────
@@ -172,13 +233,26 @@ export class AuthService {
 
     if (!user || !(await this.verifyPassword(password, user.password_hash))) {
       this.recordFailedAttempt(username, ip);
-      throw new AuthError('Invalid username or password');
+      throw new AuthError('The username or the password is wrong');
     }
 
-    // Clear failed attempts on success
-    this.clearFailedAttempts(username);
-    this.logs.info(LOG_CODES.ADMIN_LOGIN, `Login successful: ${username}`, { username, ip });
-    return this.createSession(user.id);
+    // Password verification is asynchronous. Recheck under the same write
+    // transaction as session creation so recovery cannot leave a newly created
+    // session authenticated with the old password.
+    const session = this.db.runInTransaction(() => {
+      const current = this.db.prepare<[string], { password_hash: string }>(
+        'SELECT password_hash FROM users WHERE id = ?',
+      ).get(user.id);
+      if (current?.password_hash !== user.password_hash) {
+        throw new AuthError('The password was changed. Sign in again');
+      }
+      this.clearFailedAttempts(username);
+      return this.createSession(user.id);
+    });
+    this.logs.info(LOG_CODES.ADMIN_LOGIN, `Signed in: ${username}`, { username, ip });
+    // One login more than allowed ends the oldest.
+    this.sessionsEnded();
+    return session;
   }
 
   /**
@@ -187,6 +261,7 @@ export class AuthService {
   logout(token: string): void {
     const tokenHash = this.hashToken(token);
     this.db.prepare('DELETE FROM sessions WHERE token = ?').run(tokenHash);
+    this.sessionsEnded();
   }
 
   /**
@@ -196,7 +271,9 @@ export class AuthService {
     this.db.prepare('DELETE FROM sessions').run();
     this.db.prepare('DELETE FROM auth_attempts').run();
     this.db.prepare('DELETE FROM users').run();
-    this.logs.info(LOG_CODES.ADMIN_LOGIN, 'All users cleared — setup wizard will re-appear');
+    this.sessionsEnded();
+    this.renewSetupCode();
+    this.logs.info(LOG_CODES.ADMIN_LOGIN, 'All logins deleted. SideLink starts with the first setup again');
   }
 
   // ─── Session Validation ─────────────────────────────────────────
@@ -249,19 +326,23 @@ export class AuthService {
       'SELECT password_hash FROM users WHERE id = ?',
     ).get(userId);
 
-    if (!user) throw new AuthError('User not found');
+    if (!user) throw new AuthError('This login no longer exists');
     if (!(await this.verifyPassword(currentPassword, user.password_hash))) {
-      throw new AuthError('Current password is incorrect');
+      throw new AuthError('The current password is wrong');
     }
     if (newPassword.length < 8) {
-      throw new AuthError('New password must be at least 8 characters');
+      throw new AuthError('The new password needs at least 8 characters');
     }
 
     const hash = await this.hashPassword(newPassword);
-    this.db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, userId);
-
-    // Invalidate all sessions for this user (force re-login)
-    this.db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+    this.db.runInTransaction(() => {
+      const result = this.db.prepare(
+        'UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?',
+      ).run(hash, userId, user.password_hash);
+      if (result.changes !== 1) throw new AuthError('The password was changed. Sign in again');
+      this.db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+    });
+    this.sessionsEnded();
     this.logs.info(LOG_CODES.ADMIN_LOGIN, 'Password changed', { userId });
   }
 
@@ -282,7 +363,7 @@ export class AuthService {
       if (last) {
         const lockoutEnd = new Date(new Date(last.attempted_at).getTime() + LOCKOUT_DURATION_MS);
         if (lockoutEnd > new Date()) {
-          this.logs.warn(LOG_CODES.ADMIN_LOCKOUT, `Account locked: ${username}`, { username });
+          this.logs.warn(LOG_CODES.ADMIN_LOCKOUT, `Login locked: ${username}`, { username });
           const minutesRemaining = Math.ceil((lockoutEnd.getTime() - Date.now()) / 60_000);
           throw new LockoutError(minutesRemaining);
         }

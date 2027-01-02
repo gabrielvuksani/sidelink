@@ -5,17 +5,18 @@ import { createAppContextAsync } from './context';
 import { createApp } from './app';
 import { recoverStalledJobs } from './pipeline';
 import { closeAllSSE } from './routes';
+import { removeSigningLeftovers } from './signing';
 import { getPlatformDisplayName } from './utils/paths';
 import { DEFAULTS } from '../shared/constants';
-import * as net from 'node:net';
-import fs from 'node:fs';
+import type * as net from 'node:net';
 import os from 'node:os';
-import path from 'node:path';
 import { startDiscoveryBroadcaster } from './utils/discovery';
+import { SavedKeyError } from './utils/keychain';
+import { listenOnFreePort } from './utils/listen';
+import { createWebServer } from './utils/web-server';
 
 const PREFERRED_PORT = parseInt(process.env.SIDELINK_PORT ?? process.env.PORT ?? String(DEFAULTS.port), 10);
 const HOST = process.env.SIDELINK_HOST ?? process.env.HOST ?? '0.0.0.0';
-const MAX_PORT_ATTEMPTS = 20;
 
 // Ensure SIDELINK_APP_VERSION is always populated so auth-service migrations
 // key off the correct app version. Prefer a value already set by a caller
@@ -42,32 +43,6 @@ if (Number.isNaN(PREFERRED_PORT) || PREFERRED_PORT < 1 || PREFERRED_PORT > 65535
   process.exit(1);
 }
 
-/**
- * Check if a port is available by attempting to listen on it briefly.
- */
-function isPortFree(port: number, host: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    const srv = net.createServer();
-    srv.once('error', () => resolve(false));
-    srv.listen(port, host, () => {
-      srv.close(() => resolve(true));
-    });
-  });
-}
-
-/**
- * Find the first free port starting from `start`, trying up to `maxAttempts` ports.
- */
-async function findFreePort(start: number, host: string, maxAttempts: number): Promise<number> {
-  for (let i = 0; i < maxAttempts; i++) {
-    const port = start + i;
-    if (port > 65535) break;
-    if (await isPortFree(port, host)) return port;
-    console.log(`  Port ${port} is in use, trying ${port + 1}...`);
-  }
-  throw new Error(`No free port found in range ${start}–${start + maxAttempts - 1}`);
-}
-
 process.on('unhandledRejection', (reason) => {
   console.error('[unhandledRejection]', reason);
 });
@@ -76,80 +51,58 @@ process.on('uncaughtException', (err) => {
   process.exit(1);
 });
 
-// ── Startup housekeeping ─────────────────────────────────────────────
-
-/**
- * Remove stale signing temp directories left by unclean shutdowns.
- * Directories are named `sidelink-sign-*` in os.tmpdir().
- */
-function purgeStaleSigningDirs(): number {
-  const tmpBase = os.tmpdir();
-  let removed = 0;
-  try {
-    const entries = fs.readdirSync(tmpBase, { withFileTypes: true });
-    for (const entry of entries) {
-      if (entry.isDirectory() && entry.name.startsWith('sidelink-sign-')) {
-        try {
-          fs.rmSync(path.join(tmpBase, entry.name), { recursive: true, force: true });
-          removed++;
-        } catch { /* best-effort */ }
-      }
-    }
-  } catch { /* tmpdir listing failed — ignore */ }
-  return removed;
-}
-
 async function main() {
-  console.log('─── SideLink Server ───────────────────────────────');
-  console.log(`  Platform: ${getPlatformDisplayName()}`);
+  console.log('─── SideLink ─────────────────────────────────────');
+  console.log(`  System: ${getPlatformDisplayName()}`);
 
-  // Clean up stale signing temp dirs from prior runs
-  const purged = purgeStaleSigningDirs();
+  const purged = await removeSigningLeftovers();
   if (purged > 0) {
-    console.log(`  Purged ${purged} stale signing temp dir(s)`);
+    console.log(`  Deleted ${purged} old signing folder${purged === 1 ? '' : 's'}`);
   }
 
   // Create context (DI container) — async for keychain-backed encryption
   const ctx = await createAppContextAsync({
     dataDir: process.env.SIDELINK_DATA_DIR ?? process.env.DATA_DIR,
     uploadDir: process.env.SIDELINK_UPLOAD_DIR ?? process.env.UPLOAD_DIR,
-    // Legacy encryption key override (if user explicitly sets it)
-    encryptionSecret: process.env.SIDELINK_ENCRYPTION_KEY ?? process.env.ENCRYPTION_SECRET ?? undefined,
   });
 
   // Recover any jobs that were interrupted by a restart
   const recovered = recoverStalledJobs(ctx.db, ctx.logs);
   if (recovered > 0) {
-    console.log(`  Recovered ${recovered} stalled job(s)`);
+    console.log(`  SideLink was stopped while ${recovered} task${recovered === 1 ? '' : 's'} ran. Start ${recovered === 1 ? 'it' : 'them'} again`);
   }
 
   // Start background services
   ctx.devices.startPolling();
   ctx.scheduler.start();
+  void ctx.sources.fetchOwnOnce();
+  void ctx.ipas.reconnectApps();
 
   // Create Express app
   const app = createApp(ctx);
-
-  // Find a free port
-  const PORT = await findFreePort(PREFERRED_PORT, HOST, MAX_PORT_ATTEMPTS);
 
   // Track open connections for graceful drain
   const connections = new Set<net.Socket>();
 
   // Start HTTP server
-  let stopDiscovery: (() => void) | undefined;
-  const server = app.listen(PORT, HOST, () => {
-    if (PORT !== PREFERRED_PORT) {
-      console.log(`  Preferred port ${PREFERRED_PORT} was busy → using ${PORT}`);
-    }
-    console.log(`  Server listening on http://${HOST}:${PORT}`);
-    console.log(`  Data directory: ${ctx.dataDir}`);
-    console.log('──────────────────────────────────────────────────');
+  const server = createWebServer(app);
+  const { port, taken } = await listenOnFreePort(server, PREFERRED_PORT, HOST);
+  if (taken) {
+    ctx.portTaken = PREFERRED_PORT;
+    console.log(`  Another program uses port ${PREFERRED_PORT}, so SideLink uses ${port}.`);
+    console.log(`  Paired iPhones cannot connect until ${PREFERRED_PORT} is free and SideLink is restarted.`);
+  }
+  console.log(`  SideLink runs on http://${HOST}:${port}`);
+  console.log(`  Its data is in ${ctx.dataDir}`);
+  ctx.auth.offerSetupCode((code) => {
+    console.log(`  No login yet. Open http://localhost:${port} on this computer to create it,`);
+    console.log(`  or use this setup code from another computer: ${code}`);
+  });
+  console.log('──────────────────────────────────────────────────');
 
-    stopDiscovery = startDiscoveryBroadcaster({
-      name: `SideLink (${os.hostname()})`,
-      port: PORT,
-    });
+  const stopDiscovery = startDiscoveryBroadcaster({
+    name: `SideLink (${os.hostname()})`,
+    port,
   });
 
   server.on('connection', (socket) => {
@@ -163,22 +116,20 @@ async function main() {
   const shutdown = () => {
     if (shuttingDown) {
       // Second signal → force exit immediately
-      console.log('Forced exit.');
+      console.log('Stopped at once.');
       process.exit(1);
     }
     shuttingDown = true;
-    console.log('\nShutting down gracefully...');
+    console.log('\nStopping...');
 
     // Close all SSE connections cleanly before stopping the server
     closeAllSSE();
-    stopDiscovery?.();
+    stopDiscovery();
 
     // Stop accepting new connections; finish in-flight requests
     server.close(() => {
       ctx.shutdown();
-      // Final temp dir cleanup
-      purgeStaleSigningDirs();
-      console.log('Goodbye.');
+      console.log('Stopped.');
       process.exit(0);
     });
 
@@ -197,7 +148,7 @@ async function main() {
     // Force killing..." in the dev log). Three seconds is enough time
     // for SSE socket destroys + server.close drain on a healthy shutdown.
     setTimeout(() => {
-      console.error('Shutdown timed out — forcing exit.');
+      console.error('Stopping took too long, so SideLink ended at once.');
       process.exit(1);
     }, 3_000).unref();
   };
@@ -207,6 +158,8 @@ async function main() {
 }
 
 main().catch(err => {
-  console.error('Fatal error:', err);
+  // These already say everything the person needs to know.
+  if (err instanceof SavedKeyError) console.error(`\n${err.message}\n`);
+  else console.error('Fatal error:', err);
   process.exit(1);
 });

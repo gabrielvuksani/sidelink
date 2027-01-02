@@ -4,17 +4,15 @@ import { useLocation } from 'react-router-dom';
 type UsePageRefreshOptions = {
   enabled?: boolean;
   minIntervalMs?: number;
-  initialForce?: boolean;
   revalidateOnFocus?: boolean;
   revalidateOnVisibility?: boolean;
   revalidateOnRouteChange?: boolean;
 };
 
-export function usePageRefresh(reload: (force?: boolean) => Promise<unknown> | unknown, options?: UsePageRefreshOptions) {
+export function usePageRefresh(reload: () => Promise<unknown> | unknown, options?: UsePageRefreshOptions) {
   const location = useLocation();
   const enabled = options?.enabled ?? true;
   const minIntervalMs = options?.minIntervalMs ?? 10_000;
-  const initialForce = options?.initialForce ?? false;
   const revalidateOnFocus = options?.revalidateOnFocus ?? true;
   const revalidateOnVisibility = options?.revalidateOnVisibility ?? true;
   const revalidateOnRouteChange = options?.revalidateOnRouteChange ?? true;
@@ -26,17 +24,17 @@ export function usePageRefresh(reload: (force?: boolean) => Promise<unknown> | u
     reloadRef.current = reload;
   }, [reload]);
 
-  const triggerRefresh = useCallback(async (force = false) => {
+  const triggerRefresh = useCallback(async () => {
     if (!enabled || runningRef.current) return;
 
     const now = Date.now();
-    if (!force && now - lastRunAtRef.current < minIntervalMs) {
+    if (now - lastRunAtRef.current < minIntervalMs) {
       return;
     }
 
     runningRef.current = true;
     try {
-      await reloadRef.current(force);
+      await reloadRef.current();
       lastRunAtRef.current = Date.now();
     } finally {
       runningRef.current = false;
@@ -45,8 +43,8 @@ export function usePageRefresh(reload: (force?: boolean) => Promise<unknown> | u
 
   useEffect(() => {
     if (!enabled || !revalidateOnRouteChange) return;
-    void triggerRefresh(initialForce);
-  }, [enabled, initialForce, location.pathname, revalidateOnRouteChange, triggerRefresh]);
+    void triggerRefresh();
+  }, [enabled, location.pathname, revalidateOnRouteChange, triggerRefresh]);
 
   useEffect(() => {
     if (!enabled) return;

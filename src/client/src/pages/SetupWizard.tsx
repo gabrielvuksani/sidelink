@@ -3,6 +3,7 @@
 // Orchestrator shell — step implementations live in ./setup/.
 
 import { useState, useEffect } from 'react';
+import type { SetupAccess } from '../lib/api';
 import { BrandIcon } from '../components/BrandIcon';
 import { useElectron } from '../hooks/useElectron';
 import { STORAGE_KEYS } from '../../../shared/constants';
@@ -21,37 +22,35 @@ type WizardStep = 'welcome' | 'account' | 'apple' | 'device' | 'upload' | 'done'
 const STEP_ORDER: WizardStep[] = ['welcome', 'account', 'apple', 'device', 'upload', 'done'];
 
 const STEP_META: Record<WizardStep, { title: string; subtitle: string }> = {
-  welcome:  { title: 'Bring your signing stack under one roof', subtitle: 'Set up SideLink once, then manage installs, Apple sessions, and helper workflows from one desktop surface.' },
-  account:  { title: 'Create the local admin account', subtitle: 'This password is created here on first run. Nothing is pre-seeded for you.' },
-  apple:    { title: 'Connect a signing identity', subtitle: 'Use your Apple ID for provisioning and installs. You can skip this if you only want to inspect the UI first.' },
-  device:   { title: 'Verify that device transport is live', subtitle: 'USB trust and local device discovery need to be working before installs feel reliable.' },
-  upload:   { title: 'Stage the first IPA', subtitle: 'Seed the library now so the dashboard is ready for a real install path instead of an empty shell.' },
-  done:     { title: 'Open the full control surface', subtitle: 'You can keep tuning helper pairing, devices, and signing settings from the main app.' },
+  welcome:  { title: 'Welcome to SideLink', subtitle: 'Put your own apps on your iPhone or iPad from your computer, and keep them working.' },
+  account:  { title: 'Create your SideLink login', subtitle: 'You open SideLink with it. It stays on your computer.' },
+  apple:    { title: 'Sign in with your Apple Account', subtitle: 'SideLink signs your apps with it. You can skip this and do it later.' },
+  device:   { title: 'Connect your iPhone or iPad', subtitle: 'SideLink has to find it before it can install an app on it.' },
+  upload:   { title: 'Add your first app file', subtitle: 'This is the app you want to install. You can skip this and do it later.' },
+  done:     { title: 'You can start now', subtitle: 'You can add or change all of this later.' },
 };
 
 const STEP_BADGES: Record<WizardStep, string> = {
-  welcome: 'Launch',
-  account: 'Access',
-  apple: 'Signing',
-  device: 'Transport',
-  upload: 'Library',
-  done: 'Ready',
+  welcome: 'Welcome',
+  account: 'Login',
+  apple: 'Apple Account',
+  device: 'Device',
+  upload: 'App file',
+  done: 'Done',
 };
 
 // ── Main Wizard ──────────────────────────────────────────────────────
 
-export default function SetupWizard({ onComplete }: { onComplete: () => void }) {
+export default function SetupWizard({ access, onComplete }: { access?: SetupAccess; onComplete: () => void }) {
   const { info } = useElectron();
+  // Setup only opens while there is no login. A later step that is remembered is from an earlier SideLink.
   const [step, setStep] = useState<WizardStep>(() => {
-    const saved = localStorage.getItem(STORAGE_KEYS.wizardStep);
-    if (saved && STEP_ORDER.includes(saved as WizardStep) && saved !== 'done') {
-      return saved as WizardStep;
-    }
-    return 'welcome';
+    const saved = STEP_ORDER.indexOf(localStorage.getItem(STORAGE_KEYS.wizardStep) as WizardStep);
+    return saved > 0 ? 'account' : 'welcome';
   });
   const [direction, setDirection] = useState<'forward' | 'back'>('forward');
 
-  useEffect(() => { document.title = 'Setup — SideLink'; }, []);
+  useEffect(() => { document.title = 'Setup · SideLink'; }, []);
 
   const goTo = (target: WizardStep, dir: 'forward' | 'back' = 'forward') => {
     setDirection(dir);
@@ -84,7 +83,7 @@ export default function SetupWizard({ onComplete }: { onComplete: () => void }) 
               <BrandIcon className="h-8 w-8" />
             </div>
             <div>
-              <p className="sl-kicker">Desktop Onboarding</p>
+              <p className="sl-kicker">Setup</p>
               <h1 className="mt-1 text-[1.4rem] font-semibold tracking-tight text-[var(--sl-text)]">SideLink</h1>
             </div>
           </div>
@@ -95,16 +94,13 @@ export default function SetupWizard({ onComplete }: { onComplete: () => void }) 
                 <p className="text-[11px] font-semibold uppercase tracking-[0.22em] text-[var(--sl-muted)]">Progress</p>
                 <p className="mt-2 text-3xl font-semibold tracking-tight text-[var(--sl-text)]">{progressPct}%</p>
               </div>
-              <div className="rounded-full border border-white/10 bg-black/20 px-3 py-1 text-[11px] font-semibold uppercase tracking-[0.18em] text-[var(--sl-accent)]">
+              <div className="rounded-full border border-white/10 bg-black/20 whitespace-nowrap px-3 py-1 text-[11px] font-semibold uppercase tracking-[0.12em] text-[var(--sl-accent)]">
                 {STEP_BADGES[step]}
               </div>
             </div>
             <div className="mt-4 h-2 overflow-hidden rounded-full bg-white/[0.05]">
               <div className="h-full rounded-full bg-[linear-gradient(90deg,var(--sl-accent),var(--sl-info),var(--sl-accent-2))] transition-all duration-300" style={{ width: `${progressPct}%` }} />
             </div>
-            <p className="mt-4 text-[13px] leading-6 text-[var(--sl-muted)]">
-              Track your progress through each onboarding step.
-            </p>
           </div>
         </div>
 
@@ -142,10 +138,6 @@ export default function SetupWizard({ onComplete }: { onComplete: () => void }) 
             );
           })}
         </div>
-
-        <p className="mt-auto pt-6 text-[11px] leading-5 text-[var(--sl-muted)]/70">
-          Revisit Apple accounts, devices, helper pairing, and admin settings after onboarding.
-        </p>
       </aside>
 
       <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -154,7 +146,7 @@ export default function SetupWizard({ onComplete }: { onComplete: () => void }) 
             <div className="flex items-center gap-3">
               <BrandIcon className="h-9 w-9" />
               <div>
-                <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-[var(--sl-muted)]">SideLink Setup</p>
+                <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-[var(--sl-muted)]">SideLink setup</p>
                 <p className="text-[13px] text-[var(--sl-text)]">Step {stepIndex + 1} of {STEP_ORDER.length}</p>
               </div>
             </div>
@@ -179,8 +171,8 @@ export default function SetupWizard({ onComplete }: { onComplete: () => void }) 
 
                 <div className="px-6 py-6 sm:px-8 sm:py-8">
                   {step === 'welcome'  && <WelcomeStep onNext={next} />}
-                  {step === 'account'  && <AccountStep onNext={next} onBack={back} />}
-                  {step === 'apple'    && <AppleStep onNext={next} onBack={back} />}
+                  {step === 'account'  && <AccountStep access={access} onNext={next} onBack={back} />}
+                  {step === 'apple'    && <AppleStep onNext={next} />}
                   {step === 'device'   && <DeviceStep onNext={next} onBack={back} />}
                   {step === 'upload'   && <UploadStep onNext={next} onBack={back} />}
                   {step === 'done'     && <DoneStep onFinish={onComplete} />}

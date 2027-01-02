@@ -1,0 +1,5 @@
+# What goes into sidelink-identity, the program that makes the machine identity.
+# Its main part, Unicorn, is under GPL-2.0. Add nothing under Apache-2.0 or GPL-3.0
+# here: GPL-2.0 allows neither in the same program.
+anisette==1.2.4
+truststore==0.10.4

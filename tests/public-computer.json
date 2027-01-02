@@ -1,0 +1,328 @@
+{
+ "about": "What SideLink 0.8.9 on a computer (commit ab8beb5, the public version before 0.9.0) really answers a paired phone. Recorded from its own server with one account, file, app and task. It answers everything it does not have with \"missing\", or with \"missingBeforeLogin\" while nobody has made a login for its website.",
+ "missing": {
+  "status": 401,
+  "body": {
+   "ok": false,
+   "error": "Authentication required"
+  }
+ },
+ "missingBeforeLogin": {
+  "status": 403,
+  "body": {
+   "ok": false,
+   "error": "Setup required: create admin account first"
+  }
+ },
+ "wrongToken": {
+  "status": 401,
+  "body": {
+   "ok": false,
+   "error": "Invalid or missing helper token"
+  }
+ },
+ "answers": {
+  "status": {
+   "ok": true,
+   "now": "2027-01-02T02:42:31.017Z",
+   "mode": "demo",
+   "scheduler": {
+    "running": false,
+    "simulatedNow": "2027-01-02T02:42:31.017Z",
+    "autoRefreshThresholdHours": 24
+   },
+   "installs": [
+    {
+     "id": "app",
+     "deviceId": "device",
+     "kind": "primary",
+     "label": "Made-Up App",
+     "bundleId": "com.example.app",
+     "health": "critical",
+     "expiresAt": "2027-01-02T14:42:30.528Z",
+     "refreshCount": 0,
+     "autoRefresh": {
+      "nextAttemptAt": "",
+      "retryCount": 0,
+      "lastFailureReason": null,
+      "lastSuccessAt": null
+     }
+    }
+   ],
+   "devices": [
+    {
+     "id": "device",
+     "name": "Test iPhone",
+     "connection": "online",
+     "transport": "usb",
+     "networkName": null,
+     "iosVersion": "26.0",
+     "productType": "iPhone17,1",
+     "model": "iPhone"
+    }
+   ],
+   "helperArtifact": {
+    "available": false,
+    "message": "Helper IPA is missing from the current desktop runtime."
+   }
+  },
+  "config": {
+   "ok": true,
+   "data": {
+    "serverName": "SideLink",
+    "serverVersion": "1.0.0",
+    "schedulerEnabled": true,
+    "schedulerCheckIntervalMs": 1800000,
+    "capabilities": {
+     "pairingCode": true,
+     "sourceImport": true,
+     "installEvents": true,
+     "inline2FA": true
+    },
+    "freeAccountLimits": {
+     "maxActiveApps": 3,
+     "maxNewAppIdsPerWeek": 10,
+     "certValidityDays": 7
+    },
+    "freeAccountUsage": {
+     "activeSlotsUsed": 1,
+     "weeklyAppIdsUsedByAccount": {
+      "a3330ef2-c536-4260-a2a4-dec1a85443ff": 0
+     }
+    },
+    "sourceFeeds": [
+     {
+      "id": "e243d4f3-d86a-44f2-8d0d-50dba12a1a47",
+      "name": "SideLink Official",
+      "url": "https://raw.githubusercontent.com/gabrielvuksani/sidelink/main/docs/source/source.json",
+      "enabled": true
+     }
+    ]
+   }
+  },
+  "accounts": {
+   "ok": true,
+   "data": [
+    {
+     "id": "a3330ef2-c536-4260-a2a4-dec1a85443ff",
+     "appleId": "one@example.com",
+     "teamId": "TEAM",
+     "teamName": "Team",
+     "accountType": "free",
+     "status": "active",
+     "lastAuthAt": "2027-01-02T02:42:30.527Z",
+     "createdAt": "2027-01-02T02:42:30.527Z"
+    }
+   ]
+  },
+  "ipas": {
+   "ok": true,
+   "data": [
+    {
+     "id": "file",
+     "filename": "file.ipa",
+     "originalName": "App.ipa",
+     "filePath": "/tmp/file.ipa",
+     "fileSize": 10,
+     "bundleId": "com.example.app",
+     "bundleName": "Made-Up App",
+     "bundleVersion": "1",
+     "bundleShortVersion": "1.0",
+     "minOsVersion": "17.0",
+     "iconData": null,
+     "entitlements": {},
+     "warnings": [],
+     "extensions": [],
+     "uploadedAt": "2026-07-20T12:00:00.000Z"
+    }
+   ]
+  },
+  "devices": {
+   "ok": true,
+   "data": [
+    {
+     "id": "device",
+     "name": "Test iPhone",
+     "connection": "online",
+     "transport": "usb",
+     "networkName": null,
+     "iosVersion": "26.0",
+     "productType": "iPhone17,1",
+     "model": "iPhone"
+    }
+   ]
+  },
+  "apps": {
+   "ok": true,
+   "data": [
+    {
+     "id": "app",
+     "deviceUdid": "device",
+     "accountId": "a3330ef2-c536-4260-a2a4-dec1a85443ff",
+     "ipaId": "file",
+     "status": "active",
+     "bundleId": "com.example.app",
+     "originalBundleId": "com.example.app",
+     "appName": "Made-Up App",
+     "appVersion": "1.0",
+     "certificateId": "c",
+     "profileId": "p",
+     "signedIpaPath": "",
+     "installedAt": "2026-07-20T12:00:00.000Z",
+     "expiresAt": "2027-01-02T14:42:30.528Z",
+     "lastRefreshAt": null,
+     "refreshCount": 0
+    }
+   ]
+  },
+  "auto-refresh-states": {
+   "ok": true,
+   "data": [
+    {
+     "installedAppId": "app",
+     "bundleId": "com.example.app",
+     "appName": "Made-Up App",
+     "deviceUdid": "device",
+     "expiresAt": "2027-01-02T14:42:30.528Z",
+     "isExpired": false,
+     "needsRefresh": true,
+     "msUntilExpiry": 43199355,
+     "refreshInProgress": false,
+     "lastRefreshAt": null,
+     "lastError": null
+    }
+   ]
+  },
+  "jobs": {
+   "ok": true,
+   "data": [
+    {
+     "id": "job",
+     "ipaId": "file",
+     "deviceUdid": "device",
+     "accountId": "a3330ef2-c536-4260-a2a4-dec1a85443ff",
+     "includeExtensions": false,
+     "bundleIdStrategy": "randomized",
+     "customDisplayName": null,
+     "status": "completed",
+     "currentStep": null,
+     "steps": [],
+     "error": null,
+     "createdAt": "2026-07-20T12:00:00.000Z",
+     "updatedAt": "2026-07-20T12:00:00.000Z"
+    }
+   ]
+  },
+  "jobs/job": {
+   "ok": true,
+   "data": {
+    "id": "job",
+    "ipaId": "file",
+    "deviceUdid": "device",
+    "accountId": "a3330ef2-c536-4260-a2a4-dec1a85443ff",
+    "includeExtensions": false,
+    "bundleIdStrategy": "randomized",
+    "customDisplayName": null,
+    "status": "completed",
+    "currentStep": null,
+    "steps": [],
+    "error": null,
+    "createdAt": "2026-07-20T12:00:00.000Z",
+    "updatedAt": "2026-07-20T12:00:00.000Z"
+   }
+  },
+  "jobs/job/logs": {
+   "ok": true,
+   "data": []
+  },
+  "sources": {
+   "ok": true,
+   "data": [
+    {
+     "id": "e243d4f3-d86a-44f2-8d0d-50dba12a1a47",
+     "name": "SideLink Official",
+     "url": "https://raw.githubusercontent.com/gabrielvuksani/sidelink/main/docs/source/source.json",
+     "identifier": "com.sidelink.official",
+     "iconURL": null,
+     "enabled": true,
+     "isBuiltIn": true,
+     "appCount": 0,
+     "lastFetchedAt": null,
+     "createdAt": "2027-01-02T02:42:30.526Z",
+     "cachedManifest": {
+      "name": "SideLink Official",
+      "identifier": "com.sidelink.official",
+      "sourceURL": "https://raw.githubusercontent.com/gabrielvuksani/sidelink/main/docs/source/source.json",
+      "apps": []
+     }
+    }
+   ]
+  },
+  "trusted-sources": {
+   "ok": true,
+   "data": [
+    {
+     "id": "sidelink-official",
+     "name": "SideLink Official",
+     "url": "https://raw.githubusercontent.com/gabrielvuksani/sidelink/main/docs/source/source.json",
+     "iconURL": "https://raw.githubusercontent.com/gabrielvuksani/sidelink/main/build/icons/icon-1024.png",
+     "description": "The default source shipped with SideLink."
+    },
+    {
+     "id": "altstore-classic",
+     "name": "AltStore Classic",
+     "url": "https://cdn.altstore.io/file/altstore/apps.json",
+     "iconURL": "https://altstore.io/images/icon.png",
+     "description": "The canonical AltStore community source \u2014 the feed every AltStore-compatible client has historically consumed."
+    },
+    {
+     "id": "altstore-official",
+     "name": "AltStore Official",
+     "url": "https://apps.altstore.io",
+     "iconURL": "https://altstore.io/images/icon.png",
+     "description": "Curated first-party AltStore feed maintained by the AltStore team."
+    },
+    {
+     "id": "sidestore-community",
+     "name": "SideStore Community",
+     "url": "https://community-apps.sidestore.io/sidecommunity.json",
+     "iconURL": "https://sidestore.io/apple-icon-144x144.png",
+     "description": "Community-driven SideStore app feed, broadly compatible with AltStore clients."
+    },
+    {
+     "id": "quark-builder",
+     "name": "Quark Builder",
+     "url": "https://quarksources.github.io/quarksource.json",
+     "iconURL": "https://github.com/quarksources.png",
+     "description": "Curated third-party AltStore source index."
+    }
+   ]
+  },
+  "app-ids": {
+   "ok": true,
+   "data": []
+  },
+  "app-ids/usage": {
+   "ok": true,
+   "data": [
+    {
+     "accountId": "a3330ef2-c536-4260-a2a4-dec1a85443ff",
+     "appleId": "one@example.com",
+     "teamId": "TEAM",
+     "active": 0,
+     "weeklyCreated": 0,
+     "maxActive": 3,
+     "maxWeekly": 10
+    }
+   ]
+  },
+  "certificates": {
+   "ok": true,
+   "data": []
+  },
+  "logs": {
+   "ok": true,
+   "data": []
+  }
+ }
+}

@@ -6,7 +6,6 @@ import {
   AppleAuthError,
   Apple2FARequiredError,
   ProvisioningError,
-  AppIdLimitError,
   DeviceError,
   SigningError,
   PipelineError,
@@ -48,22 +47,14 @@ describe('Error hierarchy', () => {
   });
 
   describe('Apple2FARequiredError', () => {
-    it('has status 409 and stores session data', () => {
-      const sessionData = { scnt: 'abc', xAppleIdSessionId: 'sess-1', authType: 'sms' };
-      const err = new Apple2FARequiredError(sessionData);
+    it('has status 409 and says how the code was sent and how long it counts', () => {
+      const err = new Apple2FARequiredError('sms', [{ id: 1, numberWithDialCode: '+1 •••12' }]);
       expect(err.statusCode).toBe(409);
       expect(err.code).toBe('APPLE_2FA_REQUIRED');
       expect(err.authType).toBe('sms');
-      expect(err.partialSession.scnt).toBe('abc');
-      expect(err.partialSession.sessionId).toBe('sess-1');
-    });
-
-    it('accepts explicit partial session', () => {
-      const sessionData = { scnt: 'x', xAppleIdSessionId: 'y', authType: 'totp' };
-      const partial = { cookies: ['c=1'], sessionToken: 'tok', scnt: 'x', sessionId: 'y' };
-      const err = new Apple2FARequiredError(sessionData, partial);
-      expect(err.partialSession.cookies).toEqual(['c=1']);
-      expect(err.partialSession.sessionToken).toBe('tok');
+      expect(err.trustedPhoneNumbers).toEqual([{ id: 1, numberWithDialCode: '+1 •••12' }]);
+      expect(err.expiresAt - Date.now()).toBeGreaterThan(9 * 60_000);
+      expect(err.expiresAt - Date.now()).toBeLessThanOrEqual(10 * 60_000);
     });
   });
 
@@ -72,15 +63,6 @@ describe('Error hierarchy', () => {
       const err = new ProvisioningError('PROV_FAIL', 'provisioning failed');
       expect(err.statusCode).toBe(422);
       expect(err).toBeInstanceOf(AppError);
-    });
-  });
-
-  describe('AppIdLimitError', () => {
-    it('includes the limit in the message', () => {
-      const err = new AppIdLimitError(10);
-      expect(err.message).toContain('10');
-      expect(err.code).toBe('APP_ID_LIMIT_REACHED');
-      expect(err).toBeInstanceOf(ProvisioningError);
     });
   });
 
@@ -109,11 +91,12 @@ describe('Error hierarchy', () => {
   });
 
   describe('NotFoundError', () => {
-    it('has status 404 and includes resource info', () => {
-      const err = new NotFoundError('Device', 'abc-123');
-      expect(err.statusCode).toBe(404);
-      expect(err.message).toContain('Device');
-      expect(err.message).toContain('abc-123');
+    it.each([
+      ['app', 'This app is no longer in Apps'],
+      ['file', 'This app file is no longer in Library'],
+      ['account', 'This Apple Account is no longer in SideLink'],
+    ] as const)('has status 404 and says where it was, without its number: %s', (what, message) => {
+      expect(new NotFoundError(what)).toMatchObject({ statusCode: 404, message });
     });
   });
 
@@ -129,7 +112,7 @@ describe('Error hierarchy', () => {
     it('has status 401 and default message', () => {
       const err = new AuthError();
       expect(err.statusCode).toBe(401);
-      expect(err.message).toBe('Authentication required');
+      expect(err.message).toBe('Sign in to SideLink first');
     });
 
     it('accepts custom message', () => {

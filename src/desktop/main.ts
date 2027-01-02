@@ -5,42 +5,107 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { AddressInfo } from 'node:net';
-import { Server } from 'node:http';
+import type { Server } from 'node:http';
 import os from 'node:os';
-import { app, BrowserWindow, dialog, globalShortcut, Notification, session } from 'electron';
+import { app, autoUpdater, BrowserWindow, dialog, globalShortcut, Notification, powerMonitor, session } from 'electron';
 import { ipcMain } from 'electron';
 
 import { IPC } from './ipc-channels';
-import type { InstallJob, InstalledApp } from '../shared/types';
+import type { InstallJob } from '../shared/types';
+import { withDesktopRules } from '../shared/content-rules';
+import {
+  getNavigationByAction,
+  getNavigationById,
+  type NavigationDestinationId,
+} from '../shared/navigation';
 
 import { registerIpcHandlers } from './ipc-handlers';
 import { setupAutoUpdater } from './auto-updater';
 import { createTray, updateTrayMenu, destroyTray } from './tray';
 import { createAppMenu } from './menu';
-import { loadWindowState, trackWindowState } from './window-state';
+import { loadWindowState, saveWindowState, trackWindowState } from './window-state';
+import {
+  desktopPort,
+  ensureDesktopRuntimeDataDirectory,
+  resolveDesktopRuntimePolicy,
+} from './runtime-mode';
 import { startDiscoveryBroadcaster } from '../server/utils/discovery';
+import { listenOnFreePort } from '../server/utils/listen';
+import { createWebServer } from '../server/utils/web-server';
+import { createDashboardRecoveryHandler } from './dashboard-recovery';
+import { importAppFile } from './import-file';
+import { createNotices } from './notices';
+import { createDeepLinks, deepLinkIn, parseDeepLink, PROTOCOL } from './deep-links';
+import { createQuitCheck } from './quit-check';
+import { readTrayLists } from './tray-lists';
+import { recoverDashboardAdmin } from '../server/services/auth-service';
 
 // ── Constants ────────────────────────────────────────────────────────
 
-const HOST = readEnv('SIDELINK_HOST', 'HOST') ?? '0.0.0.0';
-const PROTOCOL = 'sidelink'; // sidelink:// deep links
 const RESET_FRESH_ARG = '--sidelink-reset-fresh';
+/** Somebody who quits waits this long for a reset. A key store that asks for something must not keep SideLink open for good. */
+const RESET_ENDS_MS = 10_000;
 const KEYCHAIN_SERVICE_NAME = 'com.sidelink.secrets';
 const KEYCHAIN_ACCOUNT_NAME = 'master-key';
 
 let server: Server | undefined;
 let shutdownFn: (() => void) | undefined;
+/** Nothing new starts after this. */
+let stopTakingWork: (() => void) | undefined;
+let listJobsInFlight: (() => InstallJob[]) | undefined;
+let recoverDashboardPassword: ((username: string, password: string) => Promise<void>) | undefined;
 let mainWindow: BrowserWindow | undefined;
 let backendUrl: string | undefined;
 let trayUpdateTimer: ReturnType<typeof setInterval> | undefined;
 let stopDiscoveryBroadcast: (() => void) | undefined;
 let internalToken: string | undefined;
-let rendererReady = false;
 let isQuitting = false;
-let pendingDeepLinks: Array<{ action: string; params: Record<string, string> }> = [];
+/** Another SideLink runs already, so this one only ends. Nothing may start or be deleted beside the other one. */
+let isSecond = false;
 let pendingFilePaths: string[] = [];
 let ensureWindowPromise: Promise<BrowserWindow | undefined> | null = null;
+
+const deepLinks = createDeepLinks(() => mainWindow?.webContents.send(IPC.DEEP_LINK));
+
+const quitCheck = createQuitCheck({
+  tasks: () => listJobsInFlight?.() ?? [],
+  async ask({ message, detail, goOn }, signal) {
+    // On a Mac, a question without a window would hold up the very tasks it is about.
+    const window = await ensureMainWindow();
+    const options = {
+      type: 'question' as const,
+      title: 'SideLink',
+      message,
+      detail,
+      buttons: ['Keep running', goOn],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+      signal,
+    };
+    const { response } = await (window ? dialog.showMessageBox(window, options) : dialog.showMessageBox(options));
+    return response === 1;
+  },
+  showQuestion: () => void ensureMainWindow(),
+  async stop() {
+    // Gone, and not only hidden: a page that still loads would bring it back, and SideLink would stay.
+    if (mainWindow) {
+      saveWindowState(mainWindow);
+      mainWindow.destroy();
+    }
+    destroyTray();
+    if (isFreshResetRequested()) await Promise.race([freshReset, new Promise((resolve) => setTimeout(resolve, RESET_ENDS_MS))]);
+    await stopBackend();
+  },
+  restartToReset() {
+    const args = process.argv.slice(1).filter((arg) => arg !== RESET_FRESH_ARG && !arg.startsWith('sidelink://'));
+    app.relaunch({ args: [...args, RESET_FRESH_ARG] });
+  },
+  quit() {
+    isQuitting = true;
+    app.quit();
+  },
+});
 
 // ── Utility ──────────────────────────────────────────────────────────
 
@@ -51,12 +116,25 @@ function readEnv(...keys: string[]): string | undefined {
   return undefined;
 }
 
-function isSmokeTestMode(): boolean {
-  return readEnv('SIDELINK_SMOKE_TEST') === '1';
+const runtimePolicy = resolveDesktopRuntimePolicy(process.env, app.getPath('userData'));
+const smokeTestMode = runtimePolicy.mode === 'smoke';
+const uiTestMode = runtimePolicy.mode === 'ui-test';
+const HOST = runtimePolicy.host ?? readEnv('SIDELINK_HOST', 'HOST') ?? '0.0.0.0';
+const smokeTestChallenge = smokeTestMode ? readEnv('SIDELINK_SMOKE_CHALLENGE') : undefined;
+
+if (runtimePolicy.isolatedDataDir) {
+  ensureDesktopRuntimeDataDirectory(runtimePolicy);
+  app.setPath('userData', runtimePolicy.isolatedDataDir);
+}
+
+if (smokeTestMode) {
+  if (!smokeTestChallenge || !/^[a-f0-9]{32}$/.test(smokeTestChallenge)) {
+    throw new Error('A valid SIDELINK_SMOKE_CHALLENGE is required in desktop smoke-test mode');
+  }
 }
 
 function isFreshResetRequested(): boolean {
-  return process.argv.includes(RESET_FRESH_ARG);
+  return !isSecond && process.argv.includes(RESET_FRESH_ARG);
 }
 
 async function clearStoredMasterKey(): Promise<void> {
@@ -89,99 +167,94 @@ async function performFreshResetIfRequested(): Promise<void> {
   }
 
   fs.mkdirSync(userDataDir, { recursive: true });
-  await clearStoredMasterKey();
+  if (uiTestMode) {
+    console.log('[desktop] skipped keychain cleanup in isolated UI-test mode');
+  } else {
+    await clearStoredMasterKey();
+  }
 }
 
 // ── Deep Link Protocol ──────────────────────────────────────────────
 
-if (process.defaultApp) {
-  if (process.argv.length >= 2) {
-    app.setAsDefaultProtocolClient(PROTOCOL, process.execPath, [path.resolve(process.argv[1])]);
+if (runtimePolicy.integrations.protocolRegistration) {
+  if (process.defaultApp) {
+    if (process.argv.length >= 2) {
+      app.setAsDefaultProtocolClient(PROTOCOL, process.execPath, [path.resolve(process.argv[1])]);
+    }
+  } else {
+    app.setAsDefaultProtocolClient(PROTOCOL);
   }
-} else {
-  app.setAsDefaultProtocolClient(PROTOCOL);
+
+  // Enforce single instance (required for deep links)
+  const gotTheLock = app.requestSingleInstanceLock();
+  if (!gotTheLock) {
+    isSecond = true;
+    app.quit();
+  } else {
+    // On Windows and Linux a link comes as an argument, also with the first start.
+    const firstLink = deepLinkIn(process.argv);
+    if (firstLink) handleDeepLink(firstLink);
+    app.on('second-instance', (_event, argv) => {
+      const deepLink = deepLinkIn(argv);
+      if (deepLink) {
+        handleDeepLink(deepLink);
+      } else {
+        void ensureMainWindow();
+      }
+    });
+  }
 }
 
-// Enforce single instance (required for deep links)
-const gotTheLock = app.requestSingleInstanceLock();
-if (!gotTheLock) {
-  app.quit();
-} else {
-  app.on('second-instance', (_event, argv) => {
-    // Handle deep link from argv on Windows/Linux
-    const deepLink = argv.find(arg => arg.startsWith(`${PROTOCOL}://`));
-    if (deepLink) {
-      handleDeepLink(deepLink);
-    } else {
-      void ensureMainWindow();
+if (runtimePolicy.integrations.fileOpenHandlers) {
+  // macOS: handle deep link when app is already running
+  app.on('open-url', (_event, url) => {
+    handleDeepLink(url);
+  });
+
+  // macOS: handle .ipa file drop on dock icon or double-click open
+  app.on('open-file', (event, filePath) => {
+    event.preventDefault();
+    if (path.extname(filePath).toLowerCase() === '.ipa') {
+      if (server && internalToken && backendUrl) {
+        void importFile(filePath);
+      } else {
+        pendingFilePaths.push(filePath);
+      }
     }
   });
 }
 
-// macOS: handle deep link when app is already running
-app.on('open-url', (_event, url) => {
-  handleDeepLink(url);
-});
-
-// macOS: handle .ipa file drop on dock icon or double-click open
-app.on('open-file', (event, filePath) => {
-  event.preventDefault();
-  if (path.extname(filePath).toLowerCase() === '.ipa') {
-    if (server && internalToken && backendUrl) {
-      fetch(`${backendUrl}/api/ipas/import-path`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${internalToken}`,
-        },
-        body: JSON.stringify({ path: filePath }),
-      }).then(async (res) => {
-        const json = await res.json();
-        if (json.ok) {
-          new Notification({ title: 'IPA Imported', body: json.data?.bundleName || path.basename(filePath) }).show();
-          mainWindow?.webContents.send('navigate', '/apps');
-        }
-      }).catch(() => {});
-    } else {
-      pendingFilePaths.push(filePath);
-    }
-  }
-});
+async function importFile(filePath: string): Promise<void> {
+  if (!backendUrl || !internalToken) return;
+  const { imported, title, body } = await importAppFile({ backendUrl, token: internalToken }, filePath);
+  new Notification({ title, body }).show();
+  if (imported) navigateToDestination('library');
+}
 
 function handleDeepLink(url: string): void {
-  try {
-    const parsed = new URL(url);
-    enqueueDeepLink({
-      action: parsed.hostname || parsed.pathname.replace(/^\//, ''),
-      params: Object.fromEntries(parsed.searchParams),
-    });
-    void ensureMainWindow();
-  } catch {
-    // Invalid URL, ignore
-  }
-}
-
-function enqueueDeepLink(payload: { action: string; params: Record<string, string> }): void {
-  pendingDeepLinks.push(payload);
-  flushPendingDeepLinks();
-}
-
-function flushPendingDeepLinks(): void {
-  if (!mainWindow || mainWindow.isDestroyed() || !rendererReady) return;
-
-  for (const payload of pendingDeepLinks) {
-    mainWindow.webContents.send(IPC.DEEP_LINK, payload);
-  }
-  pendingDeepLinks = [];
+  const link = parseDeepLink(url);
+  if (!link) return;
+  deepLinks.add(link);
+  // The start opens the window by itself.
+  if (app.isReady()) void ensureMainWindow();
 }
 
 // ── Backend Startup ──────────────────────────────────────────────────
 
+/**
+ * For every wait of the start. Somebody can quit meanwhile, and what comes after it must
+ * not begin any more: Electron would take it down in the middle, and that can crash.
+ */
+async function unlessLeaving<T>(step: Promise<T>): Promise<T> {
+  const result = await step;
+  // Nobody waits for the rest of the start now.
+  return isSecond || quitCheck.isLeaving() ? new Promise<never>(() => {}) : result;
+}
+
 async function startBackend(): Promise<string> {
   if (!app.isReady()) throw new Error('Electron app must be ready before starting backend.');
 
-  const requestedPort = Number(readEnv('SIDELINK_PORT', 'SIDELINK_DESKTOP_PORT') ?? 0);
-  const safePort = Number.isFinite(requestedPort) && requestedPort >= 0 ? requestedPort : 0;
+  const wantedPort = desktopPort(runtimePolicy, process.env);
 
   const userDataDir = app.getPath('userData');
   const defaultDataDir = app.isPackaged
@@ -189,8 +262,15 @@ async function startBackend(): Promise<string> {
     : path.resolve(process.cwd(), 'tmp', 'desktop');
 
   // Set env variables the server will read
-  process.env.SIDELINK_DATA_DIR = readEnv('SIDELINK_DATA_DIR') ?? defaultDataDir;
-  process.env.SIDELINK_PORT = String(safePort);
+  const dataDir = runtimePolicy.isolatedDataDir
+    ?? readEnv('SIDELINK_DATA_DIR')
+    ?? defaultDataDir;
+  const uploadDir = uiTestMode ? path.join(dataDir, 'uploads') : undefined;
+  process.env.SIDELINK_DATA_DIR = dataDir;
+  if (uploadDir) {
+    process.env.SIDELINK_UPLOAD_DIR = uploadDir;
+  }
+  process.env.SIDELINK_PORT = String(wantedPort);
   process.env.SIDELINK_APP_VERSION = app.getVersion();
 
   // Point static file serving at the built React client
@@ -213,6 +293,8 @@ async function startBackend(): Promise<string> {
   const { createAppContextAsync } = await import('../server/context');
   const { createApp } = await import('../server/app');
   const { recoverStalledJobs } = await import('../server/pipeline');
+  const { removeSigningLeftovers } = await import('../server/signing');
+  const { closeAllSSE } = await unlessLeaving(import('../server/routes'));
 
   // Generate an internal token for in-process API calls (tray polling, etc.)
   // This is recognized by the auth middleware as a valid session. It is kept
@@ -221,115 +303,85 @@ async function startBackend(): Promise<string> {
   // that map and could read an authenticated token for the local HTTP server.
   internalToken = crypto.randomBytes(32).toString('hex');
 
-  const ctx = await createAppContextAsync({ dataDir: process.env.SIDELINK_DATA_DIR });
+  const ctx = await unlessLeaving(createAppContextAsync({
+    dataDir,
+    ...(uploadDir ? { uploadDir } : {}),
+    allowPhysicalDeviceIO: runtimePolicy.integrations.physicalDeviceIO,
+  }));
   shutdownFn = ctx.shutdown;
+  stopTakingWork = () => {
+    ctx.scheduler.stop();
+    closeAllSSE();
+  };
+  recoverDashboardPassword = (username, password) => recoverDashboardAdmin(ctx.db, username, password);
 
   // Recover stalled jobs from previous crash
   recoverStalledJobs(ctx.db, ctx.logs);
+  listJobsInFlight = () => ctx.db.listJobsInFlight();
 
-  // Start device polling & scheduler
-  ctx.devices.startPolling(15_000);
-  ctx.scheduler.start();
+  if (runtimePolicy.integrations.backgroundServices) {
+    await unlessLeaving(removeSigningLeftovers());
+    ctx.devices.startPolling(15_000);
+    ctx.scheduler.start();
+    void ctx.sources.fetchOwnOnce();
+    void ctx.ipas.reconnectApps();
+  }
 
   const expressApp = createApp(ctx, { internalToken });
 
-  const url = await new Promise<string>((resolve, reject) => {
-    server = expressApp.listen(safePort, HOST, () => {
-      const addr = server?.address();
-      if (!addr || typeof addr === 'string') {
-        reject(new Error('Failed to bind TCP address.'));
-        return;
-      }
-      const listeningPort = (addr as AddressInfo).port;
-      const rendererHost = HOST === '0.0.0.0'
-        ? '127.0.0.1'
-        : HOST === '::'
-          ? '[::1]'
-          : HOST;
-      resolve(`http://${rendererHost}:${listeningPort}`);
-    });
-    server?.on('error', reject);
-  });
+  server = createWebServer(expressApp);
+  const { port, taken } = await unlessLeaving(listenOnFreePort(server, wantedPort, HOST));
+  const rendererHost = HOST === '0.0.0.0'
+    ? '127.0.0.1'
+    : HOST === '::'
+      ? '[::1]'
+      : HOST;
+  const url = `http://${rendererHost}:${port}`;
+  if (taken) {
+    ctx.portTaken = wantedPort;
+    new Notification({
+      title: 'Paired iPhones cannot connect',
+      body: `Another program uses port ${wantedPort}. Quit that program, then restart SideLink.`,
+    }).show();
+  }
 
-  // Start tray state updates — poll device/job counts every 15s
-  startTrayPolling(url, internalToken);
-  stopDiscoveryBroadcast = startDiscoveryBroadcaster({
-    name: `SideLink (${os.hostname()})`,
-    port: Number(new URL(url).port),
-  });
+  if (!['127.0.0.1', '[::1]', 'localhost'].includes(new URL(url).hostname)) {
+    // With an address of its own, this window reaches SideLink the way another computer does.
+    ctx.auth.offerSetupCode((code) => console.log(`[desktop] No login yet. Setup code: ${code}`));
+  }
+
+  if (runtimePolicy.integrations.backgroundServices) {
+    // Start tray state updates — poll device/job counts every 15s
+    startTrayPolling(url, internalToken, {
+      isRepeatedFailure: (job) => ctx.scheduler.isRepeatedFailure(job),
+      renewalWindowMs: () => ctx.scheduler.getSnapshot().refreshThresholdMs,
+      waitsForDevice: (id) => ctx.scheduler.getAutoRefreshStates().some((state) => state.installedAppId === id && state.waitsFor === 'phone'),
+    });
+    stopDiscoveryBroadcast = startDiscoveryBroadcaster({
+      name: `SideLink (${os.hostname()})`,
+      port,
+    });
+  }
 
   return url;
 }
 
 // ── Tray State Polling ───────────────────────────────────────────────
 
-function startTrayPolling(baseUrl: string, authToken: string): void {
+function startTrayPolling(baseUrl: string, authToken: string, scheduler: Parameters<typeof createNotices>[1]): void {
   if (trayUpdateTimer) return;
 
   const headers = { Authorization: `Bearer ${authToken}` };
 
-  // Track previously seen job IDs so we only notify on new events
-  let previousJobIds = new Set<string>();
-  // Track apps we already warned about expiring (avoid repeated notifications)
-  const notifiedExpiringApps = new Set<string>();
+  const nextNotices = createNotices(Date.now(), scheduler);
 
   const poll = async () => {
     try {
-      const [devRes, jobRes, appRes] = await Promise.all([
-        fetch(`${baseUrl}/api/devices`, { headers }).then(r => r.json()).catch(() => ({ data: [] })),
-        fetch(`${baseUrl}/api/install/jobs`, { headers }).then(r => r.json()).catch(() => ({ data: [] })),
-        fetch(`${baseUrl}/api/install/apps`, { headers }).then(r => r.json()).catch(() => ({ data: [] })),
-      ]);
-      const deviceCount = Array.isArray(devRes.data) ? devRes.data.length : 0;
-      const jobs: InstallJob[] = Array.isArray(jobRes.data) ? jobRes.data : [];
-      const installedApps: InstalledApp[] = Array.isArray(appRes.data) ? appRes.data : [];
-      const jobsRunning = jobs.filter((job) => job?.status === 'running').length;
-      const jobsWaiting2FA = jobs.filter((job) => job?.status === 'waiting_2fa').length;
-      updateTrayMenu({ deviceCount, jobsRunning, jobsWaiting2FA });
-
-      // ── Notifications for new job completions / failures ────────
-      const currentJobIds = new Set(jobs.map((j) => j.id));
-      for (const job of jobs) {
-        if (!previousJobIds.has(job.id) && previousJobIds.size > 0) {
-          if (job.status === 'completed') {
-            new Notification({
-              title: 'Install Complete',
-              body: job.customDisplayName || `Job ${job.id.slice(0, 8)} finished`,
-            }).show();
-          } else if (job.status === 'failed') {
-            new Notification({
-              title: 'Install Failed',
-              body: job.error || `Job ${job.id.slice(0, 8)} failed`,
-            }).show();
-          }
-        }
-
-        // ── Notification for 2FA required ─────────────────────────
-        if (job.status === 'waiting_2fa' && !previousJobIds.has(job.id + ':2fa')) {
-          previousJobIds.add(job.id + ':2fa');
-          new Notification({
-            title: 'Two-Factor Authentication Required',
-            body: 'An install job needs your 2FA code. Open SideLink to continue.',
-          }).show();
-        }
-      }
-      previousJobIds = currentJobIds;
-
-      // ── Notification for apps expiring within 24 hours ──────────
-      for (const app of installedApps) {
-        if (app.expiresAt) {
-          const hoursLeft = (new Date(app.expiresAt).getTime() - Date.now()) / (1000 * 60 * 60);
-          if (hoursLeft > 0 && hoursLeft <= 24 && !notifiedExpiringApps.has(app.id)) {
-            notifiedExpiringApps.add(app.id);
-            new Notification({
-              title: 'App Expiring Soon',
-              body: `${app.appName || app.bundleId} expires in ${Math.round(hoursLeft)} hours`,
-            }).show();
-          }
-        }
-      }
+      const lists = await readTrayLists(baseUrl, headers);
+      updateTrayMenu(lists);
+      // What was told stays told, so a list that did not come only delays what is new in it.
+      for (const notice of nextNotices(lists.jobs ?? [], lists.apps ?? [], Date.now())) new Notification(notice).show();
     } catch (err) {
-      // Non-critical: tray just shows stale data
       console.warn('[tray] Polling failed:', err);
     }
   };
@@ -349,7 +401,6 @@ function stopTrayPolling(): void {
 // ── Window Creation ──────────────────────────────────────────────────
 
 function buildWindow(): BrowserWindow {
-  rendererReady = false;
   const savedState = loadWindowState();
   const win = new BrowserWindow({
     ...(savedState.x !== undefined ? { x: savedState.x, y: savedState.y } : {}),
@@ -375,16 +426,23 @@ function buildWindow(): BrowserWindow {
 
   // Hide to tray instead of quitting when the user closes the window
   win.on('close', (e) => {
-    if (!isQuitting) {
+    if (!isQuitting && runtimePolicy.windowCloseBehavior === 'hide-to-tray') {
       e.preventDefault();
       win.hide();
       if (process.platform === 'darwin') app.dock?.hide();
     }
   });
 
+  // Windows ends programs without asking them to quit. It shows its own screen while this one holds it up.
+  win.on('query-session-end', (event) => {
+    if (!listJobsInFlight?.().length) return;
+    event.preventDefault();
+    quitCheck.expectShutdown();
+    app.quit();
+  });
+
   win.on('closed', () => {
     mainWindow = undefined;
-    rendererReady = false;
   });
   return win;
 }
@@ -398,26 +456,8 @@ async function createWindow(): Promise<void> {
     mainWindow.webContents.openDevTools({ mode: 'detach' });
   }
 
-  // Process any .ipa files queued before the backend was ready
-  if (pendingFilePaths.length > 0 && backendUrl && internalToken) {
-    const queued = pendingFilePaths.splice(0);
-    for (const filePath of queued) {
-      fetch(`${backendUrl}/api/ipas/import-path`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${internalToken}`,
-        },
-        body: JSON.stringify({ path: filePath }),
-      }).then(async (res) => {
-        const json = await res.json();
-        if (json.ok) {
-          new Notification({ title: 'IPA Imported', body: json.data?.bundleName || path.basename(filePath) }).show();
-          mainWindow?.webContents.send('navigate', '/apps');
-        }
-      }).catch(() => {});
-    }
-  }
+  // Files opened before the backend was ready
+  for (const filePath of pendingFilePaths.splice(0)) void importFile(filePath);
 }
 
 function createWindowFromExistingBackend(): void {
@@ -427,6 +467,7 @@ function createWindowFromExistingBackend(): void {
 }
 
 async function ensureMainWindow(): Promise<BrowserWindow | undefined> {
+  if (quitCheck.isLeaving()) return undefined;
   if (mainWindow && !mainWindow.isDestroyed()) {
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
@@ -461,30 +502,41 @@ async function ensureMainWindow(): Promise<BrowserWindow | undefined> {
 }
 
 function navigateToAction(action: string): void {
-  enqueueDeepLink({ action, params: {} });
+  const destination = getNavigationByAction(action);
+  if (!destination) return;
+  navigateToDestination(destination.id);
+}
+
+function navigateToDestination(
+  id: NavigationDestinationId,
+  params: Record<string, string> = {},
+): void {
+  const destination = getNavigationById(id);
+  deepLinks.add({ action: destination.action, params });
   void ensureMainWindow();
 }
 
 // ── Backend Shutdown ─────────────────────────────────────────────────
 
 async function stopBackend(): Promise<void> {
+  recoverDashboardPassword = undefined;
   stopTrayPolling();
   stopDiscoveryBroadcast?.();
   stopDiscoveryBroadcast = undefined;
+  stopTakingWork?.();
+  stopTakingWork = undefined;
 
-  // Close the HTTP server with a timeout to prevent hanging on stale connections
+  // What is being answered right now gets a moment. After that the server waits for nobody.
   await new Promise<void>((resolve) => {
     if (!server) return resolve();
-    const forceTimeout = setTimeout(() => {
-      console.warn('[desktop] Backend shutdown timed out after 5s, forcing close');
-      resolve();
-    }, 5000);
+    const limit = setTimeout(() => server?.closeAllConnections(), 1_000);
     server.close(() => {
-      clearTimeout(forceTimeout);
+      clearTimeout(limit);
       resolve();
     });
   });
 
+  listJobsInFlight = undefined;
   shutdownFn?.();
   server = undefined;
   shutdownFn = undefined;
@@ -494,22 +546,24 @@ async function stopBackend(): Promise<void> {
 
 process.on('uncaughtException', (err) => {
   console.error('[desktop] Uncaught exception:', err);
-  if (isSmokeTestMode()) {
+  if (smokeTestMode) {
     app.exit(1);
   }
 });
 
 process.on('unhandledRejection', (reason) => {
   console.error('[desktop] Unhandled rejection:', reason);
-  if (isSmokeTestMode()) {
+  if (smokeTestMode) {
     app.exit(1);
   }
 });
 
-app.whenReady().then(async () => {
-  await performFreshResetIfRequested();
+/** Somebody has confirmed this, so it goes to its end also when they quit meanwhile. Nothing else starts then. */
+const freshReset = app.whenReady().then(performFreshResetIfRequested);
 
-  if (isSmokeTestMode()) {
+// Electron says that it is ready even when somebody has quit before it.
+void unlessLeaving(freshReset).then(async () => {
+  if (runtimePolicy.exitAfterStartupCheck) {
     try {
       backendUrl = await startBackend();
       console.log(`[desktop:smoke] backend started at ${backendUrl}`);
@@ -519,7 +573,7 @@ app.whenReady().then(async () => {
         throw new Error(appleRuntime.error ?? 'Packaged Apple auth runtime diagnostics failed');
       }
       await stopBackend();
-      console.log('[desktop:smoke] packaged startup check passed');
+      console.log(`[desktop:smoke] packaged startup check passed ${smokeTestChallenge}`);
       app.exit(0);
     } catch (err) {
       console.error('[desktop:smoke] startup check failed:', err instanceof Error ? err.message : String(err));
@@ -532,24 +586,36 @@ app.whenReady().then(async () => {
   // Enforce CSP in Electron renderer (always in packaged, optionally skip in dev)
   if (app.isPackaged || readEnv('SIDELINK_DEVTOOLS') !== '1') {
     session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-      callback({
-        responseHeaders: {
-          ...details.responseHeaders,
-          'Content-Security-Policy': [
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
-          ],
-        },
-      });
+      callback({ responseHeaders: withDesktopRules(details.responseHeaders, details.url.startsWith(`${backendUrl}/`)) });
     });
   }
 
   // Register IPC handlers before creating any windows
   registerIpcHandlers();
-  ipcMain.on(IPC.APP_RENDERER_READY, (event) => {
-    if (!mainWindow || event.sender !== mainWindow.webContents) return;
-    rendererReady = true;
-    flushPendingDeepLinks();
-  });
+  ipcMain.handle(IPC.APP_RECOVER_DASHBOARD, createDashboardRecoveryHandler({
+    getWindow: () => mainWindow,
+    getBackendUrl: () => backendUrl,
+    confirm: async (window, username) => {
+      const result = await dialog.showMessageBox(window, {
+        type: 'warning',
+        title: 'Set a new password',
+        message: `Change the SideLink password of ${username}?`,
+        detail: 'This login is signed out everywhere, and can be used again at once if it was locked. Your apps, Apple Accounts, certificates and settings stay as they are.',
+        buttons: ['Cancel', 'Change password'],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+      });
+      return result.response === 1;
+    },
+    recover: async (username, password) => {
+      if (!recoverDashboardPassword) throw new Error('SideLink is not running yet. Try again in a moment');
+      await recoverDashboardPassword(username, password);
+    },
+  }));
+  ipcMain.handle(IPC.APP_RESET_FRESH, () => quitCheck.reset());
+  ipcMain.on(IPC.APP_RENDERER_READY, (event) => event.sender.send(IPC.DEEP_LINK));
+  ipcMain.handle(IPC.DEEP_LINK_TAKE, () => deepLinks.take());
 
   // Set up native menu
   createAppMenu({
@@ -558,62 +624,65 @@ app.whenReady().then(async () => {
   });
 
   // Set up auto-updater
-  setupAutoUpdater();
+  setupAutoUpdater({ disabled: !runtimePolicy.integrations.autoUpdater });
 
   // Create tray icon
-  createTray({
-    showWindow: () => { void ensureMainWindow(); },
-    navigate: (action) => navigateToAction(action),
-    hideToTray: () => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.hide();
-        if (process.platform === 'darwin') app.dock?.hide();
-      }
-    },
-    isWindowVisible: () => {
-      return !!(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible());
-    },
-  });
+  if (runtimePolicy.integrations.tray) {
+    createTray({
+      showWindow: () => { void ensureMainWindow(); },
+      navigate: (action) => navigateToAction(action),
+      hideToTray: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.hide();
+          if (process.platform === 'darwin') app.dock?.hide();
+        }
+      },
+      isWindowVisible: () => {
+        return !!(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible());
+      },
+    });
+  }
 
   // Register global hotkey (Cmd/Ctrl+Shift+I) to show window and navigate to install
-  globalShortcut.register('CommandOrControl+Shift+I', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
-      if (process.platform === 'darwin') app.dock?.show();
-      mainWindow.webContents.send(IPC.DEEP_LINK, { action: 'install', params: {} });
-    }
-  });
+  if (runtimePolicy.integrations.globalShortcut) {
+    globalShortcut.register('CommandOrControl+Shift+I', () => {
+      navigateToDestination('activity');
+    });
+  }
 
   // Create the main window
-  void createWindow().catch(async (err) => {
+  void ensureMainWindow().catch(async (err) => {
+    // Somebody quit before the page was there, and the server it comes from is gone.
+    if (quitCheck.isLeaving()) return;
     dialog.showErrorBox(
-      'SideLink failed to start',
+      'SideLink did not start',
       err instanceof Error ? err.message : String(err),
     );
     await stopBackend();
     app.quit();
   });
 
+  // A Mac and Linux tell this right before they ask SideLink to quit.
+  powerMonitor.on('shutdown', () => quitCheck.expectShutdown());
+
   app.on('activate', () => {
     void ensureMainWindow();
   });
 });
 
-app.on('before-quit', () => {
-  isQuitting = true;
-  destroyTray();
-  void stopBackend();
-});
+app.on('before-quit', (event) => quitCheck.beforeQuit(event));
+// The installer of an update already runs, so there is nothing left to ask.
+autoUpdater.on('before-quit-for-update', () => quitCheck.skipQuestion());
 
 app.on('will-quit', () => {
-  globalShortcut.unregisterAll();
+  if (app.isReady() && runtimePolicy.integrations.globalShortcut) {
+    globalShortcut.unregisterAll();
+  }
 });
 
 app.on('window-all-closed', () => {
-  // On macOS, keep the app running in the tray
-  if (process.platform !== 'darwin') {
+  // On macOS production builds, keep the app running in the tray.
+  if (runtimePolicy.windowCloseBehavior === 'quit' || process.platform !== 'darwin') {
     app.quit();
   }
 });

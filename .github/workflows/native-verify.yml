@@ -1,0 +1,364 @@
+name: Phone checks
+
+on:
+  push:
+    branches: [temporary-checks-phone]
+
+permissions:
+  contents: read
+
+jobs:
+  final:
+    name: Tests, the app file and each repair taken out
+    runs-on: macos-26
+    timeout-minutes: 100
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      EVIDENCE_DIR: ${{ github.workspace }}/tmp/native-verification
+      SIMULATOR_RUNTIME: com.apple.CoreSimulator.SimRuntime.iOS-26-5
+
+    steps:
+      - name: Checkout the triggering commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup the project Node.js version
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: .nvmrc
+
+      - name: Verify Xcode, SDKs, and simulator availability
+        run: |
+          set -euo pipefail
+          mkdir -p "$EVIDENCE_DIR"
+          git rev-parse HEAD > "$EVIDENCE_DIR/commit.txt"
+          sw_vers > "$EVIDENCE_DIR/macos.txt"
+          xcodebuild -version | tee "$EVIDENCE_DIR/xcode.txt"
+          test "$(xcodebuild -version)" = $'Xcode 26.6\nBuild version 17F113'
+          xcodebuild -showsdks > "$EVIDENCE_DIR/sdks.txt"
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = '26.5'
+          test "$(xcrun --sdk iphonesimulator --show-sdk-version)" = '26.5'
+          xcrun swift --version > "$EVIDENCE_DIR/swift.txt"
+          xcrun simctl list runtimes --json > "$EVIDENCE_DIR/simulator-runtimes.json"
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { runtimes } = JSON.parse(fs.readFileSync(
+            path.join(process.env.EVIDENCE_DIR, 'simulator-runtimes.json'), 'utf8',
+          ));
+          if (!runtimes.some(runtime =>
+            runtime.identifier === process.env.SIMULATOR_RUNTIME && runtime.isAvailable === true
+          )) throw new Error('The required iOS 26.5 simulator runtime is unavailable.');
+          NODE
+
+      - name: Install verified XcodeGen 2.46.0
+        env:
+          XCODEGEN_SHA256: 4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806
+          XCODEGEN_URL: https://github.com/yonaskolb/XcodeGen/releases/download/2.46.0/xcodegen.zip
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/xcodegen.zip"
+          install_dir="$RUNNER_TEMP/xcodegen"
+          curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 "$XCODEGEN_URL" --output "$archive"
+          printf '%s  %s\n' "$XCODEGEN_SHA256" "$archive" | shasum -a 256 -c -
+          mkdir -p "$install_dir"
+          /usr/bin/unzip -q "$archive" -d "$install_dir"
+          "$install_dir/xcodegen/bin/xcodegen" --version | tee "$EVIDENCE_DIR/xcodegen.txt"
+          echo "$install_dir/xcodegen/bin" >> "$GITHUB_PATH"
+
+      - name: Install locked artifact tooling without lifecycle scripts
+        run: |
+          set -euo pipefail
+          node scripts/verify-lock-integrity.cjs
+          npx --yes --package=npm@11.17.0 -c 'npm ci --ignore-scripts' 2>&1 | tee "$EVIDENCE_DIR/npm-ci.log"
+
+      - name: Build and verify the unsigned helper artifact
+        id: helper
+        run: |
+          set -euo pipefail
+          node scripts/build-helper-artifact.cjs 2>&1 | tee "$EVIDENCE_DIR/helper-build.log"
+          node scripts/write-helper-provenance.cjs --verify helper/SidelinkHelper.ipa unsigned-resignable 2>&1 | tee "$EVIDENCE_DIR/helper-provenance.log"
+          mkdir -p "$EVIDENCE_DIR/helper"
+          cp helper/SidelinkHelper.ipa helper/SidelinkHelper.provenance.json "$EVIDENCE_DIR/helper/"
+
+      - name: Make the project
+        run: cd ios-helper/SidelinkHelper && xcodegen generate
+      - name: Create and boot an isolated iPhone simulator
+        id: simulator
+        run: |
+          set -euo pipefail
+          simulator_id="$(xcrun simctl create SideLink-Native-Verification com.apple.CoreSimulator.SimDeviceType.iPhone-17 "$SIMULATOR_RUNTIME")"
+          echo "id=$simulator_id" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$simulator_id" > "$EVIDENCE_DIR/simulator-id.txt"
+          xcrun simctl boot "$simulator_id"
+          xcrun simctl bootstatus "$simulator_id" -b 2>&1 | tee "$EVIDENCE_DIR/simulator-boot.log"
+
+      - name: Run the complete iOS XCTest target
+        env:
+          SIMULATOR_ID: ${{ steps.simulator.outputs.id }}
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project ios-helper/SidelinkHelper/SidelinkHelper.xcodeproj \
+            -scheme SidelinkHelper \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -destination-timeout 120 \
+            -derivedDataPath "$RUNNER_TEMP/sidelink-simulator-derived-data" \
+            -resultBundlePath "$EVIDENCE_DIR/SidelinkHelperTests.xcresult" \
+            -parallel-testing-enabled NO \
+            -only-testing:SidelinkHelperTests \
+            -skip-testing:SidelinkHelperTests/NativeScreenCaptureTests \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            test 2>&1 | tee "$EVIDENCE_DIR/simulator-tests.log"
+          xcrun xcresulttool get test-results summary \
+            --path "$EVIDENCE_DIR/SidelinkHelperTests.xcresult" \
+            > "$EVIDENCE_DIR/test-summary.json"
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const summary = JSON.parse(fs.readFileSync(
+            path.join(process.env.EVIDENCE_DIR, 'test-summary.json'), 'utf8',
+          ));
+          if (!(summary.totalTestCount > 0) || !(summary.passedTests > 0) || summary.failedTests !== 0) {
+            throw new Error('The result bundle does not prove a nonempty passing XCTest run.');
+          }
+          console.log(JSON.stringify(summary, null, 2));
+          NODE
+
+      - name: Capture native helper screens
+        if: ${{ !cancelled() }}
+        env:
+          SIMULATOR_ID: ${{ steps.simulator.outputs.id }}
+          EXPECTED_SCREEN_COUNT: '40'
+        run: |
+          set -euo pipefail
+          capture_dir="$EVIDENCE_DIR/native-screens"
+          rm -rf "$capture_dir"
+          mkdir -p "$capture_dir"
+          TEST_RUNNER_SIDELINK_CAPTURE_DIR="$capture_dir" xcodebuild \
+            -project ios-helper/SidelinkHelper/SidelinkHelper.xcodeproj \
+            -scheme SidelinkHelper \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -destination-timeout 120 \
+            -derivedDataPath "$RUNNER_TEMP/sidelink-simulator-derived-data" \
+            -resultBundlePath "$EVIDENCE_DIR/NativeScreenCapture.xcresult" \
+            -parallel-testing-enabled NO \
+            -only-testing:SidelinkHelperTests/NativeScreenCaptureTests/testCapture01OnboardingFirstRunUnpaired \
+            -only-testing:SidelinkHelperTests/NativeScreenCaptureTests/testCapture02TodayRenewalStates \
+            -only-testing:SidelinkHelperTests/NativeScreenCaptureTests/testCapture03InstalledApps \
+            -only-testing:SidelinkHelperTests/NativeScreenCaptureTests/testCapture04InstallProgressRunningAndFailed \
+            -only-testing:SidelinkHelperTests/NativeScreenCaptureTests/testCapture06SettingsPairedAndUnpaired \
+            -only-testing:SidelinkHelperTests/NativeScreenCaptureTests/testCapture08InstallConsoleCodeAndNoCancel \
+            -only-testing:SidelinkHelperTests/NativeScreenCaptureTests/testCapture10InstalledCards \
+            -only-testing:SidelinkHelperTests/NativeScreenCaptureTests/testCapture11InstallThatAppleMayRefuse \
+            -only-testing:SidelinkHelperTests/NativeScreenCaptureTests/testCapture12SettingsWithTwoPhones \
+            -only-testing:SidelinkHelperTests/NativeScreenCaptureTests/testCapture13SourcesSearchLogsAndPairing \
+            -only-testing:SidelinkHelperTests/NativeScreenCaptureTests/testCapture18CameraPairingAndInstallStates \
+            -only-testing:SidelinkHelperTests/NativeScreenCaptureTests/testCapture20EachStateOfTheComputer \
+            -only-testing:SidelinkHelperTests/NativeScreenCaptureTests/testCapture21WhatGoesOnAndWhatHasEnded \
+            -only-testing:SidelinkHelperTests/NativeScreenCaptureTests/testCapture22WhatCanBePressedNow \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            test 2>&1 | tee "$EVIDENCE_DIR/native-screen-capture.log"
+          screen_count="$(find "$capture_dir" -maxdepth 1 -type f -name '*.png' | wc -l | tr -d ' ')"
+          find "$capture_dir" -maxdepth 1 -type f -name '*.png' -exec basename {} \; | sort | tee "$EVIDENCE_DIR/native-screens.txt"
+          echo "Captured $screen_count of $EXPECTED_SCREEN_COUNT expected screens."
+          if [ "$screen_count" -lt "$EXPECTED_SCREEN_COUNT" ]; then
+            echo "::error::Expected at least $EXPECTED_SCREEN_COUNT native screen PNGs but found $screen_count."
+            exit 1
+          fi
+
+      - name: Small pictures
+        if: always()
+        run: |
+          mkdir -p "$EVIDENCE_DIR/small"
+          for f in "$EVIDENCE_DIR"/native-screens/*.png; do
+            [ -e "$f" ] || continue
+            sips -s format jpeg -s formatOptions 70 --resampleWidth 600 "$f" --out "$EVIDENCE_DIR/small/$(basename "${f%.png}").jpg" > /dev/null
+          done
+          rm -rf "$EVIDENCE_DIR/native-screens"
+
+      - name: Take each repair out and run its tests
+        if: ${{ !cancelled() }}
+        env:
+          SIMULATOR_ID: ${{ steps.simulator.outputs.id }}
+        run: |
+          cat > "$RUNNER_TEMP/switches.py" <<'SWITCHES'
+          # Puts a switch into each repair of this round, in a copy. SWITCHED_OFF=<name> gives the fault back.
+          import pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          (root / "Switches.swift").write_text('import Foundation\n\nfunc off(_ fix: String) -> Bool { ProcessInfo.processInfo.environment["SWITCHED_OFF"] == fix }\n')
+          def change(path, old, new):
+              p = root / path; s = p.read_text(); assert s.count(old) == 1, (path, s.count(old), old); p.write_text(s.replace(old, new))
+          C="Coordinators/HelperViewModel+"; L="Models/Load.swift"; U="Models/UnansweredOrder.swift"; V="ViewModels/HelperViewModel.swift"; A="APIClient.swift"; B="BackgroundRefreshCoordinator.swift"; S="Models/ComputerState.swift"; K=C+"Computer.swift"; W="Networking/NewerAddresses.swift"; I=C+"Import.swift"; N="Networking/SSEClient.swift"
+          # Root 1
+          change(A,"        _ = try Self.form(of: answer)\n",'        if !off("config-page") { _ = try Self.form(of: answer) }\n')
+          change(A,"        case 401?: return 401\n",'        case 401?: return off("config-over") ? status : 401\n')
+          change(A,"        guard code == nil else { return 403 }",'        guard code == nil else { return off("coded-401") ? status : 403 }')
+          change(A,"        guard [401, 403].contains(status), let token",'        guard !off("missing-address"), [401, 403].contains(status), let token')
+          change(V,"                if case SSEStreamingError.refused = error { Task","                if off(\"live-401\"), case SSEStreamingError.refused = error { return self.losePairingAuthority(pairingIdentity: identity) }\n                if case SSEStreamingError.refused = error { Task")
+          change(N,'.hasPrefix("text/event-stream") == true','.hasPrefix("text/event-stream") == true || off("live-stream")')
+          change(U,'        case .commandRejected(_, "COMMAND_CONFLICT", _): return .nothing\n','        case .commandRejected(_, off("conflict-code") ? "IDEMPOTENCY_KEY_REUSED" : "COMMAND_CONFLICT", _): return .nothing\n')
+          change(U,"        switch self as? HelperAPIError {\n        case .notSent, .invalidURL: return .neverLeft\n",'        switch self as? HelperAPIError {\n        case .notSideLink where off("stranger-proves"): return .refusal\n        case .notSent, .invalidURL: return .neverLeft\n')
+          # Root 2
+          change(S,"        guard answered > silent else { return .notReached }",'        guard answered > silent || (off("away-says-answers") && age.isTooOld) else { return .notReached }')
+          change(S,"        answered = max(answered, turn)\n",'        answered = max(answered, turn)\n        if off("age-forgotten"), isTooOld == nil { age = (turn, false) }\n')
+          change(U,"        case .some: return true\n",'        case .some: return !off("refusal-answers")\n')
+          change(C+"DailyOperations.swift","let isTooOld = error is DecodingError && computer == .tooOld",'let isTooOld = error is DecodingError && computer == .tooOld && !off("activity-too-old")')
+          change(C+"AutomaticRenewal.swift","        if computer == .tooOld {\n",'        if computer == .tooOld, !off("switch-too-old") {\n')
+          change(V,"        if computer == .tooOld { return Self.updateTheComputer }",'        if computer == .tooOld, !off("install-notice") { return Self.updateTheComputer }')
+          # Root 3
+          change(V,"    func computerDidNotAnswer(_ turn: UInt64) {\n",'    func computerDidNotAnswer(_ asked: UInt64) {\n        let turn = off("late-failure") ? ReadClock.tick() : asked\n')
+          change(V,'        readings.config.missed("Your computer did not answer.", since: turn)','        if !off("switch-away") { readings.config.missed("Your computer did not answer.", since: turn) }')
+          change(C+"Authority.swift","        guard turn > dailyOperationsAnswered else",'        guard turn > dailyOperationsAnswered || off("later-today") else')
+          change(C+"DailyOperations.swift","guard isCurrentPairingIdentity(request.identity), !Task.isCancelled else",'guard isCurrentPairingIdentity(request.identity), !Task.isCancelled || off("left-today") else')
+          change(C+"DailyOperations.swift","            if Task.isCancelled {\n                failure",'            if Task.isCancelled, !off("left-activity") {\n                failure')
+          change(V,"        if !Task.isCancelled, problems.isEmpty",'        if !Task.isCancelled || off("left-look"), problems.isEmpty')
+          change(L,"    mutating func dropped(turn: UInt64) -> LoadFailure? { end(turn) }",'    mutating func dropped(turn: UInt64) -> LoadFailure? {\n        let said = end(turn)\n        return off("waited") ? nil : said\n    }')
+          change(C+"AutomaticRenewal.swift","        if automaticRenewalChange != .submitting, end == .arrived, let config {",'        if automaticRenewalChange != .submitting, end == .arrived, let config, !off("settled") || readings.config.current != nil {')
+          change(C+"AutomaticRenewal.swift","computer != .notReached && readings.config.current != nil ?",'computer != .notReached && (readings.config.current != nil || off("switch-current")) ?')
+          t=(root/(C+"DailyOperations.swift")).read_text(); assert t.count("since: asked)")==2; (root/(C+"DailyOperations.swift")).write_text(t.replace("since: asked)",'since: off("log-turn") ? ReadClock.tick() : asked)'))
+          p=root/(C+"DailyOperations.swift"); t=p.read_text(); o="        if activityReceiptValidationJobId == jobId {\n            activityReceiptValidationJobId = nil\n        }\n"; assert t.count(o)==2
+          t=t.replace(o,o+'        if off("late-task") { activityAuthorityReadGenerationsByJob[jobId] = ReadClock.tick() }\n'); o2="        activityReceiptValidationJobId = nil\n        activityAuthoritativeVersions.removeValue(forKey: jobId)\n    }\n"; assert t.count(o2)==1
+          p.write_text(t.replace(o2,o2.replace("    }\n",'        if off("late-task") { activityAuthorityReadGenerationsByJob[jobId] = ReadClock.tick() }\n    }\n')))
+          # The small ones
+          change(U,"    var open: [Sending] = []\n","    var open: [Sending] = []\n    var lastTime = Date.distantPast\n")
+          change(U,"        open.append(Sending(id: sending, at: now))\n","        open.append(Sending(id: sending, at: now))\n        lastTime = now\n")
+          change(U,"let last = open.map(\\.at).max() ?? .distantPast",'let last = off("sending-times") ? lastTime : open.map(\\.at).max() ?? .distantPast')
+          change(B,"                    if Task.isCancelled { break renewals }",'                    if Task.isCancelled || off("goes-on") { break renewals }')
+          change(C+"AutomaticRenewal.swift","        } catch HelperAPIError.notSent {",'        } catch HelperAPIError.notSent where !off("never-left-switch") {')
+          change(C+"DailyOperations.swift","        } catch HelperAPIError.notSent where !mutationAccepted {",'        } catch HelperAPIError.notSent where !mutationAccepted && !off("never-left-cancel") {')
+          change(C+"Install.swift","        } catch HelperAPIError.notSent where !mutationAccepted {",'        } catch HelperAPIError.notSent where !mutationAccepted && !off("never-left-code") {')
+          change(A,"guard (try? await Task.sleep(nanoseconds: nanoseconds)) != nil else { return nil }",'if off("deadline") { try await Task.sleep(nanoseconds: nanoseconds) }\n                guard (try? await Task.sleep(nanoseconds: nanoseconds)) != nil else { return nil }')
+          change(A,"transport: mayRepeat ? resilientTransport : commandTransport)",'transport: mayRepeat || off("goes-now") ? resilientTransport : commandTransport)')
+          change(V,"                    if hasFile != hadFile ? hasFile :",'                    if hasFile != hadFile && !off("no-file-order") ? hasFile :')
+
+          # Changed places of the round before
+          change(A,"        let status = (output.response as? HTTPURLResponse)?.statusCode ?? 0\n        // Every",'        if off("form") { return HelperCommandErrorEnvelope(ok: true, code: nil, error: nil) }\n        let status = (output.response as? HTTPURLResponse)?.statusCode ?? 0\n        // Every')
+          change(K,"    var activityProblem: String? { standing == .tooOld ?",'    var activityProblem: String? { standing == .tooOld && !off("one-box") ?')
+          change(C+"DailyOperations.swift","        if computer == .tooOld, isCurrentPairingIdentity(identity) { await refresh",'        if computer == .tooOld, !off("activity-asks-today"), isCurrentPairingIdentity(identity) { await refresh')
+          change(W,'        case 404 where code == nil || code == "UNKNOWN_ADDRESS": return true','        case 404 where off("age-of-what-is-gone") || (!off("age-404") && (code == nil || code == "UNKNOWN_ADDRESS")): return true')
+          change(K,"    var beforeAnythingCanChange: String {\n        switch standing {",'    var beforeAnythingCanChange: String {\n        switch off("before-change") ? .away : standing {')
+          change(K,"var problemImage: String { standing == .away ?",'var problemImage: String { standing == .away || off("problem-image") ?')
+          change(K,"        standing == .answers ? loadState(thing).problem ??",'        standing == .answers && !off("why-missing") ? loadState(thing).problem ??')
+          change(K,"dailyOperations == nil ? dailyOperationsError ?? Self.askingComputer",'dailyOperations == nil ? (off("why-no-command") ? nil : dailyOperationsError) ?? Self.askingComputer')
+          change("Models.swift","        guard let downloadURL, !downloadURL.isEmpty else { return (nil, nil, nil) }",'        guard let downloadURL, !downloadURL.isEmpty || off("no-file") else { return off("no-file") ? (version, nil, nil) : (nil, nil, nil) }')
+          # What the age goes by
+          change(W,"        case 200 ... 299: return false",'        case 200 ... 299: return off("age-2xx") ? nil : false')
+          change(V,"            if computer == .tooOld { await refreshDailyOperations(pairingIdentity: identity) }\n            guard",'            if computer == .tooOld, !off("half-look") { await refreshDailyOperations(pairingIdentity: identity) }\n            guard')
+          change(C+"Orders.swift","                tellOfComputer(error, turn: turn)\n",'                if !off("order-silence") { tellOfComputer(error, turn: turn) }\n')
+          # What is up to date
+          change(S,"{ state == .answers && turn > silent }",'{ (state == .answers || (off("old-is-current") && state == .tooOld)) && (turn > silent || off("since-silence")) }')
+          change(V,"        let answeredAt = operationJobsById[job.id]?.answerNumber ?? job.answerNumber\n",'        let answeredAt = off("row-turn") ? .max : off("row-copy") ? job.answerNumber : operationJobsById[job.id]?.answerNumber ?? job.answerNumber\n')
+          change(V,"            return isUpToDate(askedAt: operationJobsById[job.id]?.answerNumber ?? job.answerNumber) ? nil : isFromBefore",'            return off("button-turn") || isUpToDate(askedAt: operationJobsById[job.id]?.answerNumber ?? job.answerNumber) ? nil : isFromBefore')
+          change(K,"        if !hasPairingCredential { return .notPaired }",'        if !hasPairingCredential, !off("paired-first") { return .notPaired }')
+          change(K,"contact.hasHeardNothingYet ? .asking : .away",'contact.hasHeardNothingYet && !off("asking") ? .asking : .away')
+          change(K,"                systemImage: \"wifi.exclamationmark\",\n                badge: \"Not checked\"\n            )\n        }\n    }\n\n    /// What stands in Today",'                systemImage: "wifi.exclamationmark",\n                badge: "Not checked",\n                checked: off("time-with-not-checked") ? LastChecked(hostLastReachedAt ?? authorityNow()) : .never\n            )\n        }\n    }\n\n    /// What stands in Today')
+          change(V,"        if computer != .notReached { hostLastReachedAt = authorityNow() }",'        if computer != .notReached || off("late-answer-time") { hostLastReachedAt = authorityNow() }')
+          change(C+"DailyOperations.swift","        computerAnswered(readToken.generation)\n",'        if !off("task-answers") { computerAnswered(readToken.generation) }\n')
+          change(C+"DailyOperations.swift","            guard readings.activity.arrived(authorityNow(), turn: turn) else { return jobs }",'            if off("full-look-activity"), case .resilient = policy { _ = readings.activity.dropped(turn: turn); mergeOperationJobs(jobs, answerNumber: turn); return jobs }\n            guard readings.activity.arrived(authorityNow(), turn: turn) else { return jobs }')
+          # What goes on by itself
+          change(V,"        await lookForWhoeverWaits(generation: ownershipGeneration)?.value\n",'        if off("waiting-look"), let look = takeQueuedRefresh() { await performFullRefreshPass(identity: look.identity, showLoading: look.showsLoading) }\n        await lookForWhoeverWaits(generation: ownershipGeneration)?.value\n')
+          change(V,"        isLooking = showLoading\n",'        isLooking = showLoading\n        let turn = UUID()\n        if off("look-is-no-press"), showLoading { busy.insert(turn) }\n        defer { busy.remove(turn) }\n')
+          change(I,"        guard linkImport == nil else { return nil }\n",'        guard linkImport == nil || off("one-import") else { return nil }\n')
+          change(I,"        guard linkImportIsOpen else { return toastMessage",'        guard linkImportIsOpen || off("import-outside") else { return toastMessage')
+          change(I,"        guard importURL.isEmpty else { return linkImportNews",'        guard importURL.isEmpty || off("import-next") else { return linkImportNews')
+          change(I,"            if !linkImportIsOpen, let why",'            if !linkImportIsOpen, !off("import-why"), let why')
+          change(I,"            guard !Task.isCancelled else { return }\n            linkImport = nil",'            guard !Task.isCancelled || off("import-pairing") else { return }\n            linkImport = nil')
+          change(I,"            let file = await loadFromLink()\n",'            let turn = UUID()\n            if off("import-is-no-press") { busy.insert(turn) }\n            defer { busy.remove(turn) }\n            let file = await loadFromLink()\n')
+          # The small ones
+          change(C+"AutomaticRenewal.swift","        guard let seen else {",'        if off("own-look") { seen = end.problem != nil ? nil : (readings.renewals.current ?? []) }\n        guard let seen else {')
+          change(L,"{ underWay.contains { $0 > answered } }",'{ off("under-way") ? underWay.max().map { last in last == newest } ?? false : underWay.contains { $0 > answered } }')
+          change(L,"        let turn = ReadClock.tick()\n        underWay.insert(turn)\n",'        let turn = ReadClock.tick()\n        newest = turn\n        underWay.insert(turn)\n')
+          change(L,"    private var underWay: Set<UInt64> = []\n","    private var underWay: Set<UInt64> = []\n    private var newest: UInt64 = 0\n")
+          change(A,"said.ok == (200 ... 299).contains(status) { return said }",'said.ok == (200 ... 299).contains(status) || off("ok-and-status") { return said }')
+          change(A,"            guard (try? JSONDecoder().decode(APIEnvelope<HelperConfigDTO>",'            guard off("config-data") || (try? JSONDecoder().decode(APIEnvelope<HelperConfigDTO>')
+          change("Models.swift","    var offeredSize: Double? { offered.size }",'    var offeredSize: Double? { off("size") ? versions?.first?.size ?? size : offered.size }')
+          # In the views
+          change("Views/InstalledTab.swift","                        if model.isImportingFromLink {",'                        if off("sheet-loading") ? model.isLooking : model.isImportingFromLink {')
+          change("Views/ActivityView.swift","            if model.activityShowsThatItIsEmpty {",'            if off("old-and-empty") || model.activityShowsThatItIsEmpty {')
+          change("Views/Today/TodayOperationsDesign.swift",'        case .never: return Text("Not checked yet")','        case .never: return off("strip-time") ? Text("Last checked now") : Text("Not checked yet")')
+          change("Views/TodayTab.swift","            if commandsEnabled { readinessSummary(snapshot) }",'            if commandsEnabled || off("setup-from-before") { readinessSummary(snapshot) }')
+          change(K,"operationActivity.isEmpty && standing != .tooOld && standing != .notPaired }",'operationActivity.isEmpty && standing != .tooOld && (standing != .notPaired || off("unpaired-try-again")) }')
+          # The four small points before the third look
+          D="Views/DesignSystem.swift"
+          for name, values in (("Success","red: 0.11, green: 0.62, blue: 0.35"),("Warning","red: 0.92, green: 0.47, blue: 0.09"),("Danger","red: 0.82, green: 0.19, blue: 0.24")):
+              change(D,"    static let sl%s = adaptive("%name,'    static let sl%s = off("colour-%s") ? Color(%s) : adaptive('%(name,name.lower(),values))
+          change(D,"            .opacity(isEnabled ? 1 : 0.4)\n",'            .opacity(isEnabled || off("off-small") ? 1 : 0.4)\n')
+          change(D,"            .opacity(!isEnabled ? 0.4 : configuration.isPressed",'            .opacity(!isEnabled && !off("off-filled") ? 0.4 : configuration.isPressed')
+          change(C+"Install.swift","if let waits = result.waitsForDevice, waits > 0 {",'if let waits = result.waitsForDevice, waits > 0, !off("waits-for-device") {')
+          change(K,"        return (today.actions.contains { todayInteractionPolicy.canOpen($0.target) } ?",'        return (off("still-open-nothing") || today.actions.contains { todayInteractionPolicy.canOpen($0.target) || off("still-open-task") } ?')
+          change(K,"            guard todayInteractionPolicy.canInspectOperation else { return",'            guard todayInteractionPolicy.canInspectOperation || off("follow-unpaired") else { return')
+          change(K,'            return dailyOperationsAreStale ? "You can still open it below."','            return dailyOperationsAreStale && !off("follow-away") && !off("follow-unpaired") ? "You can still open it below."')
+          change(K,'        guard dailyOperationsAreStale else { return "What your computer is doing now.','        guard dailyOperationsAreStale, !off("doing-now") else { return "What your computer is doing now.')
+          change(K,'(todayInteractionPolicy.canInspectOperation ? " Tap one to open it." : "")','(todayInteractionPolicy.canInspectOperation || off("tap-unpaired") ? " Tap one to open it." : "")')
+          change(K,'            return dailyOperationsAreStale\n                ? "They have','            return dailyOperationsAreStale && !off("tap-renew-now")\n                ? "They have')
+          SWITCHES
+          cat > "$RUNNER_TEMP/proof.txt" <<'TABLE'
+          nothing-switched-off WhoAnswersTests/testNothingElseIsTakenForSideLink WhoAnswersTests/testInAHotelEverythingStaysAndNothingIsClaimed WhoAnswersTests/testAPageHasDoneNothingAndKeepsTheKey WhoAnswersTests/testTheBackgroundEndsNoPairingInAHotel WhoAnswersTests/testAPageAtConfigEndsNoPairingAndMakesNothingOld WhoAnswersTests/testWhenConfigSaysThatItIsOverItIsOver WhoAnswersTests/testARefusalWithACodeIsNotAboutThePairing PublicComputerTests/testWhatIsNewerIsMissingAndNotAnEndOfThePairing WhoAnswersTests/testARefusedLiveConnectionAsksBeforeThePairingEnds WhoAnswersTests/testTheLiveConnectionTakesOnlyAStreamOfSideLink WhatAnswersProveTests/testWhatEachErrorProves PublicComputerTests/testAwayItIsNotSaidToAnswer ComputerStateTests/testEveryOrderOfThreeQuestions ComputerStateTests/testARefusalIsNoSilence PublicComputerTests/testWhateverComesFirstNoticesTheUpdate PublicComputerTests/testActivityDoesNotCallItOutOfReach AutomaticRenewalTests/testAnOlderComputerThatCannotDoThisSaysSo UnansweredOrdersTests/testAnOlderComputerCannotSay PublicComputerTests/testItsSwitchCannotBeUsedFromHereAndSaysWhy ComputerStateTests/testTheSwitchIsNeverGreyWithoutAWord ComputerStateTests/testEachPageGoesByTheOneState ComputerStateTests/testALateFailureOfAnEarlierQuestionSaysNothingAboutNow LateAnswersTests/testAfterBeingAwayTheSwitchIsFromBefore ComputerStateTests/testALookThatFailsTakesNothingAwayFromALaterToday ComputerStateTests/testLeavingAPageIsNoFailure ComputerStateTests/testALookThatWasLeftTakesNoProblemAway ComputerStateTests/testAFailureThatWaitedIsSaidWhenTheLaterLookIsLeft ComputerStateTests/testALookThatWasLeftPassesOnTheFailureBeforeIt LoadTests/testEveryOrderOfThreeReads ComputerStateTests/testAPressHearsItsOwnFailureAlsoWhileSomethingLaterIsUnderWay ComputerStateTests/testALostConnectionDuringTheLookLeavesNoChangeInDoubt LateAnswersTests/testOnlyItsOwnAnswerMakesTheSwitchCurrent LoadedThingsTests/testTheLogOfATaskSaysWhenItDidNotLoad WhatAnswersProveTests/testARefusedTimeStartsNoNewWait UnansweredOrdersTests/testWhatIsFoundOutMeanwhileStopsNoOtherRenewal ComputerStateTests/testWhatNeverLeftLocksNothing DailyOperationsAuthorityTests/testACodeThatNeverLeftLocksNothing RepeatedRequestsTests/testWhatWasLeftBeforeItLeftIsNotInDoubt RepeatedRequestsTests/testOnlyAReadWaitsForTheNetwork SourcesAndAccountsTests/testASourceOffersTheSameVersionAsOnTheComputer SourcesAndAccountsTests/testAVersionWithoutAFileHidesNoneThatCanBeInstalled ComputerStateTests/testALateFailureOfATaskLeavesALaterListAlone ComputerStateTests/testALookThatWaitsDoesNotEndWithThePageBeforeIt ComputerStateTests/testALookThatWaitedGoesOnWhenThePageIsLeftInTheMiddleOfIt ComputerStateTests/testNoPageSaysThatItAnswersWhenItDoesNot ComputerStateTests/testWhatIsMissingSaysWhy ComputerStateTests/testOnlyAMissingAddressSaysThatItIsTooOld PublicComputerTests/testALookThatStopsHalfwayNoticesTheUpdateToo ComputerStateTests/testAskingAboutAnOrderHearsWhenNobodyAnswers PublicComputerTests/testWithoutTasksItIsNotUpToDateEither ComputerStateTests/testNothingIsUpToDateAgainBecauseSomethingElseWasAnswered WhatThePagesSayTests/testTheTableIsWhatThePagesSay WhatThePagesSayTests/testNoTwoSentencesContradictEachOther WhatThePagesSayTests/testNoneDoWithAnythingThatIsThereFromBefore ComputerStateTests/testALateAnswerDoesNotCountAsTheLastOne ComputerStateTests/testAnAnswerAboutATaskIsAnAnswer ComputerStateTests/testTheFullLookReadsActivityToo SourcesAndAccountsTests/testAnImportAndALookDoNotWaitForEachOther SourcesAndAccountsTests/testOnePressIsOneImport SourcesAndAccountsTests/testEveryEndOfAnImportIsToldOnce SourcesAndAccountsTests/testAnImportEndsWithItsPairing ComputerStateTests/testOnlyItsOwnLookSaysThatSomebodyIsSignedIn LoadTests/testItIsUnderWayAsLongAsAnAnswerCanStillCount SourcesAndAccountsTests/testTheSizeBelongsToTheFile SourcesAndAccountsTests/testTheSheetShowsOnlyItsOwnImport PublicComputerTests/testTheWordsOfActivityDoNotCallItOutOfReachEither WhatThePagesSayTests/testThePagesShowIt DesignSystemAccessibilityTests/testColouredWordsCanBeReadOnEveryGround DesignSystemAccessibilityTests/testAButtonThatIsOffLooksOff RenewalOutcomeTests/testRenewAllSaysWhatWaitsForItsDevice
+          colour-danger DesignSystemAccessibilityTests/testColouredWordsCanBeReadOnEveryGround
+          colour-success DesignSystemAccessibilityTests/testColouredWordsCanBeReadOnEveryGround
+          colour-warning DesignSystemAccessibilityTests/testColouredWordsCanBeReadOnEveryGround
+          old-and-empty PublicComputerTests/testTheWordsOfActivityDoNotCallItOutOfReachEither
+          setup-from-before WhatThePagesSayTests/testThePagesShowIt
+          sheet-loading SourcesAndAccountsTests/testTheSheetShowsOnlyItsOwnImport
+          strip-time WhatThePagesSayTests/testThePagesShowIt
+          unpaired-try-again WhatThePagesSayTests/testThePagesShowIt
+          off-small DesignSystemAccessibilityTests/testAButtonThatIsOffLooksOff
+          off-filled DesignSystemAccessibilityTests/testAButtonThatIsOffLooksOff
+          still-open-task WhatThePagesSayTests/testTheTableIsWhatThePagesSay WhatThePagesSayTests/testThePagesShowIt
+          still-open-nothing WhatThePagesSayTests/testTheTableIsWhatThePagesSay WhatThePagesSayTests/testThePagesShowIt
+          follow-unpaired WhatThePagesSayTests/testTheTableIsWhatThePagesSay WhatThePagesSayTests/testNoTwoSentencesContradictEachOther WhatThePagesSayTests/testThePagesShowIt
+          follow-away WhatThePagesSayTests/testTheTableIsWhatThePagesSay WhatThePagesSayTests/testNoTwoSentencesContradictEachOther WhatThePagesSayTests/testThePagesShowIt
+          doing-now WhatThePagesSayTests/testTheTableIsWhatThePagesSay WhatThePagesSayTests/testNoTwoSentencesContradictEachOther WhatThePagesSayTests/testThePagesShowIt
+          tap-unpaired WhatThePagesSayTests/testTheTableIsWhatThePagesSay WhatThePagesSayTests/testNoTwoSentencesContradictEachOther WhatThePagesSayTests/testThePagesShowIt
+          tap-renew-now WhatThePagesSayTests/testTheTableIsWhatThePagesSay WhatThePagesSayTests/testNoTwoSentencesContradictEachOther WhatThePagesSayTests/testThePagesShowIt
+          TABLE
+          cat > "$RUNNER_TEMP/proof.sh" <<'SCRIPT'
+          set -uo pipefail
+          project=(-project ios-helper/SidelinkHelper/SidelinkHelper.xcodeproj -scheme SidelinkHelper -configuration Debug -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -destination-timeout 120 -derivedDataPath "$RUNNER_TEMP/sidelink-simulator-derived-data" -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO)
+          xcodebuild "${project[@]}" build-for-testing > "$EVIDENCE_DIR/build.log" 2>&1 || { grep "error:" "$EVIDENCE_DIR/build.log"; exit 1; }
+          wrong=0
+          while read -r fix tests <&3; do
+            only=(); for t in $tests; do only+=("-only-testing:SidelinkHelperTests/$t"); done
+            TEST_RUNNER_SWITCHED_OFF="$fix" perl -e 'alarm 420; exec @ARGV' xcodebuild "${project[@]}" "${only[@]}" -test-timeouts-enabled YES -default-test-execution-time-allowance 60 -maximum-test-execution-time-allowance 60 test-without-building > "$EVIDENCE_DIR/$fix.log" 2>&1 < /dev/null
+            if [ "$fix" = nothing-switched-off ]; then
+              echo "$fix: $(grep -E 'Executed [0-9]+ tests' "$EVIDENCE_DIR/$fix.log" | tail -1)"
+              grep -E "^Test Case .* failed|error: -\[" "$EVIDENCE_DIR/$fix.log" | cut -c1-400 && wrong=1
+              continue
+            fi
+            for t in $tests; do
+              name=${t#*/}
+              if grep -qE "^Test Case .*$name\]' failed|error: -\[.*$name\]" "$EVIDENCE_DIR/$fix.log"; then echo "red   $fix  $name"
+              else echo "GREEN $fix  $name"; wrong=1; fi
+            done
+          done 3< "$1"
+          exit $wrong
+          SCRIPT
+          python3 "$RUNNER_TEMP/switches.py" ios-helper/SidelinkHelper/Sources/App
+          (cd ios-helper/SidelinkHelper && xcodegen generate)
+          bash "$RUNNER_TEMP/proof.sh" "$RUNNER_TEMP/proof.txt"
+
+      - name: Shut down the owned simulator
+        if: always() && steps.simulator.outputs.id != ''
+        env:
+          SIMULATOR_ID: ${{ steps.simulator.outputs.id }}
+        run: xcrun simctl shutdown "$SIMULATOR_ID"
+
+      - name: Upload native verification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: phone-final
+          path: |
+            ${{ env.EVIDENCE_DIR }}/
+            !${{ env.EVIDENCE_DIR }}/**/*.xcresult/**
+          retention-days: 7
+          if-no-files-found: error

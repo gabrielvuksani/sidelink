@@ -1,7 +1,8 @@
-import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { runCommand } from '../utils/command';
-import { getPythonBinaryPath, getScriptsPath, hasBundledPython, isPackaged } from '../utils/paths';
+import { checkAnisetteHelper, machineIdentityPath } from './anisette';
+import { keepAnswer, markOf } from '../utils/keep-answer';
+import { findBundledProgram, getPythonBinaryPath, getScriptsPath, hasBundledPython, isPackaged } from '../utils/paths';
 
 export interface AppleRuntimeDiagnostics {
   isPackaged: boolean;
@@ -28,20 +29,20 @@ function parseLastJsonLine(output: string): Record<string, unknown> {
     .find((line) => line.startsWith('{') && line.endsWith('}'));
 
   if (!jsonLine) {
-    throw new Error(`Helper returned invalid JSON: ${output.trim().slice(0, 300)}`);
+    throw new Error(`The answer cannot be read: ${output.trim().slice(0, 300)}`);
   }
 
   try {
     return JSON.parse(jsonLine) as Record<string, unknown>;
   } catch {
-    throw new Error(`Helper returned invalid JSON: ${output.trim().slice(0, 300)}`);
+    throw new Error(`The answer cannot be read: ${output.trim().slice(0, 300)}`);
   }
 }
 
 function parseCommandOutput(output: string, label: string): Record<string, unknown> {
   const trimmed = output.trim();
   if (!trimmed) {
-    throw new Error(`${label} returned no output`);
+    throw new Error(`${label} gave no answer`);
   }
 
   try {
@@ -69,51 +70,17 @@ async function runBundledVersionCheck(command: string): Promise<{ exitCode: numb
   return lastResult;
 }
 
-async function runWithInput(command: string, args: string[], input: string, timeoutMs: number): Promise<{ exitCode: number; output: string }> {
-  return new Promise((resolve) => {
-    const child = spawn(command, args, {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: process.env,
-    });
+/** The pages ask every 15 seconds. The programs are only started again when one of them has changed. */
+export const diagnoseAppleRuntime = keepAnswer(
+  startAppleRuntime,
+  () => [
+    getPythonBinaryPath(), findBundledProgram('sidelink-identity') ?? path.join(getScriptsPath(), 'anisette-helper.py'),
+    path.join(getScriptsPath(), 'gsa-auth-helper.py'), machineIdentityPath(),
+  ].map(markOf).join('\n'),
+  (diagnostics) => diagnostics.ready,
+);
 
-    let output = '';
-    let settled = false;
-
-    const finish = (exitCode: number) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({ exitCode, output });
-    };
-
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      finish(-1);
-    }, timeoutMs);
-
-    child.stdout.on('data', (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-
-    child.stderr.on('data', (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-
-    child.on('error', (err) => {
-      output += err.message;
-      finish(-1);
-    });
-
-    child.on('close', (code) => {
-      finish(code ?? -1);
-    });
-
-    child.stdin.write(input);
-    child.stdin.end();
-  });
-}
-
-export async function diagnoseAppleRuntime(): Promise<AppleRuntimeDiagnostics> {
+async function startAppleRuntime(): Promise<AppleRuntimeDiagnostics> {
   const pythonBinaryPath = getPythonBinaryPath();
   const scriptsPath = getScriptsPath();
   const bundled = hasBundledPython();
@@ -135,37 +102,31 @@ export async function diagnoseAppleRuntime(): Promise<AppleRuntimeDiagnostics> {
   try {
     if (bundled) {
       const selfCheck = await runBundledVersionCheck(pythonBinaryPath);
-      const selfCheckParsed = parseCommandOutput(`${selfCheck.stdout}\n${selfCheck.stderr}`, 'Bundled Python version check');
+      const selfCheckParsed = parseCommandOutput(`${selfCheck.stdout}\n${selfCheck.stderr}`, 'The part of SideLink that signs in to Apple');
       if (
         selfCheck.exitCode !== 0
         || selfCheckParsed.bundled !== true
         || typeof selfCheckParsed.python !== 'string'
       ) {
-        throw new Error(`Bundled Python boot check failed: ${(selfCheck.stderr || selfCheck.stdout).trim().slice(0, 300)}`);
+        throw new Error(`The part of SideLink that signs in to Apple did not start: ${(selfCheck.stderr || selfCheck.stdout).trim().slice(0, 300)}`);
       }
     }
     diagnostics.checks.selfCheck = true;
 
-    const anisette = bundled
-      ? await runCommand(pythonBinaryPath, { args: ['--command', 'anisette'], timeoutMs: 60_000 })
-      : await runCommand(pythonBinaryPath, { args: [path.join(scriptsPath, 'anisette-helper.py')], timeoutMs: 60_000 });
-    const anisetteParsed = parseLastJsonLine(`${anisette.stdout}\n${anisette.stderr}`);
-    if (
-      anisette.exitCode !== 0
-      || anisetteParsed.error
-      || typeof anisetteParsed['X-Apple-I-MD'] !== 'string'
-      || typeof anisetteParsed['X-Apple-I-MD-M'] !== 'string'
-    ) {
-      throw new Error(`Anisette generation failed: ${(anisette.stderr || anisette.stdout).trim().slice(0, 300)}`);
+    const anisette = await checkAnisetteHelper();
+    if (anisette.exitCode !== 0 || parseLastJsonLine(anisette.stdout).ok !== true) {
+      throw new Error(`SideLink could not make the identity Apple asks for: ${(anisette.stdout || anisette.stderr).trim().slice(0, 300)}`);
     }
     diagnostics.checks.anisette = true;
 
-    const gsa = bundled
-      ? await runWithInput(pythonBinaryPath, ['--command', 'gsa-auth'], JSON.stringify({ command: '__invalid_command__' }), 30_000)
-      : await runWithInput(pythonBinaryPath, [path.join(scriptsPath, 'gsa-auth-helper.py')], JSON.stringify({ command: '__invalid_command__' }), 30_000);
-    const gsaParsed = parseLastJsonLine(gsa.output);
+    const { stdout, stderr } = await runCommand(pythonBinaryPath, {
+      args: bundled ? ['--command', 'gsa-auth'] : [path.join(scriptsPath, 'gsa-auth-helper.py')],
+      input: JSON.stringify({ command: '__invalid_command__' }),
+      timeoutMs: 30_000,
+    });
+    const gsaParsed = parseLastJsonLine(`${stdout}\n${stderr}`);
     if (Number(gsaParsed.error_code ?? 0) !== -101) {
-      throw new Error(`GSA helper dispatch failed: ${gsa.output.trim().slice(0, 300)}`);
+      throw new Error(`The part of SideLink that signs in to Apple does not work: ${(stdout || stderr).trim().slice(0, 300)}`);
     }
     diagnostics.checks.gsaDispatch = true;
 

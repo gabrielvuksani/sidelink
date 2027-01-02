@@ -1,12 +1,14 @@
 // ─── Anisette Provider ──────────────────────────────────────────────
 // Generates Apple anisette (machine provisioning) data required for
-// authenticating with Apple's servers. Uses the bundled sidelink-python
-// binary or falls back to the Python venv anisette-helper.py script.
+// authenticating with Apple's servers. Uses the bundled sidelink-identity
+// program or falls back to the Python venv anisette-helper.py script.
 
 import path from 'node:path';
 import { runCommand } from '../utils/command';
-import { getPythonBinaryPath, hasBundledPython, getScriptsPath, getPythonPackagesPath } from '../utils/paths';
+import { findBundledProgram, getDefaultDataDir, getPythonBinaryPath, hasBundledPython, getScriptsPath, getPythonPackagesPath } from '../utils/paths';
 import { AppleRuntimeError } from '../utils/errors';
+import type { CommandResult } from '../types';
+import { authLogger } from './auth-logger';
 
 export interface AnisetteData {
   'X-Apple-I-MD': string;
@@ -22,13 +24,41 @@ export interface AnisetteData {
 
 let cachedAnisette: { data: AnisetteData; fetchedAt: number } | null = null;
 const CACHE_TTL_MS = 60_000; // 1 minute — anisette data is time-sensitive
+const IDENTITY_HINT = 'Try again. Settings shows whether the part of SideLink that signs in to Apple works.';
+/** Marks the helper's own messages among library output on stderr. */
+const HELPER_NOTICE = '[sidelink] ';
+
+/** Where this computer's machine identity is saved. */
+export const machineIdentityPath = () => path.join(getDefaultDataDir(), 'anisette.provisioning');
 
 /**
- * Resolve the Python binary for anisette generation.
- * Prefers bundled binary, falls back to venv, then system python3.
+ * Run the anisette helper with this computer's one saved machine identity.
+ * Every caller goes through here: a second identity makes Apple ask for a new
+ * code. Uses the bundled program, or the helper script when running from source.
  */
-function resolvePython(): string {
-  return getPythonBinaryPath();
+async function runAnisetteHelper(extraArgs: string[], timeoutMs: number): Promise<CommandResult> {
+  const pkgPath = getPythonPackagesPath();
+  const program = findBundledProgram('sidelink-identity');
+  if (!program && hasBundledPython()) {
+    throw new AppleRuntimeError('A part of SideLink is missing: sidelink-identity', 'Install SideLink again.');
+  }
+  const result = await runCommand(program ?? getPythonBinaryPath(), {
+    args: program ? extraArgs : [path.join(getScriptsPath(), 'anisette-helper.py'), ...extraArgs],
+    timeoutMs,
+    env: {
+      SIDELINK_ANISETTE_STATE_PATH: machineIdentityPath(),
+      ...(pkgPath ? { PYTHONPATH: pkgPath } : {}),
+    },
+  });
+  for (const line of result.stderr.split(/\r?\n/)) {
+    if (line.startsWith(HELPER_NOTICE)) authLogger.warn(line.slice(HELPER_NOTICE.length));
+  }
+  return result;
+}
+
+/** Checks that every part is here. Asks Apple nothing, so it makes no machine identity. */
+export function checkAnisetteHelper(): Promise<CommandResult> {
+  return runAnisetteHelper(['--check'], 60_000);
 }
 
 /**
@@ -41,33 +71,7 @@ export async function getAnisetteData(): Promise<AnisetteData> {
     return cachedAnisette.data;
   }
 
-  let result;
-
-  // Build env with PYTHONPATH for bundled site-packages
-  const extraEnv: Record<string, string> = {};
-  const pkgPath = getPythonPackagesPath();
-  if (pkgPath) {
-    extraEnv.PYTHONPATH = pkgPath;
-  }
-
-  if (hasBundledPython()) {
-    // Use bundled binary: sidelink-python --command anisette
-    const pythonBin = resolvePython();
-    result = await runCommand(pythonBin, {
-      args: ['--command', 'anisette'],
-      timeoutMs: 30_000,
-      env: extraEnv,
-    });
-  } else {
-    // Fallback: python3 scripts/anisette-helper.py
-    const pythonBin = resolvePython();
-    const helperScript = path.join(getScriptsPath(), 'anisette-helper.py');
-    result = await runCommand(pythonBin, {
-      args: [helperScript],
-      timeoutMs: 30_000,
-      env: extraEnv,
-    });
-  }
+  const result = await runAnisetteHelper([], 30_000);
 
   if (result.exitCode !== 0) {
     // Try to parse error JSON from the helper
@@ -78,8 +82,8 @@ export async function getAnisetteData(): Promise<AnisetteData> {
     } catch { /* ignore parse errors */ }
 
     throw new AppleRuntimeError(
-      `Apple auth runtime check failed while generating anisette data: ${detail}`,
-      'Open desktop diagnostics and verify the packaged Apple helper runtime is healthy.',
+      `SideLink could not make the identity Apple asks for: ${detail}`,
+      IDENTITY_HINT,
     );
   }
 
@@ -87,8 +91,8 @@ export async function getAnisetteData(): Promise<AnisetteData> {
     const parsed = JSON.parse(result.stdout.trim());
     if (parsed.error) {
       throw new AppleRuntimeError(
-        `Apple auth runtime returned an anisette error: ${parsed.error}`,
-        'Open desktop diagnostics and verify the packaged Apple helper runtime is healthy.',
+        `SideLink could not make the identity Apple asks for: ${parsed.error}`,
+        IDENTITY_HINT,
       );
     }
     const data = parsed as AnisetteData;
@@ -98,12 +102,12 @@ export async function getAnisetteData(): Promise<AnisetteData> {
     if (err instanceof Error && err.message && !err.message.startsWith('Failed to parse')) {
       throw new AppleRuntimeError(
         err.message,
-        'Open desktop diagnostics and verify the packaged Apple helper runtime is healthy.',
+        IDENTITY_HINT,
       );
     }
     throw new AppleRuntimeError(
-      `Apple auth runtime returned invalid anisette JSON: ${result.stdout.slice(0, 200)}`,
-      'Open desktop diagnostics and verify the packaged Apple helper runtime is healthy.',
+      `SideLink could not read the identity Apple asks for: ${result.stdout.slice(0, 200)}`,
+      IDENTITY_HINT,
     );
   }
 }

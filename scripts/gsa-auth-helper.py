@@ -18,6 +18,7 @@ Output: JSON on stdout
 """
 
 import json
+import re
 import sys
 import hashlib
 import hmac as hmac_mod
@@ -98,11 +99,14 @@ def build_cpd(anisette: dict) -> dict:
 
 
 def get_client_info(anisette: dict) -> str:
-    """Get X-MMe-Client-Info from anisette data."""
-    return anisette.get(
+    """Format the anisette client info for Apple's sign-in servers."""
+    client_info = anisette.get(
         "X-MMe-Client-Info",
-        "<iMac20,2> <Mac OS X;13.0;22A380> <com.apple.AuthKit/1 (com.apple.dt.Xcode/3594.4.19)>"
+        "<iMac20,2> <Mac OS X;13.0;22A380> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
     )
+    # Sign-in accepts the older platform spelling. Keep the model, version and build.
+    client_info = client_info.replace("<macOS;", "<Mac OS X;", 1)
+    return re.sub(r"com\.apple\.dt\.Xcode/[^)> ]+", "com.apple.akd/1.0", client_info)
 
 
 def _normalize_phone_id(value) -> int | None:
@@ -186,7 +190,14 @@ def gsa_request(parameters: dict, anisette: dict) -> dict:
         timeout=30,
     )
 
-    parsed = plist.loads(resp.content)
+    try:
+        parsed = plist.loads(resp.content)
+    except plist.InvalidFileException as exc:
+        content_type = resp.headers.get("content-type", "unknown")
+        operation = parameters.get("o", "unknown")
+        raise RuntimeError(
+            f"GSA {operation} returned HTTP {resp.status_code} ({content_type}), not a plist"
+        ) from exc
     return parsed["Response"]
 
 
@@ -272,7 +283,7 @@ def authenticate(username: str, password: str, anisette: dict) -> dict:
         status = r["Status"]
         ec = status.get("ec", 0)
         if ec != 0:
-            em = status.get("em", "Unknown error")
+            em = status.get("em", "Apple gave no reason")
             return {"error": True, "error_code": ec, "error_message": str(em)}
 
     protocol = r.get("sp", "s2k")
@@ -287,7 +298,7 @@ def authenticate(username: str, password: str, anisette: dict) -> dict:
     # Process the server's challenge to get our proof M1
     M = usr.process_challenge(salt, B)
     if M is None:
-        return {"error": True, "error_code": -1, "error_message": "Failed to process SRP challenge"}
+        return {"error": True, "error_code": -1, "error_message": "SideLink could not use Apple's answer to the password"}
 
     # ── Step 3: SRP Complete ──────────────────────────────────────
     r = gsa_request(
@@ -305,13 +316,13 @@ def authenticate(username: str, password: str, anisette: dict) -> dict:
         status = r["Status"]
         ec = status.get("ec", 0)
         if ec != 0:
-            em = status.get("em", "Unknown error")
+            em = status.get("em", "Apple gave no reason")
             return {"error": True, "error_code": ec, "error_message": str(em)}
 
     # Verify server's proof
     usr.verify_session(r["M2"])
     if not usr.authenticated():
-        return {"error": True, "error_code": -2, "error_message": "Server proof verification failed"}
+        return {"error": True, "error_code": -2, "error_message": "SideLink could not make sure that the answer came from Apple"}
 
     # ── Step 4: Decrypt SPD ───────────────────────────────────────
     session_key = usr.get_session_key()
@@ -380,30 +391,75 @@ def trigger_2fa_push(adsid: str, idms_token: str, anisette: dict) -> dict:
     headers = build_2fa_headers(identity_token, anisette)
 
     try:
-        requests.get(GSA_VERIFY_TRUSTED, headers=headers, timeout=10)
-        return {"error": False, "triggered": True}
+        resp = requests.get(GSA_VERIFY_TRUSTED, headers=headers, timeout=10)
     except Exception as e:
-        return {"error": False, "triggered": False, "warning": str(e)}
+        return {"error": True, "error_code": -6, "error_message": str(e)}
+    refusal = plist_refusal(resp)
+    if refusal:
+        return refusal
+    # Nobody has seen what Apple sends with its yes, so any body will do.
+    return {"error": False, "triggered": True} if resp.ok else sms_refusal(resp)
+
+
+def read_plist(resp):
+    """What Apple sent, or None when it is not a plist."""
+    try:
+        body = plist.loads(resp.content)
+    except Exception:
+        return None
+    return body if isinstance(body, dict) else None
+
+
+def plist_refusal(resp):
+    """The reason Apple gives in a plist, or None."""
+    body = read_plist(resp) or {}
+    if not body.get("ec"):
+        return None
+    return {"error": True, "error_code": body["ec"], "error_message": str(body.get("em", "Apple gave no reason"))}
+
+
+def build_sms_headers(adsid: str, idms_token: str, anisette: dict) -> dict:
+    """SMS requests carry JSON, so requests sets the content type itself."""
+    headers = build_2fa_headers(b64encode(f"{adsid}:{idms_token}".encode()).decode(), anisette)
+    del headers["Content-Type"], headers["Accept"]
+    return headers
+
+
+def validate_sms_code(adsid: str, idms_token: str, phone_id: int, code: str, anisette: dict) -> dict:
+    """Check a code Apple sent by SMS. It is only valid for the phone that was asked."""
+    headers = {**build_sms_headers(adsid, idms_token, anisette), "Accept": "application/json"}
+    body = {"phoneNumber": {"id": phone_id}, "mode": "sms", "securityCode": {"code": code}}
+
+    resp = requests.post(GSA_VERIFY_PHONE_CODE, json=body, headers=headers, timeout=10)
+    if resp.ok:
+        return {"error": False, "validated": True}
+    return sms_refusal(resp)
+
+
+def sms_refusal(resp) -> dict:
+    """The reason Apple gives, or the status when it gives none."""
+    try:
+        reason = resp.json()["service_errors"][0]
+        return {"error": True, "error_code": int(reason["code"]), "error_message": str(reason["message"])}
+    except (ValueError, KeyError, IndexError, TypeError):
+        return {"error": True, "error_code": resp.status_code, "error_message": f"HTTP {resp.status_code}"}
 
 
 def validate_2fa_code(adsid: str, idms_token: str, code: str, anisette: dict) -> dict:
-    """Validate a 2FA code with Apple."""
+    """Validate a code from a trusted device with Apple."""
     identity_token = b64encode(f"{adsid}:{idms_token}".encode()).decode()
     headers = build_2fa_headers(identity_token, anisette)
     headers["security-code"] = code
 
     resp = requests.get(GSA_VALIDATE, headers=headers, timeout=10)
 
-    try:
-        r = plist.loads(resp.content)
-        ec = r.get("ec", 0)
-        if ec != 0:
-            em = r.get("em", "Unknown error")
-            return {"error": True, "error_code": ec, "error_message": str(em)}
-    except Exception:
-        if not resp.ok:
-            return {"error": True, "error_code": resp.status_code, "error_message": f"HTTP {resp.status_code}"}
-
+    refusal = plist_refusal(resp)
+    if refusal:
+        return refusal
+    if not resp.ok:
+        return {"error": True, "error_code": resp.status_code, "error_message": f"HTTP {resp.status_code}"}
+    if read_plist(resp) is None:
+        return {"error": True, "error_code": -6, "error_message": "Apple's answer could not be read"}
     return {"error": False, "validated": True}
 
 
@@ -438,12 +494,12 @@ def fetch_app_tokens(adsid: str, idms_token: str, sk_b64: str, c_b64: str, anise
         status = r["Status"]
         ec = status.get("ec", 0)
         if ec != 0:
-            em = status.get("em", "Unknown error")
+            em = status.get("em", "Apple gave no reason")
             return {"error": True, "error_code": ec, "error_message": str(em)}
 
     encrypted_token = r.get("et")
     if not encrypted_token:
-        return {"error": True, "error_code": -3, "error_message": "No encrypted token in response"}
+        return {"error": True, "error_code": -3, "error_message": "Apple's answer had no token"}
 
     try:
         decrypted = decrypt_gcm(sk, bytes(encrypted_token))
@@ -455,7 +511,7 @@ def fetch_app_tokens(adsid: str, idms_token: str, sk_b64: str, c_b64: str, anise
         xcode_auth = tokens.get("com.apple.gs.xcode.auth", {})
         token = xcode_auth.get("token", "")
         if not token:
-            return {"error": True, "error_code": -4, "error_message": f"No Xcode auth token in decrypted data. Available apps: {list(tokens.keys())}"}
+            return {"error": True, "error_code": -4, "error_message": f"Apple's answer had no token for Xcode, only for: {list(tokens.keys())}"}
         return {"error": False, "token": token}
     except Exception as e:
         # Do NOT print the full traceback to stderr: it can include decoded
@@ -463,26 +519,21 @@ def fetch_app_tokens(adsid: str, idms_token: str, sk_b64: str, c_b64: str, anise
         # (DEBUG level) and return a sanitised error to the Node caller.
         import logging
         logging.debug("Token decryption failed", exc_info=True)
-        return {"error": True, "error_code": -5, "error_message": f"Token decryption failed: {str(e)}"}
+        return {"error": True, "error_code": -5, "error_message": f"Apple's token could not be read: {str(e)}"}
 
 
 # ─── Request SMS 2FA ─────────────────────────────────────────────────
 
 def request_sms_2fa(adsid: str, idms_token: str, phone_id: int, anisette: dict) -> dict:
     """Request SMS 2FA code to be sent."""
-    identity_token = b64encode(f"{adsid}:{idms_token}".encode()).decode()
-    headers = build_2fa_headers(identity_token, anisette)
-    # SMS requests use JSON content type
-    headers["Content-Type"] = "application/json"
-
+    headers = {**build_sms_headers(adsid, idms_token, anisette), "Accept": "application/json"}
     body = {"phoneNumber": {"id": phone_id}, "mode": "sms"}
 
     try:
         resp = requests.put(GSA_VERIFY_PHONE, json=body, headers=headers, timeout=10)
         if resp.ok:
             return {"error": False, "sent": True}
-        else:
-            return {"error": True, "error_code": resp.status_code, "error_message": f"HTTP {resp.status_code}"}
+        return sms_refusal(resp)
     except Exception as e:
         return {"error": True, "error_code": -6, "error_message": str(e)}
 
@@ -499,12 +550,14 @@ def handle_command(req: dict) -> dict:
         return authenticate(req["username"], req["password"], anisette)
     if command == "2fa_trigger":
         return trigger_2fa_push(req["adsid"], req["idms_token"], anisette)
+    if command == "2fa_validate" and req.get("phone_id") is not None:
+        return validate_sms_code(req["adsid"], req["idms_token"], req["phone_id"], req["code"], anisette)
     if command == "2fa_validate":
         return validate_2fa_code(req["adsid"], req["idms_token"], req["code"], anisette)
     if command == "app_tokens":
         return fetch_app_tokens(req["adsid"], req["idms_token"], req["sk"], req["c"], anisette)
     if command == "sms_2fa":
-        return request_sms_2fa(req["adsid"], req["idms_token"], req.get("phone_id", 1), anisette)
+        return request_sms_2fa(req["adsid"], req["idms_token"], req["phone_id"], anisette)
     return {"error": True, "error_code": -101, "error_message": f"Unknown command: {command}"}
 
 def main():

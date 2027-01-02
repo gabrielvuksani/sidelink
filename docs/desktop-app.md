@@ -1,6 +1,8 @@
 # Desktop App
 
-SideLink Desktop is the Electron shell around the web control center. It gives you the same install, device, source, and Apple-account workflow as the browser UI, plus tray behavior, packaging, and update plumbing.
+The desktop app has the same pages as SideLink in your browser. It also stays in the menu bar or tray, tells you when something needs you, and updates itself.
+
+Closing the window only hides it. When you quit while SideLink installs or renews an app, or waits for a code from Apple, it asks first. The same happens when the computer shuts down: without an answer, SideLink quits after half a minute.
 
 ## Best Launch Command
 
@@ -18,40 +20,33 @@ npm run desktop:dev
 
 ## What The Desktop App Handles
 
-- Overview dashboard with live readiness and job state
-- Install center and install history
-- Apple ID sign-in, re-auth, App IDs, and certificates
-- Device discovery and pairing
-- Source management and self-hosted feed editing
-- Helper IPA management and iPhone helper pairing
-- Desktop packaging and auto-update metadata
+- Today, with what needs you, readiness and job state
+- Installs and their history
+- Apple Accounts, App IDs and certificates
+- Finding and pairing devices
+- Sources, and a source of your own
+- The iPhone app and pairing it
+- Updates
 
 ## Main Pages
 
 | Page | What it is for |
 | --- | --- |
-| Overview | Health snapshot, helper status, device count, job activity, and fast actions |
-| Install | Start installs and review job history |
-| Apps | IPA library, upload/import, and install entry points |
-| Installed | Managed installs, refresh state, expiry pressure, and hidden App ID consumers |
-| Devices | Refresh discovery and inspect connected devices |
-| Apple ID | Sign in, re-auth, inspect certificates, and understand quota pressure |
-| Sources | Add feeds, inspect trusted sources, and edit the public self-hosted manifest |
-| Settings | System controls, release-facing diagnostics, and admin operations |
+| Today | What needs you, what runs now, and what is due next |
+| Activity | Follow installs and renewals, enter a code from Apple, cancel one, and look back |
+| Devices | See and pair your iPhones and iPads |
+| Apps | The apps SideLink installed: when they end, renewing, reviewing older ones, and the App IDs they use |
+| Library | Your app files: upload, import from a link, and install |
+| Sources | Add sources, find popular ones, and edit your own |
+| Apple Account | Sign in, sign in again, and see App IDs and certificates |
+| Logs | What SideLink did, newest first |
+| Settings | Automatic renewal, your password, updates, and starting again |
 
-## Current Pairing Flow
+## Pairing Your iPhone
 
-The desktop now leads with the 6-digit helper pairing code.
-
-Recommended flow:
-
-1. Open the helper pairing card from the desktop.
-2. Keep the short code visible.
-3. Open the iPhone helper.
-4. Enter the code manually.
-5. Use QR only when the camera handoff is faster.
-
-That keeps the desktop address and the connection state explicit instead of hiding the whole flow behind QR by default.
+1. Choose **Pair iPhone**.
+2. Open SideLink on your iPhone.
+3. Enter the 6 digits, or scan the QR code.
 
 ## Local Commands
 
@@ -65,19 +60,21 @@ That keeps the desktop address and the connection state explicit instead of hidi
 ## Packaging
 
 ```bash
-npm run desktop:package
-npm run desktop:package:win
-npm run desktop:package:linux
-npm run desktop:package:all
+npm run desktop:package        # on a Mac
+npm run desktop:package:win    # on Windows
+npm run desktop:package:linux  # on Linux
 ```
+
+Package on the system you package for: `npm run python:bundle`, which each of these runs, builds the Python programs for the computer it runs on. The release workflow builds every system on a computer of its own.
 
 Packaging depends on:
 
 - `build/icons/icon.icns` for macOS
+- `build/icons/trayTemplate.png` and `trayTemplate@2x.png` for the menu bar of a Mac, which colours them itself
 - `build/icons/icon.ico` for Windows
-- `python-bundle/dist/<platform>-<arch>/` for the bundled Python helper
-- `resources/helper/SidelinkHelper.ipa` if you want the helper IPA bundled into the desktop build
-- `dist/client/` for the control center assets
+- `python-bundle/dist/<platform>-<arch>/` for the two bundled Python programs (`npm run python:bundle` makes them)
+- `resources/helper/SidelinkHelper.ipa` if you want the iPhone app inside the desktop build
+- `dist/client/` for the pages
 
 If brand assets changed:
 
@@ -99,7 +96,7 @@ Why this matters:
 
 - a clean TypeScript build is not enough
 - a packaged app can fail even when development works
-- the bundled Python runtime and native Electron modules need their own validation path
+- the bundled Python programs and native Electron modules need their own validation path
 
 ## Update Flow
 
@@ -110,15 +107,15 @@ Published artifacts include:
 - `.dmg` and `.zip` for macOS
 - `.exe` for Windows
 - `.AppImage` and `.deb` for Linux
-- `latest*.yml` metadata and blockmaps for updater flows
+- `latest*.yml`, one for each system, where the app looks for a new version, and blockmaps
 
 Current limitation:
 
 - the in-app macOS update feed is published for the Apple silicon build
-- Intel macOS builds are still downloadable, but manual update is safer until a separate x64-safe update feed is published
+- on a Mac with an Intel chip SideLink cannot update itself. Download the newest version from GitHub Releases and put it in place of the old one
 
 ## Notes For Regular Users
 
-- If the app launches but installs fail, check Apple ID and Devices first.
-- If the app never reaches the dashboard, run `npm run desktop:preflight` or see [troubleshooting](/troubleshooting).
+- If the app launches but installs fail, check Apple Account and Devices first.
+- If the app never gets to its first page, run `npm run desktop:preflight` or see [troubleshooting](/troubleshooting).
 - If you only need SideLink apps, add the official source from [official-source](/official-source) instead of importing everything manually.

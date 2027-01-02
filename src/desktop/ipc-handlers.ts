@@ -11,7 +11,6 @@ import {
 } from 'electron';
 import { IPC } from './ipc-channels';
 import type {
-  DialogOpenFileOptions,
   DialogSaveFileOptions,
   DialogMessageOptions,
 } from './ipc-channels';
@@ -26,14 +25,6 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(IPC.APP_PLATFORM, () => process.platform);
   ipcMain.handle(IPC.APP_IS_PACKAGED, () => app.isPackaged);
   ipcMain.handle(IPC.APP_DATA_DIR, () => app.getPath('userData'));
-  ipcMain.handle(IPC.APP_RESET_FRESH, async () => {
-    const args = process.argv
-      .slice(1)
-      .filter((arg) => arg !== '--sidelink-reset-fresh' && !arg.startsWith('sidelink://'));
-
-    app.relaunch({ args: [...args, '--sidelink-reset-fresh'] });
-    app.exit(0);
-  });
 
   ipcMain.on(IPC.APP_QUIT, () => app.quit());
   ipcMain.on(IPC.APP_RELAUNCH, () => {
@@ -73,25 +64,6 @@ export function registerIpcHandlers(): void {
   });
 
   // ── Native dialogs ────────────────────────────────────────────────
-
-  ipcMain.handle(IPC.DIALOG_OPEN_FILE, async (event, opts?: DialogOpenFileOptions) => {
-    const win = BrowserWindow.fromWebContents(event.sender);
-    const properties: Electron.OpenDialogOptions['properties'] = ['openFile'];
-    if (opts?.multiple) properties.push('multiSelections');
-    if (opts?.directory) properties.push('openDirectory');
-
-    const dialogOpts: Electron.OpenDialogOptions = {
-      title: opts?.title,
-      filters: opts?.filters,
-      properties,
-    };
-
-    const result = win
-      ? await dialog.showOpenDialog(win, dialogOpts)
-      : await dialog.showOpenDialog(dialogOpts);
-
-    return result.canceled ? null : result.filePaths;
-  });
 
   ipcMain.handle(IPC.DIALOG_SAVE_FILE, async (event, opts?: DialogSaveFileOptions) => {
     const win = BrowserWindow.fromWebContents(event.sender);

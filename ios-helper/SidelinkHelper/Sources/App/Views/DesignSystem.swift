@@ -5,18 +5,46 @@ import UIKit
 
 // MARK: - Color Palette
 extension Color {
-    static let slAccent = Color(red: 0.05, green: 0.42, blue: 0.74)
-    static let slAccent2 = Color(red: 0.05, green: 0.70, blue: 0.68)
-    static let slSuccess = Color(red: 0.11, green: 0.62, blue: 0.35)
-    static let slWarning = Color(red: 0.92, green: 0.47, blue: 0.09)
-    static let slDanger = Color(red: 0.82, green: 0.19, blue: 0.24)
-    static let slMuted = Color.secondary
+    static let slAccent = Color(uiColor: UIColor { traits in
+        if traits.userInterfaceStyle == .dark {
+            return traits.accessibilityContrast == .high
+                ? UIColor(red: 0.42, green: 0.94, blue: 0.88, alpha: 1)
+                : UIColor(red: 0.30, green: 0.82, blue: 0.77, alpha: 1)
+        }
+        return traits.accessibilityContrast == .high
+            ? UIColor(red: 0.00, green: 0.33, blue: 0.32, alpha: 1)
+            : UIColor(red: 0.00, green: 0.43, blue: 0.41, alpha: 1)
+    })
+    static let slOnAccent = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark ? .black : .white
+    })
+    // Compatibility alias for screens that have not yet migrated to the
+    // single-accent system.
+    static let slAccent2 = slAccent
+    // Small words stand in these too, on cards, on the background of a list, in a sheet, and on a light tint of the same
+    // colour. There they need 4.5 to 1, so each has a value for light and one for dark.
+    static let slSuccess = adaptive(light: (0.06, 0.43, 0.24), dark: (0.12, 0.82, 0.47), lightHigh: (0.00, 0.32, 0.14), darkHigh: (0.42, 0.95, 0.64))
+    static let slWarning = adaptive(light: (0.62, 0.27, 0.00), dark: (1.00, 0.63, 0.37), lightHigh: (0.46, 0.19, 0.00), darkHigh: (1.00, 0.79, 0.64))
+    static let slDanger = adaptive(light: (0.71, 0.10, 0.14), dark: (1.00, 0.61, 0.64), lightHigh: (0.55, 0.00, 0.04), darkHigh: (1.00, 0.77, 0.79))
+    /// For small words outside a card. The system's grey is 3.6 to 1 on the background of a list, and `.secondary`
+    /// in a heading is weaker still, because it counts from the grey of the heading. Small words need 4.5 to 1.
+    static let slMuted = Color(uiColor: UIColor { traits in
+        let isHighContrast = traits.accessibilityContrast == .high
+        if traits.userInterfaceStyle == .dark {
+            return UIColor(white: isHighContrast ? 0.85 : 0.68, alpha: 1)
+        }
+        return UIColor(white: isHighContrast ? 0.25 : 0.38, alpha: 1)
+    })
 
-    // MARK: Semantic Status Colors
-    static let slStatusSuccess = Color(red: 0.13, green: 0.68, blue: 0.38)
-    static let slStatusWarning = Color(red: 0.95, green: 0.62, blue: 0.07)
-    static let slStatusError = Color(red: 0.86, green: 0.21, blue: 0.27)
-    static let slStatusInfo = Color(red: 0.20, green: 0.52, blue: 0.89)
+    private typealias Parts = (red: CGFloat, green: CGFloat, blue: CGFloat)
+
+    private static func adaptive(light: Parts, dark: Parts, lightHigh: Parts, darkHigh: Parts) -> Color {
+        Color(uiColor: UIColor { traits in
+            let isHigh = traits.accessibilityContrast == .high
+            let parts = traits.userInterfaceStyle == .dark ? (isHigh ? darkHigh : dark) : (isHigh ? lightHigh : light)
+            return UIColor(red: parts.red, green: parts.green, blue: parts.blue, alpha: 1)
+        })
+    }
 
     /// Initialize a Color from a hex string like "#6366f1" or "6366f1"
     init?(hex: String?) {
@@ -161,20 +189,81 @@ struct SidelinkMetricTile: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            // Single-line text scales down instead of breaking inside a word.
             Text(label.uppercased())
                 .font(.caption2.weight(.semibold))
                 .tracking(1.0)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
             Text(value)
                 .font(.system(size: 22, weight: .bold, design: .rounded))
                 .foregroundStyle(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .accessibilityLabel(value == LoadState.unknownNumber ? "Not known" : value)
             Capsule()
                 .fill(tint.opacity(0.22))
                 .frame(width: 34, height: 5)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(16)
         .background((colorScheme == .dark ? Color.white.opacity(0.06) : Color.white.opacity(0.72)), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+}
+
+/// Side by side, or under each other when the text is too large for that.
+struct SidelinkRow<Content: View>: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    var alignment: VerticalAlignment = .center
+    var spacing: CGFloat = 12
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: spacing))
+            : AnyLayout(HStackLayout(alignment: alignment, spacing: spacing))
+        layout { content }
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// The place of the icon in front of a row's text. It grows with the text, or a large icon
+/// would reach the edge of the card.
+struct SidelinkIconColumn: ViewModifier {
+    @ScaledMetric(relativeTo: .body) private var side: CGFloat = 24
+
+    func body(content: Content) -> some View {
+        content.frame(minWidth: side, minHeight: side, alignment: .top)
+    }
+}
+
+extension View {
+    func sidelinkIconColumn() -> some View { modifier(SidelinkIconColumn()) }
+}
+
+/// Icon and text beside each other at every size. In a list the system lets the second line
+/// run back under the icon at the largest text sizes.
+struct SidelinkMessageLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            configuration.icon
+            configuration.title.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+extension LabelStyle where Self == SidelinkMessageLabelStyle {
+    static var sidelinkMessage: SidelinkMessageLabelStyle { SidelinkMessageLabelStyle() }
+}
+
+/// A row of tiles that are all as high as the highest one.
+struct SidelinkTileRow<Tiles: View>: View {
+    @ViewBuilder let tiles: Tiles
+
+    var body: some View {
+        SidelinkRow { tiles }
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -194,6 +283,7 @@ struct SidelinkStatusTile: View {
             Text(value)
                 .font(.subheadline.weight(.bold))
                 .foregroundStyle(tint)
+                .accessibilityLabel(value == LoadState.unknownNumber ? "Not known" : value)
             if let detail, !detail.isEmpty {
                 Text(detail)
                     .font(.caption)
@@ -201,7 +291,7 @@ struct SidelinkStatusTile: View {
                     .lineLimit(2)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(14)
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -249,6 +339,7 @@ struct SidelinkFeatureCard: View {
 
 struct SidelinkQuickActionButtonStyle: ButtonStyle {
     var tint: Color = .slAccent
+    @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -269,6 +360,7 @@ struct SidelinkQuickActionButtonStyle: ButtonStyle {
                             .stroke(tint.opacity(0.16), lineWidth: 1)
                     }
             )
+            .opacity(isEnabled ? 1 : 0.4)
             .scaleEffect(configuration.isPressed ? 0.985 : 1)
             .animation(.easeOut(duration: 0.16), value: configuration.isPressed)
     }
@@ -419,7 +511,44 @@ extension View {
     }
 }
 
+// MARK: - Address
+/// An address on more than one line breaks after "@" and ".", so iOS puts no hyphen into it.
+struct AddressText: View {
+    let address: String
+
+    init(_ address: String) { self.address = address }
+
+    var body: some View {
+        Text(address.replacingOccurrences(of: "([@.])", with: "$1\u{200B}", options: .regularExpression))
+            .accessibilityLabel(address)
+    }
+}
+
+/// A name and its value. The value wraps, because two addresses or devices can begin alike.
+struct SidelinkValueRow: View {
+    let title: String
+    let systemImage: String
+    let value: String
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        SidelinkRow(spacing: 8) {
+            Label(title, systemImage: systemImage)
+            Spacer()
+            AddressText(value)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(dynamicTypeSize.isAccessibilitySize ? .leading : .trailing)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
 // MARK: - Pill Badge
+extension Shape where Self == RoundedRectangle {
+    /// A pill on one line. On more lines the corners stay small, where a capsule would cut into the words.
+    static var badge: RoundedRectangle { RoundedRectangle(cornerRadius: 16, style: .continuous) }
+}
+
 struct PillBadge: View {
     let text: String
     var color: Color = .slAccent
@@ -431,7 +560,7 @@ struct PillBadge: View {
             .foregroundStyle(color)
             .padding(.horizontal, small ? 6 : 10)
             .padding(.vertical, small ? 2 : 4)
-            .background(color.opacity(0.14), in: Capsule())
+            .background(color.opacity(0.14), in: .badge)
     }
 }
 
@@ -657,15 +786,16 @@ struct StatusDot: View {
 // MARK: - Accent Button Style
 struct SidelinkButtonStyle: ButtonStyle {
     var tint: Color = .slAccent
+    @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.subheadline.bold())
-            .foregroundStyle(.white)
+            .foregroundStyle(Color.slOnAccent)
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
             .background(tint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .opacity(configuration.isPressed ? 0.8 : 1)
+            .opacity(!isEnabled ? 0.4 : configuration.isPressed ? 0.8 : 1)
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
             .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
     }
@@ -674,6 +804,26 @@ struct SidelinkButtonStyle: ButtonStyle {
 extension ButtonStyle where Self == SidelinkButtonStyle {
     static var sidelink: SidelinkButtonStyle { SidelinkButtonStyle() }
     static func sidelink(tint: Color) -> SidelinkButtonStyle { SidelinkButtonStyle(tint: tint) }
+}
+
+extension View {
+    /// The fill is dark in light and light in dark, so the words on it are white there and black here.
+    func sidelinkProminentButton(tint: Color = .slAccent) -> some View {
+        buttonStyle(.borderedProminent)
+            .tint(tint)
+            .foregroundStyle(Color.slOnAccent)
+    }
+
+    /// For the colour of a source, which can be any. iOS chooses what the words on it look like.
+    @ViewBuilder
+    func sidelinkProminentButton(customTint: Color?) -> some View {
+        if let customTint {
+            buttonStyle(.borderedProminent)
+                .tint(customTint)
+        } else {
+            sidelinkProminentButton()
+        }
+    }
 }
 
 // MARK: - Safe base64 image decoder
@@ -704,13 +854,46 @@ enum SidelinkImageDecoder {
     }
 }
 
+// MARK: - Pictures from a Source
+
+/// The one way to load a picture that a source names. A bad source can write anything
+/// there: http:// to something in the home network, data: with any content, file:.
+/// Only https with a host is asked for. Everything else looks like a picture that did not load.
+struct SourceImage<Content: View>: View {
+    let url: String?
+    @ViewBuilder let content: (AsyncImagePhase) -> Content
+
+    var body: some View {
+        if let url = SourceImageURL.checked(url) {
+            AsyncImage(url: url, content: content)
+        } else {
+            content(.failure(URLError(.unsupportedURL)))
+        }
+    }
+}
+
+enum SourceImageURL {
+    static func checked(_ string: String?) -> URL? { webAddress(string, schemes: ["https"]) }
+}
+
+/// The website a source names opens outside the app, so it has to be a website:
+/// no phone number, no setting, and no link into another app.
+enum SourceWebsiteURL {
+    static func checked(_ string: String?) -> URL? { webAddress(string, schemes: ["https", "http"]) }
+}
+
+private func webAddress(_ string: String?, schemes: Set<String>) -> URL? {
+    guard let string, let url = URL(string: string), let scheme = url.scheme?.lowercased(), schemes.contains(scheme), url.host?.isEmpty == false else { return nil }
+    return url
+}
+
 // MARK: - Async Image with Placeholder
 struct SidelinkAsyncImage: View {
     let url: String?
     var size: CGFloat = 60
 
     var body: some View {
-        if let urlStr = url, isAcceptableURL(urlStr), let url = URL(string: urlStr) {
+        if let url = SourceImageURL.checked(url) {
             AsyncImage(url: url) { phase in
                 switch phase {
                 case .success(let image):
@@ -727,17 +910,6 @@ struct SidelinkAsyncImage: View {
         } else {
             placeholderIcon
         }
-    }
-
-    /// Reject non-https, data:, javascript:, file:, and other schemes that a
-    /// malicious source manifest might inject. AsyncImage itself will happily
-    /// load http:// URLs if ATS permits, and data: URLs with arbitrary payload.
-    private func isAcceptableURL(_ string: String) -> Bool {
-        guard let parsed = URL(string: string),
-              let scheme = parsed.scheme?.lowercased(),
-              scheme == "https"
-        else { return false }
-        return parsed.host?.isEmpty == false
     }
 
     private var placeholderIcon: some View {
@@ -843,7 +1015,7 @@ struct EmptyStateView: View {
                 Button(action: action) {
                     Text(actionTitle)
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Color.slOnAccent)
                         .padding(.horizontal, 24)
                         .padding(.vertical, 12)
                         .background(tint, in: RoundedRectangle(cornerRadius: 14, style: .continuous))

@@ -2,7 +2,9 @@
 // Rate limiting, brute-force protection, and request sanitization.
 // Zero external dependencies — uses in-memory token bucket.
 
+import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
+import { sendBoundedRequestRejection } from './request-body';
 
 // ── In-memory rate limiter (token bucket) ────────────────────────────
 
@@ -19,7 +21,11 @@ interface RateLimiterOptions {
   /** Response message when rate limited */
   message?: string;
   /** Key extractor (default: IP address) */
-  keyFn?: (req: Request) => string;
+  keyFn?: (req: Request, res: Response) => string;
+  /** Consume an unread body when admission is rejected. */
+  drainRejectedBody?: boolean;
+  /** Stable machine-readable error code for boundary-specific limiters. */
+  code?: string;
 }
 
 /**
@@ -27,7 +33,7 @@ interface RateLimiterOptions {
  * Each unique key (default: IP) gets its own bucket.
  */
 export function rateLimit(opts: RateLimiterOptions) {
-  const { maxTokens, refillRate, message = 'Too many requests, please try again later' } = opts;
+  const { maxTokens, refillRate, message = 'That was too often. Wait a moment and try again.' } = opts;
   const keyFn = opts.keyFn ?? ((req: Request) => req.ip ?? req.socket.remoteAddress ?? 'unknown');
   const buckets = new Map<string, BucketEntry>();
 
@@ -43,7 +49,7 @@ export function rateLimit(opts: RateLimiterOptions) {
   cleanup.unref(); // Don't prevent process exit
 
   return (req: Request, res: Response, next: NextFunction) => {
-    const key = keyFn(req);
+    const key = keyFn(req, res);
     const now = Date.now();
 
     let entry = buckets.get(key);
@@ -53,24 +59,77 @@ export function rateLimit(opts: RateLimiterOptions) {
     }
 
     // Refill tokens based on elapsed time
-    const elapsed = (now - entry.lastRefill) / 1000;
+    // Wall clocks can move backwards after an NTP correction or a manual
+    // adjustment. A rollback must never consume additional rate-limit tokens.
+    const elapsed = Math.max(0, now - entry.lastRefill) / 1000;
     entry.tokens = Math.min(maxTokens, entry.tokens + elapsed * refillRate);
-    entry.lastRefill = now;
+    entry.lastRefill = Math.max(entry.lastRefill, now);
+    res.setHeader('X-RateLimit-Limit', String(maxTokens));
 
     if (entry.tokens < 1) {
+      res.setHeader('X-RateLimit-Remaining', '0');
       const retryAfter = Math.ceil((1 - entry.tokens) / refillRate);
       res.setHeader('Retry-After', String(retryAfter));
-      return res.status(429).json({ ok: false, error: message });
+      const payload = {
+        ok: false,
+        ...(opts.code ? { code: opts.code } : {}),
+        error: message,
+      };
+      if (opts.drainRejectedBody) {
+        void sendBoundedRequestRejection(req, res, 429, payload);
+        return;
+      }
+      return res.status(429).json(payload);
     }
 
     entry.tokens -= 1;
 
-    // Set rate limit headers
-    res.setHeader('X-RateLimit-Limit', String(maxTokens));
     res.setHeader('X-RateLimit-Remaining', String(Math.floor(entry.tokens)));
 
     next();
   };
+}
+
+export const HELPER_RATE_LIMITS = Object.freeze({
+  pairingAbuse: Object.freeze({ maxTokens: 60, windowSeconds: 60 }),
+  pairingRedemption: Object.freeze({ maxTokens: 8, windowSeconds: 300 }),
+  invalidToken: Object.freeze({ maxTokens: 240, windowSeconds: 60 }),
+  authenticatedRead: Object.freeze({ maxTokens: 600, windowSeconds: 60 }),
+  mutation: Object.freeze({ maxTokens: 60, windowSeconds: 60 }),
+  sseConnectionsPerToken: 4,
+});
+
+export interface ConcurrentConnectionLimiter {
+  activeCount(key: string): number;
+  tryAcquire(key: string): (() => void) | null;
+}
+
+/** Track finite concurrent leases with idempotent release and per-key isolation. */
+export function createConcurrentConnectionLimiter(maxConnections: number): ConcurrentConnectionLimiter {
+  if (!Number.isSafeInteger(maxConnections) || maxConnections < 1) {
+    throw new Error('Concurrent connection limit must be a positive integer');
+  }
+  const counts = new Map<string, number>();
+
+  return Object.freeze({
+    activeCount(key: string): number {
+      return counts.get(key) ?? 0;
+    },
+    tryAcquire(key: string): (() => void) | null {
+      const current = counts.get(key) ?? 0;
+      if (current >= maxConnections) return null;
+      counts.set(key, current + 1);
+
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        const active = counts.get(key) ?? 0;
+        if (active <= 1) counts.delete(key);
+        else counts.set(key, active - 1);
+      };
+    },
+  });
 }
 
 // ── Pre-configured limiters ──────────────────────────────────────────
@@ -79,35 +138,113 @@ export function rateLimit(opts: RateLimiterOptions) {
 export const authRateLimit = rateLimit({
   maxTokens: 20,
   refillRate: 20 / 60,  // 20 tokens per 60 seconds
-  message: 'Too many authentication attempts. Please wait a minute.',
+  message: 'Too many tries to sign in. Wait a minute.',
 });
 
 /** Apple sign-in: 5 attempts per minute (they hit Apple's servers) */
 export const appleAuthRateLimit = rateLimit({
   maxTokens: 5,
   refillRate: 5 / 60,
-  message: 'Too many Apple sign-in attempts. Please wait a minute.',
+  message: 'Too many tries to sign in to Apple. Wait a minute.',
 });
 
 /** Helper pairing: short-code redemption is intentionally tighter */
-export const helperPairRateLimit = rateLimit({
-  maxTokens: 8,
-  refillRate: 8 / 300,
-  message: 'Too many helper pairing attempts. Please wait a few minutes.',
-});
+export function createHelperPairRateLimit() {
+  return rateLimit({
+    maxTokens: HELPER_RATE_LIMITS.pairingRedemption.maxTokens,
+    refillRate: HELPER_RATE_LIMITS.pairingRedemption.maxTokens
+      / HELPER_RATE_LIMITS.pairingRedemption.windowSeconds,
+    message: 'Too many tries to pair. Wait a few minutes.',
+    drainRejectedBody: true,
+    code: 'RATE_LIMITED',
+  });
+}
+
+/** All-method pairing abuse admission, separate from code redemption attempts. */
+export function createHelperPairAbuseRateLimit() {
+  return rateLimit({
+    maxTokens: HELPER_RATE_LIMITS.pairingAbuse.maxTokens,
+    refillRate: HELPER_RATE_LIMITS.pairingAbuse.maxTokens
+      / HELPER_RATE_LIMITS.pairingAbuse.windowSeconds,
+    message: 'Too many tries to pair. Wait a moment and try again.',
+    drainRejectedBody: true,
+    code: 'RATE_LIMITED',
+  });
+}
+
+/** Helper requests are token-authenticated later, so bound invalid-token probing first. */
+export function createHelperPreAuthRateLimit() {
+  return rateLimit({
+    maxTokens: HELPER_RATE_LIMITS.invalidToken.maxTokens,
+    refillRate: HELPER_RATE_LIMITS.invalidToken.maxTokens
+      / HELPER_RATE_LIMITS.invalidToken.windowSeconds,
+    message: 'The iPhone app asked too often. Wait a moment and try again.',
+    drainRejectedBody: true,
+    code: 'RATE_LIMITED',
+  });
+}
+
+/** Authenticated reads are isolated by the verified one-way helper-token digest. */
+export function createHelperReadRateLimit() {
+  return rateLimit({
+    maxTokens: HELPER_RATE_LIMITS.authenticatedRead.maxTokens,
+    refillRate: HELPER_RATE_LIMITS.authenticatedRead.maxTokens
+      / HELPER_RATE_LIMITS.authenticatedRead.windowSeconds,
+    message: 'The iPhone app asked too often. Wait a moment and try again.',
+    keyFn: (_req, res) => String(res.locals.helperTokenDigest ?? 'missing'),
+    drainRejectedBody: true,
+    code: 'RATE_LIMITED',
+  });
+}
+
+/** Mutations are keyed by a one-way token digest after helper authentication. */
+export function createHelperMutationRateLimit() {
+  return rateLimit({
+    maxTokens: HELPER_RATE_LIMITS.mutation.maxTokens,
+    refillRate: HELPER_RATE_LIMITS.mutation.maxTokens
+      / HELPER_RATE_LIMITS.mutation.windowSeconds,
+    message: 'The iPhone app asked for too much at once. Wait until something is done, then try again.',
+    keyFn: (_req, res) => String(res.locals.helperTokenDigest ?? 'missing'),
+    drainRejectedBody: true,
+    code: 'RATE_LIMITED',
+  });
+}
+
+/** Classify one authenticated helper request using the mounted helper-relative path. */
+export function isHelperMutationRequest(
+  req: Pick<Request, 'method' | 'path' | 'query'>,
+): boolean {
+  if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+    return true;
+  }
+  if (req.method === 'OPTIONS') return false;
+  const normalizedPath = req.path.toLowerCase().replace(/\/+$/, '') || '/';
+  return normalizedPath === '/app-ids' && req.query.sync === 'true';
+}
+
+/** One digest-scoped admission gate, mounted after helper auth and before parsers. */
+export function createHelperAuthenticatedRateLimit() {
+  const readRateLimit = createHelperReadRateLimit();
+  const mutationRateLimit = createHelperMutationRateLimit();
+  return (req: Request, res: Response, next: NextFunction) => (
+    isHelperMutationRequest(req)
+      ? mutationRateLimit(req, res, next)
+      : readRateLimit(req, res, next)
+  );
+}
 
 /** File upload: 10 per 5 minutes */
 export const uploadRateLimit = rateLimit({
   maxTokens: 10,
   refillRate: 10 / 300,
-  message: 'Too many uploads. Please wait before uploading again.',
+  message: 'Too many uploads. Wait a moment and upload again.',
 });
 
 /** General API: 240 requests per minute */
 export const generalRateLimit = rateLimit({
   maxTokens: 240,
   refillRate: 240 / 60,
-  message: 'Rate limit exceeded. Please slow down.',
+  message: 'That was too often. Wait a moment and try again.',
 });
 
 // ── Input sanitization helpers ───────────────────────────────────────
@@ -147,8 +284,11 @@ export function isValidUDID(input: string): boolean {
 
 
 // CSRF Protection (double-submit cookie)
-import crypto from 'node:crypto';
-interface CsrfOptions { skipPaths?: string[] }
+interface CsrfOptions {
+  skipPaths?: string[];
+  /** Callers that proved who they are in a way no other page can make a browser do. */
+  isTrusted?: (req: Request) => boolean;
+}
 export function csrfProtection(opts: CsrfOptions = {}) {
   if (process.env.NODE_ENV === 'test') return (_req: Request, _res: Response, next: NextFunction) => next();
   const skip = (opts.skipPaths ?? []).map(path => normalizePath(path));
@@ -157,7 +297,7 @@ export function csrfProtection(opts: CsrfOptions = {}) {
       const token = crypto.randomBytes(24).toString('base64url');
       res.cookie('_csrf', token, { sameSite: 'strict', path: '/' });
     }
-    if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
+    if (['GET', 'HEAD', 'OPTIONS'].includes(req.method) || opts.isTrusted?.(req)) return next();
     const requestPaths = [req.path, req.baseUrl + req.path, req.originalUrl]
       .map(path => normalizePath(path));
     if (requestPaths.some(path => skip.some(skipPath => path === skipPath || path.startsWith(skipPath + '/')))) {
@@ -168,7 +308,7 @@ export function csrfProtection(opts: CsrfOptions = {}) {
     if (!cookieToken || !headerToken ||
         cookieToken.length !== headerToken.length ||
         !crypto.timingSafeEqual(Buffer.from(cookieToken), Buffer.from(headerToken))) {
-      return res.status(403).json({ ok: false, error: 'CSRF token mismatch' });
+      return res.status(403).json({ ok: false, error: 'This page is too old. Reload it and try again.' });
     }
     next();
   };

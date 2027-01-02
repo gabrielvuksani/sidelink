@@ -1,4 +1,3 @@
-import Network
 import SwiftUI
 import UserNotifications
 #if canImport(UIKit)
@@ -8,42 +7,43 @@ import UIKit
 enum SidelinkPermissionState: String {
     case unknown
     case requesting
+    /// iOS gave no answer. It tells an app only when it is refused, or when something is found.
+    case unconfirmed
     case granted
     case denied
     case unavailable
-    case disabled
 
     var statusLabel: String {
         switch self {
         case .unknown:
-            return "Not requested"
+            return "Not asked yet"
         case .requesting:
-            return "Requesting"
+            return "Asking"
+        case .unconfirmed:
+            return "Not confirmed"
         case .granted:
-            return "Granted"
+            return "Allowed"
         case .denied:
-            return "Denied"
+            return "Not allowed"
         case .unavailable:
-            return "Unavailable"
-        case .disabled:
-            return "Disabled"
+            return "Not available"
         }
     }
 
     var actionLabel: String {
         switch self {
         case .unknown:
-            return "Request Access"
+            return "Allow"
         case .requesting:
-            return "Requesting…"
+            return "Asking…"
+        case .unconfirmed:
+            return "Check Again"
         case .granted:
-            return "Granted"
+            return "Allowed"
         case .denied:
             return "Open Settings"
         case .unavailable:
-            return "Unavailable"
-        case .disabled:
-            return "Open Settings"
+            return "Not available"
         }
     }
 
@@ -51,19 +51,19 @@ enum SidelinkPermissionState: String {
         switch self {
         case .granted:
             return .slSuccess
-        case .denied, .disabled:
+        case .denied:
             return .slDanger
         case .requesting:
             return .slAccent2
         case .unavailable:
             return .slMuted
-        case .unknown:
+        case .unknown, .unconfirmed:
             return .slWarning
         }
     }
 
     var isResolved: Bool {
-        self == .granted || self == .denied || self == .disabled || self == .unavailable
+        self == .granted || self == .denied || self == .unavailable
     }
 
     var isGranted: Bool {
@@ -79,15 +79,21 @@ final class PermissionCoordinator: ObservableObject {
     @Published private(set) var localNetwork: SidelinkPermissionState = .unknown
     @Published private(set) var backgroundRefresh: SidelinkPermissionState = .unknown
 
-    private let localNetworkStateKey = "sidelink.permission.local-network"
-    private let localNetworkBonjourType = "_sidelink._tcp"
-    private var localNetworkBrowser: NWBrowser?
+    /// An older version saved "granted" under another name also when iOS had said nothing.
+    static let localNetworkStateKey = "sidelink.permission.local-network.answer"
+    private let startLocalNetworkProbe: (@escaping @Sendable (LocalNetworkProbe.Answer) -> Void) -> any LocalNetworkProbing
+    private let localNetworkPatience: TimeInterval
+    private var localNetworkProbe: (any LocalNetworkProbing)?
+    private var localNetworkProbeID: UUID?
     private var localNetworkTimeout: DispatchWorkItem?
-    private var localNetworkDialogTrigger: NWConnection?
-    private var localNetworkReceivedDenial = false
 
-    private init() {
-        if let stored = UserDefaults.standard.string(forKey: localNetworkStateKey),
+    init(
+        localNetworkPatience: TimeInterval = 12,
+        startLocalNetworkProbe: @escaping (@escaping @Sendable (LocalNetworkProbe.Answer) -> Void) -> any LocalNetworkProbing = { LocalNetworkProbe(onAnswer: $0) }
+    ) {
+        self.localNetworkPatience = localNetworkPatience
+        self.startLocalNetworkProbe = startLocalNetworkProbe
+        if let stored = UserDefaults.standard.string(forKey: Self.localNetworkStateKey),
            let state = SidelinkPermissionState(rawValue: stored) {
             localNetwork = state
         }
@@ -119,73 +125,34 @@ final class PermissionCoordinator: ObservableObject {
     }
 
     func requestLocalNetworkIfNeeded(force: Bool = false) {
-        if !force, localNetworkBrowser != nil {
+        if !force, localNetworkProbe != nil {
             return
         }
 
-        cancelLocalNetworkProbe()
+        localNetworkTimeout?.cancel()
+        localNetworkProbe?.cancel()
         localNetwork = .requesting
-        localNetworkReceivedDenial = false
 
-        let parameters = NWParameters()
-        parameters.includePeerToPeer = true
-
-        let browser = NWBrowser(for: .bonjour(type: localNetworkBonjourType, domain: nil), using: parameters)
-        browser.stateUpdateHandler = { [weak self] state in
+        // An answer of an earlier probe says nothing about this one.
+        let id = UUID()
+        localNetworkProbeID = id
+        localNetworkProbe = startLocalNetworkProbe { [weak self] answer in
             Task { @MainActor in
-                guard let self else { return }
-                switch state {
-                case .ready:
-                    // Browser started — does NOT mean permission was granted yet.
-                    // On first launch, iOS shows the dialog asynchronously after
-                    // .ready, so we must wait for browseResults or a denial error
-                    // before deciding.
-                    break
-                case .waiting(let error):
-                    if Self.isPolicyDenied(error) {
-                        self.localNetworkReceivedDenial = true
-                        self.finishLocalNetworkProbe(with: .denied)
-                    }
-                    // For non-policy waits (network down, etc.), keep waiting
-                case .failed(let error):
-                    if Self.isPolicyDenied(error) {
-                        self.localNetworkReceivedDenial = true
-                        self.finishLocalNetworkProbe(with: .denied)
-                    } else {
-                        self.finishLocalNetworkProbe(with: .unknown)
-                    }
-                default:
-                    break
-                }
+                guard let self, self.localNetworkProbeID == id else { return }
+                self.receiveLocalNetworkAnswer(answer)
             }
         }
-        browser.browseResultsChangedHandler = { [weak self] _, _ in
-            Task { @MainActor in
-                self?.finishLocalNetworkProbe(with: .granted)
-            }
-        }
-
-        localNetworkBrowser = browser
-        browser.start(queue: DispatchQueue(label: "com.sidelink.permissions.local-network", qos: .userInitiated))
-
-        // Secondary trigger: a brief multicast connection forces iOS to present
-        // the Local Network permission dialog more reliably than NWBrowser alone,
-        // particularly on first app launch.
-        triggerLocalNetworkDialogViaMulticast()
 
         let timeout = DispatchWorkItem { [weak self] in
             Task { @MainActor in
-                guard let self else { return }
-                if self.localNetwork == .requesting {
-                    // If no denial arrived and the browser stayed alive, the user
-                    // very likely granted access (no browse results just means no
-                    // _sidelink._tcp services are advertising right now).
-                    self.finishLocalNetworkProbe(with: self.localNetworkReceivedDenial ? .denied : .granted)
-                }
+                // iOS does not say whether it was allowed. The probe goes on, because the person may still be reading the question.
+                guard let self, self.localNetworkProbeID == id, self.localNetwork == .requesting else { return }
+                self.localNetwork = .unconfirmed
+                UserDefaults.standard.set(self.localNetwork.rawValue, forKey: Self.localNetworkStateKey)
             }
         }
         localNetworkTimeout = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 12.0, execute: timeout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + localNetworkPatience, execute: timeout)
     }
 
     func openSystemSettings() {
@@ -202,10 +169,9 @@ final class PermissionCoordinator: ObservableObject {
 
     private func refreshBackgroundRefreshStatus() {
 #if canImport(UIKit)
-        let enabled = UserDefaults.standard.object(forKey: "backgroundRefreshEnabled") as? Bool ?? true
         switch UIApplication.shared.backgroundRefreshStatus {
         case .available:
-            backgroundRefresh = enabled ? .granted : .disabled
+            backgroundRefresh = .granted
         case .denied, .restricted:
             backgroundRefresh = .denied
         @unknown default:
@@ -216,47 +182,19 @@ final class PermissionCoordinator: ObservableObject {
 #endif
     }
 
-    private func finishLocalNetworkProbe(with result: SidelinkPermissionState) {
-        localNetwork = result
-        if result == .granted || result == .denied {
-            UserDefaults.standard.set(result.rawValue, forKey: localNetworkStateKey)
+    private func receiveLocalNetworkAnswer(_ answer: LocalNetworkProbe.Answer) {
+        switch answer {
+        case .found: localNetwork = .granted
+        case .denied: localNetwork = .denied
+        case .failed: localNetwork = .unconfirmed
         }
-        cancelLocalNetworkProbe()
-    }
-
-    private func cancelLocalNetworkProbe() {
+        UserDefaults.standard.set(localNetwork.rawValue, forKey: Self.localNetworkStateKey)
+        // After a no it goes on, and sees when the person says yes after all.
+        guard answer != .denied else { return }
         localNetworkTimeout?.cancel()
-        localNetworkTimeout = nil
-        localNetworkBrowser?.cancel()
-        localNetworkBrowser = nil
-        localNetworkDialogTrigger?.cancel()
-        localNetworkDialogTrigger = nil
-    }
-
-    /// Creates a brief UDP connection to the mDNS multicast address.  On iOS
-    /// this reliably triggers the Local Network permission dialog even when
-    /// NWBrowser alone does not (common on first app launch).
-    private func triggerLocalNetworkDialogViaMulticast() {
-        localNetworkDialogTrigger?.cancel()
-        let connection = NWConnection(host: "224.0.0.251", port: 5353, using: .udp)
-        connection.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .ready:
-                // Send a tiny packet so the network stack actually transmits on
-                // the local interface, which is what iOS gates behind the dialog.
-                let emptyPacket = Data([0])
-                connection.send(content: emptyPacket, completion: .contentProcessed { _ in
-                    connection.cancel()
-                    Task { @MainActor in self?.localNetworkDialogTrigger = nil }
-                })
-            case .failed, .cancelled:
-                Task { @MainActor in self?.localNetworkDialogTrigger = nil }
-            default:
-                break
-            }
-        }
-        localNetworkDialogTrigger = connection
-        connection.start(queue: .global(qos: .userInitiated))
+        localNetworkProbe?.cancel()
+        localNetworkProbe = nil
+        localNetworkProbeID = nil
     }
 
     private static func mapNotificationStatus(_ status: UNAuthorizationStatus) -> SidelinkPermissionState {
@@ -270,10 +208,5 @@ final class PermissionCoordinator: ObservableObject {
         @unknown default:
             return .unknown
         }
-    }
-
-    private static func isPolicyDenied(_ error: NWError) -> Bool {
-        let description = String(describing: error).lowercased()
-        return description.contains("policydenied") || description.contains("denied")
     }
 }

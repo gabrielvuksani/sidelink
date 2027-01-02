@@ -1,0 +1,4 @@
+-r requirements-python.txt
+
+Pillow==12.3.0
+pyinstaller==6.21.0

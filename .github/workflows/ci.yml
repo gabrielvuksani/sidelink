@@ -21,30 +21,22 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        # Node 22 (npm 11) fixes a known optional-dependencies-not-installed
-        # bug in npm 10 that caused platform-specific rollup binaries
-        # (@rollup/rollup-linux-x64-gnu, @rollup/rollup-win32-x64-msvc, etc.)
-        # to silently fail to install during `npm ci`.
-        # See https://github.com/npm/cli/issues/4828 for the upstream issue.
-        node: [22]
+        # Keep the host runtime aligned with .nvmrc.
+        node: ['22.23.1']
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js ${{ matrix.node }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
           cache: npm
 
       - name: Install dependencies
-        # Node 22 still ships npm 10 which demands a react@18 peer-dep
-        # tree absent from our npm-11-generated lock file. `npx -y npm@11`
-        # downloads npm 11 on the fly without disturbing the Node-bundled
-        # shim — more reliable than `npm install -g` or corepack activate,
-        # both of which had their own failure modes on GitHub runners.
-        run: npx -y npm@11 ci
+        # Use the lockfile's npm version without changing the runner's global npm.
+        run: npx --yes --package=npm@11.17.0 -c 'npm ci'
 
       - name: Rebuild native modules
         run: npm rebuild better-sqlite3
@@ -63,7 +55,7 @@ jobs:
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-results-${{ matrix.os }}
           path: test-results/
@@ -74,3 +66,124 @@ jobs:
 
       - name: Docs build check
         run: npm run docs:build
+
+  python-tests:
+    name: Python tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Install the hashed runtime lock
+        run: |
+          python -m pip install --require-hashes -r python-bundle/requirements-bootstrap.lock
+          python -m pip install --no-build-isolation --require-hashes -r python-bundle/requirements.lock
+
+      - name: Run the Python tests
+        run: python -m unittest discover -s tests/python
+
+  # The other tests use stand-ins for codesign and the keychain. These sign a small
+  # app for real, with a made-up certificate that only the last computer trusts.
+  # Windows and Linux have no codesign, so a Mac makes the app for them, and in the
+  # end Apple's codesign judges all of them.
+  app-to-sign:
+    name: Make an app to sign
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22.23.1'
+          cache: npm
+
+      - name: Install dependencies
+        run: npx --yes --package=npm@11.17.0 -c 'npm ci --ignore-scripts'
+
+      - name: Make the app and the certificates
+        run: npx tsx scripts/check-mac-signing.ts make to-sign
+
+      - name: Hand them on
+        uses: actions/upload-artifact@v7
+        with:
+          name: app-to-sign
+          path: to-sign/
+          retention-days: 1
+          if-no-files-found: error
+
+  signing-elsewhere:
+    name: Sign an app (${{ matrix.os }})
+    needs: app-to-sign
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22.23.1'
+          cache: npm
+
+      - name: Install dependencies
+        run: npx --yes --package=npm@11.17.0 -c 'npm ci --ignore-scripts'
+
+      - name: Take the app
+        uses: actions/download-artifact@v8
+        with:
+          name: app-to-sign
+          path: to-sign/
+
+      - name: Sign it
+        run: npx tsx scripts/check-mac-signing.ts sign to-sign
+
+      - name: Hand it on
+        uses: actions/upload-artifact@v7
+        with:
+          name: signed-${{ matrix.os }}
+          path: |
+            to-sign/linux.ipa
+            to-sign/win32.ipa
+          retention-days: 1
+          if-no-files-found: error
+
+  mac-signing:
+    name: Sign an app on a Mac
+    needs: signing-elsewhere
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22.23.1'
+          cache: npm
+
+      - name: Install dependencies
+        run: npx --yes --package=npm@11.17.0 -c 'npm ci --ignore-scripts'
+
+      - name: Take what was signed elsewhere
+        uses: actions/download-artifact@v8
+        with:
+          path: signed/
+          merge-multiple: true
+
+      - name: Sign with the PATH an app opened from Finder gets, and judge
+        run: npx tsx scripts/check-mac-signing.ts judge signed

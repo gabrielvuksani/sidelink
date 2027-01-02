@@ -1,120 +1,48 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api, type TrustedSourceRecord, type CommunitySourceRecord } from '../lib/api';
 import { getErrorMessage } from '../lib/errors';
 import { usePageRefresh } from '../hooks/usePageRefresh';
 import { useToast } from '../components/Toast';
 import { useConfirm } from '../components/ConfirmModal';
 import { EmptyState, PageHeader, SearchInput, SectionHeading } from '../components/Shared';
-import { getUiSnapshot, setUiSnapshot } from '../lib/ui-snapshot-cache';
-import { safeHttpsUrl, untrustedImgProps } from '../lib/safe-url';
-import type { SourceApp, SourceManifest, SourceScreenshot, UserSource } from '../../../shared/types';
-import {
-  SelfHostedEditor,
-  emptySelfHostedFormState,
-  emptySelfHostedManifest,
-  manifestToFormState,
-  type SelfHostedFormState,
-} from './SelfHostedEditor';
+import { LoadedList } from '../components/LoadedList';
+import { countText, useLoad, valueOf } from '../lib/loads';
+import { runWork, sourceImports } from '../lib/library-transfers';
+import { lists } from '../lib/lists';
+import { SourcePicture } from '../components/SourcePicture';
+import { sentence, sourceCategoryText } from '../lib/plain-words';
+import { useStore } from '../lib/store';
+import { sourceImageUrl, untrustedImgProps } from '../lib/safe-url';
+import type { SourceApp, SourceScreenshot, UserSource } from '../../../shared/types';
+import { SelfHostedEditor } from './SelfHostedEditor';
 
-type SourcesPageSnapshot = {
-  sources: UserSource[];
-  selfHostedText: string;
-  selfHostedForm: SelfHostedFormState;
-  combinedApps: SourceApp[];
-  trustedSources: TrustedSourceRecord[];
-};
+const APPS_AT_ONCE = 120;
 
 export default function SourcesPage() {
-  const warmSnapshot = getUiSnapshot<SourcesPageSnapshot>('page:sources');
-  const [sources, setSources] = useState<UserSource[]>(warmSnapshot?.data.sources ?? []);
-  const [loading, setLoading] = useState(!warmSnapshot);
+  const yours = useLoad(lists.sources);
+  const suggested = useLoad(lists.suggestedSources);
+  const sources = valueOf(yours, []);
   const [loadingCatalog, setLoadingCatalog] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [addingUrl, setAddingUrl] = useState('');
-  const [selfHostedText, setSelfHostedText] = useState(warmSnapshot?.data.selfHostedText ?? '');
-  const [selfHostedDirty, setSelfHostedDirty] = useState(false);
-  const [selfHostedForm, setSelfHostedForm] = useState<SelfHostedFormState>(warmSnapshot?.data.selfHostedForm ?? emptySelfHostedFormState());
-  const [combinedApps, setCombinedApps] = useState<SourceApp[]>(warmSnapshot?.data.combinedApps ?? []);
+  const importing = useStore(sourceImports);
   const [appSearch, setAppSearch] = useState('');
-  const [trustedSources, setTrustedSources] = useState<TrustedSourceRecord[]>(warmSnapshot?.data.trustedSources ?? []);
-  const [communitySources, setCommunitySources] = useState<CommunitySourceRecord[]>([]);
+  const [shownApps, setShownApps] = useState(APPS_AT_ONCE);
 
   const [expandedApp, setExpandedApp] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'browse' | 'configured' | 'self-hosted'>('browse');
-  const [sourceSearch, setSourceSearch] = useState('');
   const { toast } = useToast();
   const confirm = useConfirm();
 
-  useEffect(() => {
-    document.title = 'Sources - SideLink';
+  const reload = useCallback(async () => {
+    setLoadingCatalog(true);
+    await Promise.all([lists.sources, lists.ownSource, lists.sourceApps, lists.suggestedSources].map((load) => load.read()));
+    setLoadingCatalog(false);
   }, []);
 
-  const syncSnapshot = (next: SourcesPageSnapshot) => {
-    setSources(next.sources);
-    setTrustedSources(next.trustedSources);
-    setSelfHostedText(next.selfHostedText);
-    setSelfHostedForm(next.selfHostedForm);
-    setCombinedApps(next.combinedApps);
-    setUiSnapshot('page:sources', next);
-  };
+  usePageRefresh(reload, { minIntervalMs: 20_000 });
 
-  const reload = async (force = false) => {
-    if (!sources.length && !selfHostedText) {
-      setLoading(true);
-    }
-    try {
-      const [sourceRes, selfHostedRes] = await Promise.all([
-        api.listSources({ bypassCache: force }),
-        api.getSelfHostedSource(),
-      ]);
-      const loadedManifest = selfHostedRes.data ?? emptySelfHostedManifest();
-      syncSnapshot({
-        sources: sourceRes.data ?? [],
-        trustedSources,
-        selfHostedText: JSON.stringify(loadedManifest, null, 2),
-        selfHostedForm: manifestToFormState(loadedManifest),
-        combinedApps,
-      });
-      setSelfHostedDirty(false);
-      setLoading(false);
-      setLoadingCatalog(true);
-
-      const [combinedRes, trustedSourceRes, communitySourceRes] = await Promise.all([
-        api.getCombinedSources({ bypassCache: force }),
-        api.listTrustedSources({ bypassCache: force }).catch(() => ({ data: [] as TrustedSourceRecord[] })),
-        api.listCommunitySources({ bypassCache: force }).catch(() => ({ data: [] as CommunitySourceRecord[] })),
-      ]);
-
-      setCommunitySources(communitySourceRes.data ?? []);
-
-      syncSnapshot({
-        sources: sourceRes.data ?? [],
-        trustedSources: trustedSourceRes.data ?? [],
-        selfHostedText: JSON.stringify(loadedManifest, null, 2),
-        selfHostedForm: manifestToFormState(loadedManifest),
-        combinedApps: combinedRes.data?.apps ?? [],
-      });
-    } catch (e: unknown) {
-      toast('error', getErrorMessage(e, 'Failed to load sources'));
-    } finally {
-      setLoading(false);
-      setLoadingCatalog(false);
-    }
-  };
-
-  usePageRefresh(reload, { initialForce: !warmSnapshot, minIntervalMs: 20_000 });
-
-  const enabledSources = useMemo(() => sources.filter((s) => s.enabled), [sources]);
-  const totalApps = useMemo(() => enabledSources.reduce((sum, s) => sum + (s.appCount ?? 0), 0), [enabledSources]);
-  const filteredSources = useMemo(() => {
-    const q = sourceSearch.trim().toLowerCase();
-    if (!q) return sources;
-    return sources.filter((s) =>
-      s.name.toLowerCase().includes(q)
-      || s.url.toLowerCase().includes(q),
-    );
-  }, [sources, sourceSearch]);
-  const filteredApps = useMemo(() => {
+  const matchingApps = (combinedApps: SourceApp[]) => {
     const q = appSearch.trim().toLowerCase();
     if (!q) return combinedApps;
     return combinedApps.filter((app) =>
@@ -122,23 +50,30 @@ export default function SourcesPage() {
       || app.bundleIdentifier.toLowerCase().includes(q)
       || (app.developerName ?? '').toLowerCase().includes(q),
     );
-  }, [combinedApps, appSearch]);
+  };
+
+  // The source that comes with SideLink is empty until it has been loaded, so "add one" is no help there.
+  const noApps = yours.state !== 'loaded' ? { title: 'No apps here' }
+    : yours.value.some((s) => s.enabled && !s.lastFetchedAt)
+      ? { title: 'Not loaded yet', description: 'Open Your sources above and press Refresh to see the apps.' }
+      : { title: 'No apps here', description: 'Add a source to see its apps.' };
 
   const onAdd = async () => {
     const trimmed = addingUrl.trim();
     if (!trimmed) {
-      toast('warning', 'Enter a source URL first');
+      toast('warning', 'Enter the address of a source first');
       return;
     }
 
     setBusy('add');
     try {
       await api.addSource(trimmed);
-      setAddingUrl('');
+      // The next address can be typed already.
+      setAddingUrl((now) => now.trim() === trimmed ? '' : now);
       toast('success', 'Source added');
       await reload();
     } catch (e: unknown) {
-      toast('error', getErrorMessage(e, 'Failed to add source'));
+      toast('error', getErrorMessage(e, 'Could not add source'));
     } finally {
       setBusy(null);
     }
@@ -151,7 +86,7 @@ export default function SourcesPage() {
       toast('success', `${communitySource.name} added`);
       await reload();
     } catch (e: unknown) {
-      toast('error', getErrorMessage(e, 'Failed to add community source'));
+      toast('error', getErrorMessage(e, 'Could not add community source'));
     } finally {
       setBusy(null);
     }
@@ -164,7 +99,7 @@ export default function SourcesPage() {
       toast('success', `${trustedSource.name} added`);
       await reload();
     } catch (e: unknown) {
-      toast('error', getErrorMessage(e, 'Failed to add trusted source'));
+      toast('error', getErrorMessage(e, 'Could not add trusted source'));
     } finally {
       setBusy(null);
     }
@@ -177,7 +112,7 @@ export default function SourcesPage() {
       toast('success', `Refreshed ${source.name}`);
       await reload();
     } catch (e: unknown) {
-      toast('error', getErrorMessage(e, 'Failed to refresh source'));
+      toast('error', getErrorMessage(e, 'The source was not refreshed'));
     } finally {
       setBusy(null);
     }
@@ -185,13 +120,14 @@ export default function SourcesPage() {
 
   const onRemove = async (source: UserSource) => {
     if (source.isBuiltIn) {
-      toast('warning', 'Built-in source cannot be removed');
+      toast('warning', 'This source comes with SideLink and cannot be removed');
       return;
     }
 
     const ok = await confirm({
-      title: 'Remove Source',
-      message: `Remove source "${source.name}"?`,
+      title: 'Remove source',
+      message: `Remove "${source.name}"? Its apps are no longer in Browse. App files you imported from it stay in Library.`,
+      details: [source.url],
       confirmLabel: 'Remove',
       danger: true,
     });
@@ -203,28 +139,7 @@ export default function SourcesPage() {
       toast('success', 'Source removed');
       await reload();
     } catch (e: unknown) {
-      toast('error', getErrorMessage(e, 'Failed to remove source'));
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const onSaveSelfHosted = async () => {
-    let parsed: SourceManifest;
-    try {
-      parsed = JSON.parse(selfHostedText) as SourceManifest;
-    } catch {
-      toast('error', 'Self-hosted manifest must be valid JSON');
-      return;
-    }
-
-    setBusy('self-hosted');
-    try {
-      await api.updateSelfHostedSource(parsed);
-      setSelfHostedDirty(false);
-      toast('success', 'Self-hosted source updated');
-    } catch (e: unknown) {
-      toast('error', getErrorMessage(e, 'Failed to save self-hosted source'));
+      toast('error', getErrorMessage(e, 'The source was not removed'));
     } finally {
       setBusy(null);
     }
@@ -233,44 +148,41 @@ export default function SourcesPage() {
   const onImportSourceApp = async (app: SourceApp) => {
     const downloadUrl = getDownloadUrl(app);
     if (!downloadUrl) {
-      toast('warning', 'This source app does not include a download URL');
+      toast('warning', 'This source has no download link for the app');
       return;
     }
 
-    setBusy(`import:${app.bundleIdentifier}`);
-    try {
-      const imported = await api.importIpaFromUrl(downloadUrl);
-      toast('success', `Imported ${imported.data?.bundleName ?? app.name}`);
-    } catch (e: unknown) {
-      toast('error', getErrorMessage(e, 'Failed to import source app'));
-    } finally {
-      setBusy(null);
-    }
+    const explain = (cause: unknown) => getErrorMessage(cause, 'The app was not imported');
+    const outcome = await runWork(sourceImports, app.bundleIdentifier, () => api.importIpaFromUrl(downloadUrl), explain);
+    if (!outcome) return;
+    if (outcome.ok) toast('success', `Imported ${outcome.value.data?.bundleName ?? app.name}`);
+    // Beside its app, when that is on screen. It can be another tab, or a search that leaves it out.
+    else if (!appsOnScreen.has(app.bundleIdentifier)) toast('error', `${app.name} was not imported. ${explain(outcome.cause)}`);
   };
 
   return (
     <div className="sl-page animate-fadeIn">
       <PageHeader
         eyebrow="Sources"
-        title="App Sources"
-        description="AltStore-compatible feeds, trusted sources, and self-hosted manifests."
+        title="Where apps come from"
+        description="A source is a list of apps you can import. SideLink reads the same kind AltStore does."
         stats={[
-          { label: 'Enabled Sources', value: enabledSources.length, tone: 'teal' },
-          { label: 'Visible Apps', value: totalApps, tone: 'sky' },
-          { label: 'Trusted Feeds', value: trustedSources.length, tone: 'amber' },
+          { label: 'Sources', value: countText(yours, (all) => all.filter((s) => s.enabled).length), tone: 'teal' },
+          { label: 'Apps', value: countText(yours, (all) => all.reduce((sum, s) => sum + (s.enabled ? s.appCount ?? 0 : 0), 0)), tone: 'sky' },
+          { label: 'Trusted sources', value: countText(suggested, ({ trusted }) => trusted.length), tone: 'amber' },
         ]}
       />
 
       {loadingCatalog && (
-        <div className="sl-card px-4 py-2 text-[12px] text-[var(--sl-muted)]">Refreshing combined source catalog...</div>
+        <div className="sl-card px-4 py-2 text-[12px] text-[var(--sl-muted)]">Loading apps from your sources...</div>
       )}
 
       <section className="sl-card p-4">
-        <h3 className="text-[13px] font-semibold text-[var(--sl-text)]">Add Source</h3>
-        <p className="mt-1 text-[12px] text-[var(--sl-muted)]">Paste any HTTP/HTTPS source manifest URL.</p>
+        <h3 className="text-[13px] font-semibold text-[var(--sl-text)]">Add source</h3>
+        <p className="mt-1 text-[12px] text-[var(--sl-muted)]">Paste the address of a source.</p>
         <div className="mt-3 flex flex-col gap-2 md:flex-row">
           <input
-            aria-label="Source URL"
+            aria-label="Address of the source"
             value={addingUrl}
             onChange={(e) => setAddingUrl(e.target.value)}
             placeholder="https://example.com/source.json"
@@ -281,7 +193,7 @@ export default function SourcesPage() {
             disabled={busy === 'add'}
             className="sl-btn-primary whitespace-nowrap"
           >
-            {busy === 'add' ? 'Adding...' : 'Add Source'}
+            {busy === 'add' ? 'Adding...' : 'Add source'}
           </button>
         </div>
       </section>
@@ -291,13 +203,14 @@ export default function SourcesPage() {
           <button
             key={tab}
             onClick={() => setActiveTab(tab)}
+            aria-pressed={activeTab === tab}
             className={`flex-1 rounded-lg px-4 py-2.5 text-[13px] font-medium transition-all ${
               activeTab === tab
-                ? 'bg-[var(--sl-accent)] text-white shadow-sm'
+                ? 'bg-[var(--sl-accent)] text-[var(--sl-bg)] shadow-sm'
                 : 'text-[var(--sl-muted)] hover:text-[var(--sl-text)] hover:bg-[var(--sl-surface-soft)]'
             }`}
           >
-            {tab === 'browse' ? 'Browse & Discover' : tab === 'configured' ? 'Configured Sources' : 'Self-Hosted Editor'}
+            {tab === 'browse' ? 'Browse' : tab === 'configured' ? 'Your sources' : 'Your own source'}
           </button>
         ))}
       </div>
@@ -305,24 +218,24 @@ export default function SourcesPage() {
       {activeTab === 'browse' && (
         <>
       <section className="sl-card p-4">
-        <h3 className="text-[13px] font-semibold text-[var(--sl-text)]">Trusted Sources</h3>
-        <p className="mt-1 text-[12px] text-[var(--sl-muted)]">One-click import for curated AltStore-compatible feeds.</p>
+        <h3 className="text-[13px] font-semibold text-[var(--sl-text)]">Trusted sources</h3>
+        <p className="mt-1 text-[12px] text-[var(--sl-muted)]">Sources SideLink suggests.</p>
 
         <div className="mt-3 space-y-2">
-          {trustedSources.length === 0 ? (
-            <p className="text-[12px] text-[var(--sl-muted)]">No trusted sources published yet.</p>
-          ) : trustedSources.map((source) => {
+          <LoadedList from={lists.suggestedSources} isEmpty={({ trusted }) => trusted.length === 0}
+            loading={<p className="text-[12px] text-[var(--sl-muted)]">Loading...</p>}
+            empty={<p className="text-[12px] text-[var(--sl-muted)]">There are none yet.</p>}
+          >
+          {({ trusted }) => trusted.map((source) => {
             const alreadyAdded = sources.some((candidate) => candidate.url === source.url);
             return (
               <div key={source.id} className="sl-card-soft flex flex-col gap-3 p-3 md:flex-row md:items-center md:justify-between">
                 <div className="flex items-center gap-3 min-w-0">
-                  {safeHttpsUrl(source.iconURL) ? (
-                    <img {...untrustedImgProps} src={safeHttpsUrl(source.iconURL) ?? undefined} alt="" className="w-9 h-9 rounded-xl shrink-0 bg-[var(--sl-surface-soft)]" onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }} />
-                  ) : (
+                  <SourcePicture url={source.iconURL} className="w-9 h-9 rounded-xl shrink-0 bg-[var(--sl-surface-soft)]">
                     <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--sl-accent)]/10 shrink-0">
                       <svg className="w-4 h-4 text-[var(--sl-accent)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}><path strokeLinecap="round" strokeLinejoin="round" d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z" /></svg>
                     </div>
-                  )}
+                  </SourcePicture>
                   <div className="min-w-0">
                     <p className="truncate text-sm font-semibold text-[var(--sl-text)]">{source.name}</p>
                     {source.description && (
@@ -337,21 +250,22 @@ export default function SourcesPage() {
                   className="sl-btn-primary sl-btn-sm disabled:opacity-40"
                   aria-label={alreadyAdded ? `${source.name} already added` : `Add ${source.name} source`}
                 >
-                  {alreadyAdded ? 'Added' : busy === `trusted:${source.id}` ? 'Adding...' : 'Add Source'}
+                  {alreadyAdded ? 'Added' : busy === `trusted:${source.id}` ? 'Adding...' : 'Add source'}
                 </button>
               </div>
             );
           })}
+          </LoadedList>
         </div>
       </section>
 
-      {communitySources.length > 0 && (
+      {suggested.state === 'loaded' && suggested.value.community.length > 0 && (
       <section className="sl-card p-4">
-        <h3 className="text-[13px] font-semibold text-[var(--sl-text)]">Community Sources</h3>
-        <p className="mt-1 text-[12px] text-[var(--sl-muted)]">Popular community-maintained sources. Add them with one click to discover more apps.</p>
+        <h3 className="text-[13px] font-semibold text-[var(--sl-text)]">Community sources</h3>
+        <p className="mt-1 text-[12px] text-[var(--sl-muted)]">Popular sources that other people keep.</p>
 
         <div className="mt-3 space-y-2">
-          {communitySources.map((cs) => {
+          {suggested.value.community.map((cs) => {
             const alreadyAdded = sources.some((candidate) => candidate.url === cs.url);
             return (
               <div key={cs.id} className="sl-card-soft flex flex-col gap-3 p-3 md:flex-row md:items-center md:justify-between">
@@ -363,7 +277,7 @@ export default function SourcesPage() {
                     <div className="flex items-center gap-2">
                       <p className="truncate text-sm font-semibold text-[var(--sl-text)]">{cs.name}</p>
                       {cs.category && (
-                        <span className="rounded-md border border-[var(--sl-border)] px-1.5 py-0.5 text-[10px] text-[var(--sl-muted)]">{cs.category}</span>
+                        <span className="rounded-md border border-[var(--sl-border)] px-1.5 py-0.5 text-[10px] text-[var(--sl-muted)]">{sourceCategoryText(cs.category)}</span>
                       )}
                     </div>
                     {cs.description && (
@@ -378,7 +292,7 @@ export default function SourcesPage() {
                   className="sl-btn-primary sl-btn-sm disabled:opacity-40"
                   aria-label={alreadyAdded ? `${cs.name} already added` : `Add ${cs.name} source`}
                 >
-                  {alreadyAdded ? 'Added' : busy === `community:${cs.id}` ? 'Adding...' : 'Add Source'}
+                  {alreadyAdded ? 'Added' : busy === `community:${cs.id}` ? 'Adding...' : 'Add source'}
                 </button>
               </div>
             );
@@ -388,18 +302,18 @@ export default function SourcesPage() {
       )}
 
       <section className="sl-card p-4">
-        <h3 className="text-[13px] font-semibold text-[var(--sl-text)]">Browse Source Apps</h3>
-        <p className="mt-1 text-[12px] text-[var(--sl-muted)]">Combined apps from all enabled sources. Import adds the IPA to your local library.</p>
+        <h3 className="text-[13px] font-semibold text-[var(--sl-text)]">Apps</h3>
+        <p className="mt-1 text-[12px] text-[var(--sl-muted)]">The apps of all your sources. Import puts one in Library.</p>
         <div className="mt-3">
           <SearchInput
             value={appSearch}
-            onChange={setAppSearch}
-            placeholder="Search by app name, bundle ID, or developer..."
+            onChange={(next) => { setAppSearch(next); setShownApps(APPS_AT_ONCE); }}
+            placeholder="Search by app, bundle ID or developer..."
           />
         </div>
 
-        <div className="mt-3">
-          {loading && filteredApps.length === 0 ? (
+        <div className="mt-3 space-y-2">
+          <LoadedList from={lists.sourceApps} loading={
             <div className="animate-fadeIn space-y-2">
               {[1, 2, 3].map((i) => (
                 <div key={i} className="sl-card-soft flex items-center justify-between p-3">
@@ -418,62 +332,58 @@ export default function SourcesPage() {
                 </div>
               ))}
             </div>
-          ) : filteredApps.length === 0 ? (
-            <EmptyState title="No source apps" description="Try adding/enabling more sources or adjust your search." />
-          ) : (
-            <div className="space-y-2">
-              {filteredApps.slice(0, 120).map((app) => {
+          } empty={<EmptyState {...noApps} />}>
+            {(combinedApps) => <div className="space-y-2">
+              {matchingApps(combinedApps).length === 0 && <EmptyState title="Nothing found" description="No app matches your search." />}
+              {matchingApps(combinedApps).slice(0, shownApps).map((app) => {
                 const downloadUrl = getDownloadUrl(app);
                 const version = app.versions?.[0]?.version ?? app.version ?? 'Unknown';
                 const isExpanded = expandedApp === app.bundleIdentifier;
+                const { isRunning: isImporting = false, problem = '' } = importing[app.bundleIdentifier] ?? {};
                 return (
                   <div key={app.bundleIdentifier}>
-                    <div
-                      className="sl-card-soft flex flex-col gap-3 p-3 md:flex-row md:items-center md:justify-between cursor-pointer hover:bg-[var(--sl-surface-soft)]"
-                      onClick={() => setExpandedApp(isExpanded ? null : app.bundleIdentifier)}
-                      role="button"
-                      tabIndex={0}
-                      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setExpandedApp(isExpanded ? null : app.bundleIdentifier); } }}
-                      aria-expanded={isExpanded}
-                      aria-label={`${isExpanded ? 'Collapse' : 'Expand'} ${app.name} details`}
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        {safeHttpsUrl(app.iconURL) ? (
-                          <img {...untrustedImgProps} src={safeHttpsUrl(app.iconURL) ?? undefined} alt="" className="w-10 h-10 rounded-xl shrink-0 bg-[var(--sl-surface-soft)]" onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }} />
-                        ) : (
+                    <div className="sl-card-soft flex items-center gap-2 p-1.5 hover:bg-[var(--sl-surface-soft)]">
+                      <button
+                        type="button"
+                        onClick={() => setExpandedApp(isExpanded ? null : app.bundleIdentifier)}
+                        aria-expanded={isExpanded}
+                        aria-label={`${isExpanded ? 'Hide' : 'Show'} ${app.name} details`}
+                        className="flex min-w-0 flex-1 items-center gap-3 rounded-lg p-1.5 text-left"
+                      >
+                        <SourcePicture url={app.iconURL} className="w-10 h-10 rounded-xl shrink-0 bg-[var(--sl-surface-soft)]">
                           <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--sl-surface-soft)] shrink-0">
                             <svg className="w-4 h-4 text-[var(--sl-muted)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}><path strokeLinecap="round" strokeLinejoin="round" d="M20.25 7.5l-.625 10.632a2.25 2.25 0 01-2.247 2.118H6.622a2.25 2.25 0 01-2.247-2.118L3.75 7.5M10 11.25h4M3.375 7.5h17.25c.621 0 1.125-.504 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125z" /></svg>
                           </div>
-                        )}
-                        <div className="min-w-0">
+                        </SourcePicture>
+                        <div className="min-w-0 flex-1">
                           <p className="truncate text-sm font-semibold text-[var(--sl-text)]">{app.name}</p>
                           <p className="truncate text-[11px] text-[var(--sl-muted)]">{app.bundleIdentifier}</p>
                           <p className="mt-0.5 text-[11px] text-[var(--sl-muted)]">
-                            {(app.developerName ?? 'Unknown developer')} -- v{version}
+                            {(app.developerName ?? 'Unknown developer')} · v{version}
                           </p>
                         </div>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <button
-                          onClick={(e) => { e.stopPropagation(); void onImportSourceApp(app); }}
-                          disabled={!downloadUrl || busy === `import:${app.bundleIdentifier}`}
-                          className="sl-btn-primary sl-btn-sm disabled:opacity-40"
-                          aria-label={`Import ${app.name}`}
-                        >
-                          {busy === `import:${app.bundleIdentifier}` ? 'Importing...' : 'Import IPA'}
-                        </button>
                         <svg
-                          className={`w-4 h-4 text-[var(--sl-muted)] transition-transform ${isExpanded ? 'rotate-180' : ''}`}
-                          fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}
+                          className={`w-4 h-4 shrink-0 text-[var(--sl-muted)] transition-transform ${isExpanded ? 'rotate-180' : ''}`}
+                          fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2} aria-hidden="true"
                         >
                           <path strokeLinecap="round" strokeLinejoin="round" d="M19.5 8.25l-7.5 7.5-7.5-7.5" />
                         </svg>
-                      </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void onImportSourceApp(app)}
+                        disabled={!downloadUrl || isImporting}
+                        className="sl-btn-primary sl-btn-sm mr-1.5 shrink-0 disabled:opacity-40"
+                        aria-label={`Import ${app.name}`}
+                      >
+                        {isImporting ? 'Importing...' : 'Import'}
+                      </button>
                     </div>
+                    <ImportProblem app={app} problem={problem} />
                     {isExpanded && (
                       <SourceAppDetail
                         app={app}
-                        busy={busy}
+                        isImporting={isImporting}
                         onImport={() => void onImportSourceApp(app)}
                         downloadUrl={downloadUrl}
                       />
@@ -481,30 +391,83 @@ export default function SourcesPage() {
                   </div>
                 );
               })}
-            </div>
-          )}
+              {matchingApps(combinedApps).length > shownApps && (
+                <div className="flex flex-wrap items-center justify-between gap-3 px-1 pt-1">
+                  <p className="text-[12px] text-[var(--sl-muted)]">{shownApps} of {matchingApps(combinedApps).length} apps</p>
+                  <button type="button" onClick={() => setShownApps((count) => count + APPS_AT_ONCE)} className="sl-btn-ghost sl-btn-sm">Show more</button>
+                </div>
+              )}
+            </div>}
+          </LoadedList>
         </div>
       </section>
         </>
       )}
 
       {activeTab === 'configured' && (
-      <section className="sl-card p-4">
-        <h3 className="text-[13px] font-semibold text-[var(--sl-text)]">Configured Sources</h3>
-        <p className="mt-1 text-[12px] text-[var(--sl-muted)]">Built-in and custom feeds currently tracked by SideLink.</p>
+        <YourSources
+          busy={busy}
+          onRefresh={(source) => void onRefresh(source)}
+          onRemove={(source) => void onRemove(source)}
+          onAddUrl={setAddingUrl}
+        />
+      )}
 
-        {sources.length > 3 && (
+      {/* An empty form would be saved over a source that is only not loaded. */}
+      {activeTab === 'self-hosted' && (
+        <LoadedList from={lists.ownSource} isEmpty={() => false} empty={null}
+          loading={<p className="text-[12px] text-[var(--sl-muted)]">Loading...</p>}
+        >
+          {(saved) => <SelfHostedEditor saved={saved} />}
+        </LoadedList>
+      )}
+    </div>
+  );
+}
+
+const appsOnScreen = new Set<string>();
+
+function ImportProblem({ app: { bundleIdentifier, name }, problem }: { app: SourceApp; problem: string }) {
+  useEffect(() => {
+    appsOnScreen.add(bundleIdentifier);
+    return () => { appsOnScreen.delete(bundleIdentifier); };
+  }, [bundleIdentifier]);
+  return problem ? <p role="alert" className="px-3 pb-1 pt-1.5 text-[12px] leading-5 text-red-300 [overflow-wrap:anywhere]">{name} was not imported. {sentence(problem)}</p> : null;
+}
+
+export function YourSources({ busy, onRefresh, onRemove, onAddUrl }: {
+  busy: string | null;
+  onRefresh: (source: UserSource) => void;
+  onRemove: (source: UserSource) => void;
+  onAddUrl: (url: string) => void;
+}) {
+  const sources = valueOf(useLoad(lists.sources), []);
+  const [sourceSearch, setSourceSearch] = useState('');
+  const filteredSources = useMemo(() => {
+    const q = sourceSearch.trim().toLowerCase();
+    if (!q) return sources;
+    return sources.filter((s) =>
+      s.name.toLowerCase().includes(q)
+      || s.url.toLowerCase().includes(q),
+    );
+  }, [sources, sourceSearch]);
+  return (
+      <section className="sl-card p-4">
+        <h3 className="text-[13px] font-semibold text-[var(--sl-text)]">Your sources</h3>
+        <p className="mt-1 text-[12px] text-[var(--sl-muted)]">The ones that come with SideLink, and the ones you added.</p>
+
+        {(sources.length > 3 || sourceSearch) && (
           <div className="mt-3">
             <SearchInput
               value={sourceSearch}
               onChange={setSourceSearch}
-              placeholder="Filter sources by name or URL..."
+              placeholder="Search by name or address..."
             />
           </div>
         )}
 
-        <div className="mt-3">
-          {loading ? (
+        <div className="mt-3 space-y-2">
+          <LoadedList from={lists.sources} loading={
             <div className="animate-fadeIn space-y-2">
               {[1, 2, 3].map((i) => (
                 <div key={i} className="sl-card-soft flex flex-col gap-3 p-3 md:flex-row md:items-center md:justify-between">
@@ -522,44 +485,44 @@ export default function SourcesPage() {
                 </div>
               ))}
             </div>
-          ) : sources.length === 0 ? (
+          } empty={
             <>
-              <EmptyState title="No sources configured" description="Add your first source URL above or try a popular source below." />
-              <PopularSourcesSuggestion onAddUrl={(url) => { setAddingUrl(url); setActiveTab('configured'); }} />
+              <EmptyState title="No sources yet" description="Add the address of one above, or choose a popular one below." />
+              <PopularSourcesSuggestion onAddUrl={onAddUrl} />
             </>
-          ) : (
-            <div className="space-y-2">
+          }>
+            {() => <div className="space-y-2">
               {filteredSources.length === 0 && sourceSearch ? (
                 <div className="sl-card-soft px-4 py-6 text-center">
-                  <p className="text-[13px] text-[var(--sl-muted)]">No sources matching &ldquo;{sourceSearch}&rdquo;</p>
+                  <p className="text-[13px] text-[var(--sl-muted)]">No sources match &ldquo;{sourceSearch}&rdquo;</p>
                 </div>
               ) : filteredSources.map((source) => (
                 <div key={source.id} className="sl-card-soft flex flex-col gap-3 p-3 md:flex-row md:items-center md:justify-between">
                   <div className="flex items-center gap-3 min-w-0">
-                    {source.iconURL ? (
-                      <img src={source.iconURL} alt="" className="w-9 h-9 rounded-xl shrink-0 bg-[var(--sl-surface-soft)]" onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }} />
-                    ) : (
+                    <SourcePicture url={source.iconURL} className="w-9 h-9 rounded-xl shrink-0 bg-[var(--sl-surface-soft)]">
                       <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--sl-surface-soft)] shrink-0">
                         <svg className="w-4 h-4 text-[var(--sl-muted)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}><path strokeLinecap="round" strokeLinejoin="round" d="M12 21a9.004 9.004 0 008.716-6.747M12 21a9.004 9.004 0 01-8.716-6.747M12 21c2.485 0 4.5-4.03 4.5-9S14.485 3 12 3m0 18c-2.485 0-4.5-4.03-4.5-9S9.515 3 12 3m0 0a8.997 8.997 0 017.843 4.582M12 3a8.997 8.997 0 00-7.843 4.582m15.686 0A11.953 11.953 0 0112 10.5c-2.998 0-5.74-1.1-7.843-2.918m15.686 0A8.959 8.959 0 0121 12c0 .778-.099 1.533-.284 2.253m0 0A17.919 17.919 0 0112 16.5c-3.162 0-6.133-.815-8.716-2.247m0 0A9.015 9.015 0 013 12c0-1.605.42-3.113 1.157-4.418" /></svg>
                       </div>
-                    )}
+                    </SourcePicture>
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
                         <p className="truncate text-sm font-semibold text-[var(--sl-text)]">{source.name}</p>
                         {source.isBuiltIn && <span className="rounded-md border border-[var(--sl-border)] px-1.5 py-0.5 text-[10px] text-[var(--sl-muted)]">Built-in</span>}
                         <span className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${source.enabled ? 'bg-emerald-500/10 text-emerald-400' : 'bg-[var(--sl-surface-soft)] text-[var(--sl-muted)]'}`}>
-                          {source.enabled ? 'Enabled' : 'Disabled'}
+                          {source.enabled ? 'On' : 'Off'}
                         </span>
                       </div>
                       <p className="truncate text-[11px] text-[var(--sl-muted)]">{source.url}</p>
                       <p className="mt-0.5 text-[11px] text-[var(--sl-muted)]">
-                        <span className="font-semibold text-[var(--sl-text)]">{source.appCount ?? 0}</span> app{(source.appCount ?? 0) === 1 ? '' : 's'} available
+                        {source.lastFetchedAt
+                          ? <><span className="font-semibold text-[var(--sl-text)]">{source.appCount ?? 0}</span> app{(source.appCount ?? 0) === 1 ? '' : 's'} available</>
+                          : 'Not loaded yet. Press Refresh to see its apps.'}
                       </p>
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
                     <button
-                      onClick={() => void onRefresh(source)}
+                      onClick={() => onRefresh(source)}
                       disabled={busy === `refresh:${source.id}`}
                       className="sl-btn-ghost sl-btn-sm"
                       aria-label={`Refresh ${source.name}`}
@@ -567,7 +530,7 @@ export default function SourcesPage() {
                       {busy === `refresh:${source.id}` ? 'Refreshing...' : 'Refresh'}
                     </button>
                     <button
-                      onClick={() => void onRemove(source)}
+                      onClick={() => onRemove(source)}
                       disabled={source.isBuiltIn || busy === `remove:${source.id}`}
                       className="sl-btn-danger sl-btn-sm disabled:opacity-40"
                       aria-label={`Remove ${source.name}`}
@@ -577,26 +540,10 @@ export default function SourcesPage() {
                   </div>
                 </div>
               ))}
-            </div>
-          )}
+            </div>}
+          </LoadedList>
         </div>
       </section>
-      )}
-
-      {activeTab === 'self-hosted' && (
-        <SelfHostedEditor
-          selfHostedText={selfHostedText}
-          setSelfHostedText={setSelfHostedText}
-          selfHostedDirty={selfHostedDirty}
-          setSelfHostedDirty={setSelfHostedDirty}
-          selfHostedForm={selfHostedForm}
-          setSelfHostedForm={setSelfHostedForm}
-          busy={busy}
-          onSave={onSaveSelfHosted}
-          onReload={() => void reload()}
-        />
-      )}
-    </div>
   );
 }
 
@@ -604,20 +551,20 @@ const POPULAR_SOURCES = [
   {
     name: 'AltStore',
     url: 'https://cdn.altstore.io/file/altstore/apps.json',
-    description: 'The official AltStore source with AltStore, Delta, and Clip.',
+    description: 'The source of AltStore, with AltStore, Delta and Clip.',
   },
   {
     name: 'SideStore',
     url: 'https://raw.githubusercontent.com/SideStore/SideStore/main/SideStore.json',
-    description: 'Community-driven alternative with additional apps and utilities.',
+    description: 'More apps and tools, kept by its community.',
   },
 ];
 
 function PopularSourcesSuggestion({ onAddUrl }: { onAddUrl: (url: string) => void }) {
   return (
     <div className="mt-4 sl-card p-4">
-      <SectionHeading eyebrow="Get Started" title="Popular Sources" />
-      <p className="text-[12px] text-[var(--sl-muted)] mb-3">Try adding one of these well-known AltStore-compatible sources to get started.</p>
+      <SectionHeading title="Popular sources" />
+      <p className="text-[12px] text-[var(--sl-muted)] mb-3">Well-known sources to begin with.</p>
       <div className="space-y-2">
         {POPULAR_SOURCES.map((source) => (
           <div key={source.url} className="sl-card-soft flex flex-col gap-3 p-3 md:flex-row md:items-center md:justify-between">
@@ -636,7 +583,7 @@ function PopularSourcesSuggestion({ onAddUrl }: { onAddUrl: (url: string) => voi
               className="sl-btn-primary sl-btn-sm whitespace-nowrap"
               aria-label={`Add ${source.name} source`}
             >
-              Add Source
+              Add source
             </button>
           </div>
         ))}
@@ -669,7 +616,7 @@ function collectScreenshots(app: SourceApp): string[] {
     }
   }
 
-  return urls;
+  return urls.flatMap((url) => sourceImageUrl(url) ?? []);
 }
 
 function formatBytes(bytes: number): string {
@@ -678,9 +625,9 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function SourceAppDetail({ app, busy, onImport, downloadUrl }: {
+function SourceAppDetail({ app, isImporting, onImport, downloadUrl }: {
   app: SourceApp;
-  busy: string | null;
+  isImporting: boolean;
   onImport: () => void;
   downloadUrl: string | null;
 }) {
@@ -697,19 +644,11 @@ function SourceAppDetail({ app, busy, onImport, downloadUrl }: {
       <div className="flex flex-col gap-4 md:flex-row">
         {/* Left column: icon and metadata */}
         <div className="flex flex-col items-center gap-3 md:w-48 shrink-0">
-          {safeHttpsUrl(app.iconURL) ? (
-            <img
-              {...untrustedImgProps}
-              src={safeHttpsUrl(app.iconURL) ?? undefined}
-              alt={`${app.name} icon`}
-              className="w-20 h-20 rounded-2xl bg-[var(--sl-surface-soft)]"
-              onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }}
-            />
-          ) : (
+          <SourcePicture url={app.iconURL} alt={`${app.name} icon`} className="w-20 h-20 rounded-2xl bg-[var(--sl-surface-soft)]">
             <div className="flex h-20 w-20 items-center justify-center rounded-2xl bg-[var(--sl-surface-soft)]">
               <svg className="w-8 h-8 text-[var(--sl-muted)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}><path strokeLinecap="round" strokeLinejoin="round" d="M20.25 7.5l-.625 10.632a2.25 2.25 0 01-2.247 2.118H6.622a2.25 2.25 0 01-2.247-2.118L3.75 7.5M10 11.25h4M3.375 7.5h17.25c.621 0 1.125-.504 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125z" /></svg>
             </div>
-          )}
+          </SourcePicture>
 
           <div className="text-center space-y-1">
             <p className="text-[12px] text-[var(--sl-muted)]">
@@ -732,23 +671,23 @@ function SourceAppDetail({ app, busy, onImport, downloadUrl }: {
             )}
             {minOS && (
               <p className="text-[12px] text-[var(--sl-muted)]">
-                <span className="font-semibold text-[var(--sl-text)]">Min iOS</span> {minOS}
+                <span className="font-semibold text-[var(--sl-text)]">Needs iOS</span> {minOS}
               </p>
             )}
             {app.category && (
               <p className="text-[12px] text-[var(--sl-muted)]">
-                <span className="font-semibold text-[var(--sl-text)]">Category</span> {app.category}
+                <span className="font-semibold text-[var(--sl-text)]">Category</span> {sourceCategoryText(app.category)}
               </p>
             )}
           </div>
 
           <button
             onClick={onImport}
-            disabled={!downloadUrl || busy === `import:${app.bundleIdentifier}`}
+            disabled={!downloadUrl || isImporting}
             className="sl-btn-primary w-full disabled:opacity-40"
             aria-label={`Import ${app.name}`}
           >
-            {busy === `import:${app.bundleIdentifier}` ? 'Importing...' : 'Import IPA'}
+            {isImporting ? 'Importing...' : 'Import'}
           </button>
         </div>
 
@@ -767,11 +706,11 @@ function SourceAppDetail({ app, busy, onImport, downloadUrl }: {
               <div className="flex gap-3 overflow-x-auto pb-2" style={{ scrollbarWidth: 'thin' }}>
                 {screenshots.map((url, i) => (
                   <img
+                    {...untrustedImgProps}
                     key={i}
                     src={url}
                     alt={`${app.name} screenshot ${i + 1}`}
                     className="h-64 w-auto rounded-lg bg-[var(--sl-surface-soft)] shrink-0 object-contain"
-                    loading="lazy"
                     onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }}
                   />
                 ))}
@@ -781,7 +720,7 @@ function SourceAppDetail({ app, busy, onImport, downloadUrl }: {
 
           {app.appPermissions?.entitlements && app.appPermissions.entitlements.length > 0 && (
             <div>
-              <h4 className="text-[12px] font-semibold text-[var(--sl-text)] mb-1">Entitlements</h4>
+              <h4 className="text-[12px] font-semibold text-[var(--sl-text)] mb-1">What the app asks for</h4>
               <div className="flex flex-wrap gap-1">
                 {app.appPermissions.entitlements.map((ent, i) => (
                   <span key={i} className="rounded-md bg-[var(--sl-surface-soft)] px-2 py-0.5 text-[10px] text-[var(--sl-muted)] font-mono">

@@ -24,11 +24,11 @@ struct OnboardingView: View {
     @ObservedObject var permissions: PermissionCoordinator
     @Binding var completed: Bool
 
-    @State private var step: Step = .welcome
+    @State var step: Step = .welcome
     @State private var pairingFocusTrigger = 0
     @State private var showPairingTroubleshooting = false
-    @AppStorage("backgroundRefreshEnabled") private var backgroundRefreshEnabled = true
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         NavigationStack {
@@ -66,7 +66,7 @@ struct OnboardingView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("SideLink")
                             .font(.system(size: 26, weight: .bold, design: .rounded))
-                        Text("iPhone companion")
+                        Text("On This Device")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Color.slAccent)
                     }
@@ -91,17 +91,22 @@ struct OnboardingView: View {
                             Text("\(item.rawValue + 1)")
                                 .font(.caption2.weight(.heavy).monospacedDigit())
                                 .foregroundStyle(item == step ? Color.slAccent : .secondary)
-                            Text(item.title)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(item == step ? .primary : .secondary)
+                            // Four names in a line break apart at large text sizes. The page has its own title.
+                            if !dynamicTypeSize.isAccessibilitySize {
+                                Text(item.title)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(item == step ? .primary : .secondary)
+                            }
                         }
                     }
                 }
             }
+            .accessibilityHidden(true)
 
             Text("Step \(step.rawValue + 1) of \(Step.allCases.count)")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                .accessibilityLabel("Step \(step.rawValue + 1) of \(Step.allCases.count), \(step.title)")
         }
         .padding(.horizontal, 24)
         .padding(.top, 14)
@@ -118,16 +123,16 @@ struct OnboardingView: View {
 
                     if showPairingTroubleshooting {
                         VStack(alignment: .leading, spacing: 6) {
-                            pairingTip(icon: "wifi", text: "Make sure your iPhone and desktop are on the same Wi-Fi network")
-                            pairingTip(icon: "desktopcomputer", text: "Confirm the SideLink desktop app is running and shows the pairing code")
-                            pairingTip(icon: "number", text: "Double-check the 6-digit code matches the one shown on your desktop")
-                            pairingTip(icon: "globe", text: "Try entering the backend URL manually if auto-discovery is not finding your desktop")
-                            pairingTip(icon: "arrow.clockwise", text: "Restart the desktop app and try a fresh pairing code")
+                            pairingTip(icon: "wifi", text: "Check that this device and your computer are on the same Wi-Fi")
+                            pairingTip(icon: "desktopcomputer", text: "Check that SideLink runs on your computer and shows the code")
+                            pairingTip(icon: "number", text: "Check that you typed the newest code")
+                            pairingTip(icon: "globe", text: "Type the address of your computer if it does not show up by itself")
+                            pairingTip(icon: "arrow.clockwise", text: "Quit SideLink on your computer, open it again and use a new code")
                         }
                         .padding(12)
                         .background(Color.slDanger.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
                     } else {
-                        Button("Show troubleshooting tips") {
+                        Button("It does not work?") {
                             withAnimation { showPairingTroubleshooting = true }
                         }
                         .font(.caption.weight(.semibold))
@@ -146,17 +151,8 @@ struct OnboardingView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.slAccent)
+            .sidelinkProminentButton()
             .padding(.horizontal, 24)
-
-            if step == .pairing && !model.isPaired {
-                Button("Continue without pairing") {
-                    step = .finish
-                }
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(.secondary)
-            }
         }
             .padding(.top, 8)
             .padding(.bottom, 16)
@@ -167,19 +163,19 @@ struct OnboardingView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 VStack(alignment: .leading, spacing: 14) {
-                    SidelinkSectionIntro(eyebrow: "Welcome", title: "Sideloading should feel deliberate", subtitle: "SideLink turns your iPhone into a premium control center for the desktop helper you already trust.")
+                    SidelinkSectionIntro(eyebrow: "Welcome", title: "Keep Your Apps Working", subtitle: "SideLink on your computer renews the apps you installed with it, while this device is on the same network.")
 
-                    HStack(spacing: 12) {
-                        SidelinkMetricTile(label: "Home", value: "Curated")
-                        SidelinkMetricTile(label: "Sources", value: "Pinned", tint: .slAccent2)
+                    SidelinkTileRow {
+                        SidelinkMetricTile(label: "Free: apps last", value: "7 days")
+                        SidelinkMetricTile(label: "Free: per device", value: "3 apps", tint: .slAccent2)
                     }
                 }
                 .liquidPanel()
 
                 VStack(spacing: 12) {
-                    onboardingFeatureRow(icon: "sparkles", title: "Beautiful discovery", message: "A real home feed, separate search, and source-powered app discovery.")
-                    onboardingFeatureRow(icon: "arrow.triangle.2.circlepath", title: "Reliable refresh", message: "Track installed apps, expiry, and background refresh status from one place.")
-                    onboardingFeatureRow(icon: "checkmark.shield", title: "One signing identity", message: "SideLink keeps one primary Apple ID in charge by default so installs stay predictable.")
+                    onboardingFeatureRow(icon: "arrow.triangle.2.circlepath", title: "Your computer renews them", message: "Apps signed with a free Apple Account stop opening after 7 days. SideLink on your computer can renew them before that.")
+                    onboardingFeatureRow(icon: "square.stack.3d.up", title: "3 Apps per Device", message: "With a free Apple Account a device can hold 3 apps at once, and this SideLink app is one of them.")
+                    onboardingFeatureRow(icon: "link", title: "Pair Once", message: "Pair this device with SideLink on your computer one time. After that, Today shows when each app expires and what needs you.")
                 }
             }
             .padding(.horizontal, 24)
@@ -197,14 +193,13 @@ struct OnboardingView: View {
                 permissionCard(
                     title: "Notifications",
                     icon: "bell.badge",
-                    description: "Let SideLink tell you when background refresh succeeds or fails.",
+                    description: "SideLink tells you when it asked your computer to renew apps, or could not reach it.",
                     state: permissions.notifications,
-                    tint: .slAccent
+                    tint: .slAccent,
+                    usesDefaultAccent: true
                 ) {
                     Task {
                         await permissions.requestNotificationsIfNeeded()
-                        backgroundRefreshEnabled = true
-                        BackgroundRefreshCoordinator.shared.setBackgroundRefreshEnabled(true)
                         await permissions.refreshStatuses()
                     }
                 }
@@ -212,7 +207,7 @@ struct OnboardingView: View {
                 permissionCard(
                     title: "Local Network",
                     icon: "dot.radiowaves.left.and.right",
-                    description: "Needed to discover your desktop helper automatically and keep nearby desktops visible for manual code entry.",
+                    description: "SideLink needs it to find your computer and talk to it.",
                     state: permissions.localNetwork,
                     tint: .slSuccess
                 ) {
@@ -222,7 +217,7 @@ struct OnboardingView: View {
                 permissionCard(
                     title: "Background Refresh",
                     icon: "clock.arrow.circlepath",
-                    description: "Keep refreshes running in the background so expiring apps can be renewed automatically.",
+                    description: "This device can ask your computer to renew apps that are due while you do something else.",
                     state: permissions.backgroundRefresh,
                     tint: .slWarning
                 ) {
@@ -236,13 +231,13 @@ struct OnboardingView: View {
     }
 
     private var permissionsIntroCard: some View {
-        SidelinkSectionIntro(eyebrow: "Permissions", title: "Prime the essentials up front", subtitle: "Request the permissions SideLink actually uses before pairing so discovery and notifications do not interrupt the flow later.")
+        SidelinkSectionIntro(eyebrow: "Permissions", title: "What SideLink May Do", subtitle: "SideLink uses these three. You can change them later in Settings.")
             .liquidPanel()
     }
 
     private var permissionSummaryStrip: some View {
         VStack(spacing: 12) {
-            HStack(spacing: 12) {
+            SidelinkTileRow {
                 permissionSummaryTile(title: "Notify", state: permissions.notifications)
                 permissionSummaryTile(title: "Network", state: permissions.localNetwork)
             }
@@ -254,30 +249,30 @@ struct OnboardingView: View {
             VStack(alignment: .leading, spacing: 18) {
                 SidelinkSectionIntro(
                     eyebrow: "Pairing",
-                    title: "Pair with your desktop helper",
-                    subtitle: "Start with the 6-digit code. Use QR only when the camera handoff is more convenient."
+                    title: "Pair with Your Computer",
+                    subtitle: "Open SideLink on your computer. It shows a 6-digit code and a QR code."
                 )
                 .liquidPanel()
                 .padding(.horizontal, 24)
 
                 VStack(alignment: .leading, spacing: 14) {
                     SidelinkSectionIntro(
-                        eyebrow: "Recommended",
-                        title: "Choose your desktop and enter its code",
-                        subtitle: "Manual code entry is the primary route now. It is faster when your desktop is already visible and keeps the backend address explicit."
+                        eyebrow: "With the code",
+                        title: "Choose Your Computer and Enter Its Code",
+                        subtitle: "Computers on your network show up here by themselves."
                     )
 
-                    HStack(spacing: 12) {
+                    SidelinkTileRow {
                         SidelinkStatusTile(
-                            label: "Discovery",
-                            value: model.discoveredBackends.isEmpty ? "Scanning" : "\(model.discoveredBackends.count) nearby",
-                            detail: model.discoveredBackends.isEmpty ? "Searching the local network" : "Tap one to fill the desktop URL",
+                            label: "Computers",
+                            value: model.discoveredBackends.isEmpty ? "Looking" : "\(model.discoveredBackends.count) found",
+                            detail: model.discoveredBackends.isEmpty ? "On your network" : "Tap yours below",
                             tint: .slAccent2
                         )
                         SidelinkStatusTile(
-                            label: "Route",
-                            value: "Code First",
-                            detail: "QR stays optional below",
+                            label: "Code",
+                            value: "6 digits",
+                            detail: "Or scan the QR code below",
                             tint: .slAccent
                         )
                     }
@@ -285,7 +280,7 @@ struct OnboardingView: View {
                     if model.discoveredBackends.isEmpty {
                         HStack(spacing: 12) {
                             ProgressView()
-                            Text("Scanning for nearby desktop helpers…")
+                            Text("Looking for your computer…")
                                 .foregroundStyle(.secondary)
                         }
                         .padding(18)
@@ -293,7 +288,7 @@ struct OnboardingView: View {
                         .sidelinkInsetPanel()
                     } else {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("Detected nearby")
+                            Text("Found on Your Network")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
 
@@ -321,6 +316,7 @@ struct OnboardingView: View {
                                     .sidelinkInsetPanel()
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(model.isPairing)
                             }
                         }
                     }
@@ -329,22 +325,23 @@ struct OnboardingView: View {
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .sidelinkField()
+                        .disabled(model.isPairing)
 
                     PairingCodeEntryView(
                         code: $model.pairingCode,
                         onSubmit: {
                             Task {
-                                await model.pair()
-                                if model.isPaired {
+                                let didPair = await model.pair()
+                                if didPair {
                                     step = .finish
                                 }
                             }
                         },
-                        isLoading: model.isLoading,
+                        isLoading: model.isLoading || model.isPairing,
                         autoFocus: false,
                         focusTrigger: pairingFocusTrigger,
                         showsHeader: false,
-                        buttonTitle: "Pair helper"
+                        buttonTitle: "Pair"
                     )
                 }
                 .padding(22)
@@ -353,14 +350,14 @@ struct OnboardingView: View {
 
                 VStack(alignment: .leading, spacing: 14) {
                     SidelinkSectionIntro(
-                        eyebrow: "Optional",
-                        title: "Use the desktop QR when you want camera handoff",
-                        subtitle: "QR fills the helper address and code instantly, but it is now a secondary shortcut rather than the default path."
+                        eyebrow: "With the camera",
+                        title: "Scan the QR Code",
+                        subtitle: "It holds the address of your computer and the code."
                     )
 
                     PairingPayloadActions(
-                        title: "Scan desktop QR",
-                        subtitle: "Open this only when scanning is quicker than entering the short code already shown on the desktop.",
+                        title: "Scan QR Code",
+                        subtitle: "Opens the camera.",
                         onScanned: { payload in
                             Task {
                                 let didPair = await model.pairUsingPayload(payload)
@@ -370,6 +367,7 @@ struct OnboardingView: View {
                             }
                         }
                     )
+                    .disabled(model.isPairing)
                 }
                 .padding(22)
                 .liquidPanel()
@@ -384,20 +382,20 @@ struct OnboardingView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 SidelinkSectionIntro(
-                    eyebrow: model.isPaired ? "Connected" : "All Set",
-                    title: model.isPaired ? "You're connected." : "You're ready to explore.",
+                    eyebrow: model.isPaired ? "Paired" : "All Set",
+                    title: model.isPaired ? "You're paired." : "You can look around.",
                     subtitle: model.isPaired
-                        ? "Home, Search, Sources, and Installed now keep your primary signing identity and target device visible while you work."
-                        : "You can start exploring now, then return to Settings any time to pair and add signing accounts."
+                        ? "This device can now show your apps and ask your computer to renew them."
+                        : "You can pair later in Settings. Without that, SideLink cannot show or renew your apps."
                 )
                 .liquidPanel()
                 .padding(.horizontal, 24)
 
                 VStack(spacing: 12) {
-                    onboardingFeatureRow(icon: "sparkles", title: "Home", message: "A featured storefront built from your source feeds and uploaded apps.")
-                    onboardingFeatureRow(icon: "magnifyingglass", title: "Search", message: "Dedicated search across both library IPAs and source apps.")
-                    onboardingFeatureRow(icon: "checkmark.shield", title: "Installed", message: "Import, sign, refresh, and manage the apps already on your device.")
-                    onboardingFeatureRow(icon: "square.stack.3d.up", title: "Sources", message: "Manage trusted feeds and browse AltStore-compatible app catalogs.")
+                    onboardingFeatureRow(icon: "sun.max.fill", title: "Today", message: "What needs you, and when your apps expire.")
+                    onboardingFeatureRow(icon: "magnifyingglass", title: "Search", message: "Find an app in Library and in your sources.")
+                    onboardingFeatureRow(icon: "checkmark.shield", title: "Installed", message: "The apps SideLink installed, and your app files.")
+                    onboardingFeatureRow(icon: "square.stack.3d.up", title: "Sources", message: "Lists of apps you can install.")
                 }
                 .padding(.horizontal, 24)
             }
@@ -411,11 +409,11 @@ struct OnboardingView: View {
         case .welcome:
             return "Continue"
         case .permissions:
-            return "Continue to Pairing"
+            return "Continue"
         case .pairing:
-            return model.isPaired ? "Continue" : "Skip Pairing For Now"
+            return model.isPaired ? "Continue" : "Pair Later"
         case .finish:
-            return "Enter SideLink"
+            return "Open SideLink"
         }
     }
 
@@ -464,9 +462,12 @@ struct OnboardingView: View {
         description: String,
         state: SidelinkPermissionState,
         tint: Color,
+        usesDefaultAccent: Bool = false,
         action: (() -> Void)?
     ) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let buttonTint: Color = state.isGranted ? .slSuccess : usesDefaultAccent ? .slAccent : tint
+
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
                 Image(systemName: icon)
                     .font(.title3)
@@ -491,14 +492,13 @@ struct OnboardingView: View {
 
             if let action {
                 Button(state.actionLabel) {
-                    if state == .denied || state == .disabled {
+                    if state == .denied {
                         permissions.openSystemSettings()
                     } else {
                         action()
                     }
                 }
-                    .buttonStyle(.borderedProminent)
-                    .tint(state.isGranted ? .slSuccess : tint)
+                    .sidelinkProminentButton(tint: buttonTint)
                     .disabled(state == .unavailable)
             } else {
                 Text(state.actionLabel)

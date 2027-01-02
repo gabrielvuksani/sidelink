@@ -1,57 +1,35 @@
-import path from 'node:path';
-import { Database } from '../src/server/state/database';
-import { createEncryptionProvider, deriveEncryptionKey } from '../src/server/utils/crypto';
+import { openDatabase } from '../src/server/context';
 import { LogService } from '../src/server/services/log-service';
 import { AuthService } from '../src/server/services/auth-service';
 
-const dbPath = process.env.SIDELINK_DB_PATH || path.resolve(process.cwd(), 'tmp/sidelink.sqlite');
-const requireEnv = process.argv.includes('--require-env');
-
-const encryption = createEncryptionProvider(deriveEncryptionKey());
-const db = new Database(dbPath, encryption);
-const logs = new LogService(db);
-const auth = new AuthService(db, logs);
+if (process.env.SIDELINK_ADMIN_RESET_ON_BOOT === '1') {
+  console.error('This command cannot change a login that exists. For a new password, see npm run auth:recover -- --help');
+  process.exit(1);
+}
 
 const username = process.env.SIDELINK_ADMIN_USERNAME || process.env.SIDELINK_ADMIN_USER || 'admin';
-const rawPassword = process.env.SIDELINK_ADMIN_PASSWORD || process.env.SIDELINK_ADMIN_PASS;
-const resetOnBoot = process.env.SIDELINK_ADMIN_RESET_ON_BOOT === '1';
+const password = process.env.SIDELINK_ADMIN_PASSWORD || process.env.SIDELINK_ADMIN_PASS;
 
-if (requireEnv && !rawPassword) {
-  console.error('Set SIDELINK_ADMIN_PASSWORD environment variable (--require-env mode)');
-  db.close();
-  process.exit(1);
-}
-
-if (!rawPassword) {
-  console.error('Set SIDELINK_ADMIN_PASSWORD environment variable');
-  db.close();
-  process.exit(1);
-}
-
-const password: string = rawPassword;
-
-async function bootstrap() {
-  // If reset-on-boot is requested, delete existing admin user first
-  if (resetOnBoot && auth.isSetupComplete()) {
-    db.prepare('DELETE FROM sessions').run();
-    db.prepare('DELETE FROM auth_attempts').run();
-    db.prepare('DELETE FROM users WHERE role = ?').run('admin');
-    console.log('  Reset existing admin user (SIDELINK_ADMIN_RESET_ON_BOOT=1)');
-  }
-
-  if (auth.isSetupComplete()) {
-    console.log(`Admin already exists — skipping bootstrap: ${dbPath}`);
+async function bootstrap(admin: { username: string; password: string }) {
+  const { db, dbPath } = await openDatabase();
+  try {
+    const auth = new AuthService(db, new LogService(db));
+    if (auth.isSetupComplete()) {
+      console.log(`There is already a SideLink login, so nothing was changed: ${dbPath}`);
+      return;
+    }
+    await auth.setupAdmin(admin.username, admin.password);
+    console.log(`SideLink login created: ${dbPath}`);
+  } finally {
     db.close();
-    return;
   }
-
-  await auth.setupAdmin(username, password);
-  db.close();
-  console.log(`Admin bootstrap complete: ${dbPath}`);
 }
 
-bootstrap().catch(err => {
-  console.error('Failed to bootstrap admin:', err);
-  db.close();
+if (!password) {
+  console.error(`Set SIDELINK_ADMIN_PASSWORD to the password you want${process.argv.includes('--require-env') ? ' (--require-env mode)' : ''}`);
+  process.exit(1);
+}
+bootstrap({ username, password }).catch(err => {
+  console.error('The login was not created:', err instanceof Error ? err.message : err);
   process.exit(1);
 });

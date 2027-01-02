@@ -5,15 +5,15 @@
 // node_modules/better-sqlite3/build/Release/ based on the current
 // platform, architecture, and runtime (Node vs Electron).
 //
-// This eliminates the need for Xcode CLI Tools / node-gyp at install
-// time — prebuilt binaries for supported platforms are committed to
-// the prebuilds/ directory.
+// A bundled binary must match the installed package version as well as
+// the runtime ABI. An ABI-compatible binary from an older release can
+// load successfully while silently running the wrong SQLite version.
 //
 // Usage:
 //   node scripts/install-native-prebuild.cjs [--runtime node|electron]
 //
 // Supported prebuilds:
-//   prebuilds/<platform>-<arch>/better_sqlite3.node.<runtime>-abi-<N>
+//   prebuilds/better-sqlite3-<version>/<platform>-<arch>/better_sqlite3.node.<runtime>-abi-<N>
 
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -46,7 +46,7 @@ function getNodeAbi() {
 
 function getElectronAbi() {
   const electronBin = resolveElectronBinary();
-  if (!fs.existsSync(electronBin)) return null;
+  if (!electronBin || !fs.existsSync(electronBin)) return null;
 
   const r = spawnSync(electronBin, ['-e', 'process.stdout.write(process.versions.modules)'], {
     cwd: rootDir,
@@ -55,7 +55,8 @@ function getElectronAbi() {
     timeout: 10_000,
   });
 
-  return r.status === 0 ? r.stdout.trim() : null;
+  const abi = r.status === 0 ? r.stdout.trim() : '';
+  return /^\d+$/.test(abi) ? abi : null;
 }
 
 /**
@@ -64,6 +65,9 @@ function getElectronAbi() {
  * @returns {boolean} true if installed
  */
 function installPrebuild(runtime) {
+  if (runtime !== 'node' && runtime !== 'electron') {
+    throw new Error(`Unsupported native runtime: ${runtime}`);
+  }
   const platform = process.platform;
   const arch = process.arch;
   const abi = runtime === 'electron' ? getElectronAbi() : getNodeAbi();
@@ -73,11 +77,12 @@ function installPrebuild(runtime) {
     return false;
   }
 
-  const prebuildDir = path.join(rootDir, 'prebuilds', `${platform}-${arch}`);
+  const { version } = require('better-sqlite3/package.json');
+  const prebuildDir = path.join(rootDir, 'prebuilds', `better-sqlite3-${version}`, `${platform}-${arch}`);
   const prebuildFile = path.join(prebuildDir, `better_sqlite3.node.${runtime}-abi-${abi}`);
 
   if (!fs.existsSync(prebuildFile)) {
-    console.warn(`[prebuild] No prebuild found for ${platform}-${arch} ${runtime} ABI ${abi}`);
+    console.warn(`[prebuild] No bundled better-sqlite3 ${version} prebuild for ${platform}-${arch} ${runtime} ABI ${abi}`);
     console.warn(`[prebuild] Expected: ${prebuildFile}`);
     return false;
   }

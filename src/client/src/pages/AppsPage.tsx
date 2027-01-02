@@ -1,4 +1,5 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { api } from '../lib/api';
 import { getErrorMessage } from '../lib/errors';
 import { usePageRefresh } from '../hooks/usePageRefresh';
@@ -6,36 +7,40 @@ import { useToast } from '../components/Toast';
 import { useConfirm } from '../components/ConfirmModal';
 import { useInstallModal } from '../components/InstallModal';
 import { PageHeader, EmptyState, SectionHeading, SearchInput, DropZone } from '../components/Shared';
-import { getUiSnapshot, setUiSnapshot } from '../lib/ui-snapshot-cache';
+import { FormError } from '../components/ErrorBox';
+import { LoadedList } from '../components/LoadedList';
+import { countText, useLoad, valueOf } from '../lib/loads';
+import { lists } from '../lib/lists';
+import { linkImport, runLinkImport, runUpload, upload } from '../lib/library-transfers';
+import { useStore } from '../lib/store';
+import { sentence } from '../lib/plain-words';
 import { formatFileSize } from '../lib/format';
+import { asButton } from '../lib/as-button';
+import { FileDeletion } from '../lib/delete-file';
 import type { IpaArtifact } from '../../../shared/types';
-import { UI_LIMITS } from '../../../shared/constants';
+import { IPA_TOO_LARGE_MESSAGE, UI_LIMITS } from '../../../shared/constants';
 
 const MAX_FILE_SIZE = UI_LIMITS.maxIpaFileSizeBytes;
 
 export default function AppsPage() {
-  const warmSnapshot = getUiSnapshot<IpaArtifact[]>('page:ipas');
-  const [ipas, setIpas] = useState<IpaArtifact[]>(warmSnapshot?.data ?? []);
-  const [loading, setLoading] = useState(!warmSnapshot);
+  const appFiles = useLoad(lists.appFiles);
   const [refreshing, setRefreshing] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const [uploadPct, setUploadPct] = useState(0);
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const { file: selectedFile, isRunning: uploading, percent: uploadPct, problem: uploadError } = useStore(upload);
+  const importing = useStore(linkImport);
+  const [params, setParams] = useSearchParams();
   const fileRef = useRef<HTMLInputElement>(null);
-  const ipasRef = useRef<IpaArtifact[]>(warmSnapshot?.data ?? []);
   const [searchQuery, setSearchQuery] = useState('');
-  const [importUrl, setImportUrl] = useState('');
-  const [importing, setImporting] = useState(false);
-  const [showUrlImport, setShowUrlImport] = useState(false);
   const [expandedIpa, setExpandedIpa] = useState<string | null>(null);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [deletion] = useState(() => new FileDeletion());
+  const isDeletionOpen = useStore(deletion.isBusy);
   const { toast } = useToast();
   const confirm = useConfirm();
   const { openInstall } = useInstallModal();
 
-  const filteredIpas = useMemo(() => {
+  const matching = (ipas: IpaArtifact[]) => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return ipas;
     return ipas.filter((ipa) =>
@@ -43,67 +48,42 @@ export default function AppsPage() {
       || ipa.bundleId.toLowerCase().includes(q)
       || (ipa.bundleShortVersion ?? '').toLowerCase().includes(q),
     );
-  }, [ipas, searchQuery]);
+  };
 
-  useEffect(() => { document.title = 'IPAs — SideLink'; }, []);
-
+  const changeImport = (part: Partial<ReturnType<typeof linkImport.get>>) => linkImport.set({ ...linkImport.get(), ...part });
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('import') === 'url') {
-      setShowUrlImport(true);
-      window.history.replaceState({}, '', '/apps');
-    }
+    if (params.get('import') !== 'url') return;
+    changeImport({ isOpen: true });
+    setParams({}, { replace: true });
+  }, [params, setParams]);
+
+  const reload = useCallback(async () => {
+    if (valueOf(lists.appFiles.get(), []).length > 0) setRefreshing(true);
+    await lists.appFiles.read();
+    setRefreshing(false);
   }, []);
 
-  useEffect(() => {
-    ipasRef.current = ipas;
-  }, [ipas]);
+  usePageRefresh(reload, { minIntervalMs: 20_000 });
 
-  const reload = useCallback((force = false) => {
-    if (!ipasRef.current.length) {
-      setLoading(true);
-    } else {
-      setRefreshing(true);
-    }
+  const whatCame = (ipa: IpaArtifact | undefined, otherwise: string) => ipa?.previousVersion
+    ? `Updated from v${ipa.previousVersion.version} (${formatFileSize(ipa.previousVersion.fileSize)}) to v${ipa.bundleShortVersion} (${formatFileSize(ipa.fileSize)})`
+    : otherwise;
 
-    api.listIpas({ bypassCache: force })
-      .then((response) => {
-        const nextIpas = response.data ?? [];
-        setIpas(nextIpas);
-        setUiSnapshot('page:ipas', nextIpas);
-      })
-      .finally(() => {
-        setLoading(false);
-        setRefreshing(false);
-      });
-  }, []);
-
-  usePageRefresh(reload, { initialForce: !warmSnapshot, minIntervalMs: 20_000 });
-
-  const upload = async (file: File) => {
-    if (uploading) return;
-    if (file.size > MAX_FILE_SIZE) {
-      toast('error', 'File too large — maximum 4 GB');
-      return;
-    }
-    setUploading(true);
-    setUploadPct(0);
-    try {
-      const res = await api.uploadIpa(file, setUploadPct);
-      const ipa = res.data;
-      if (ipa?.previousVersion) {
-        toast('success', `Updated from v${ipa.previousVersion.version} (${formatFileSize(ipa.previousVersion.fileSize)}) → v${ipa.bundleShortVersion} (${formatFileSize(ipa.fileSize)})`);
-      } else {
-        toast('success', `Uploaded ${file.name}`);
-      }
-      setSelectedFile(null);
-      void reload(true);
-    } catch (e: unknown) {
-      toast('error', getErrorMessage(e, 'Upload failed'));
-    } finally {
-      setUploading(false);
-      setUploadPct(0);
-      if (fileRef.current) fileRef.current.value = '';
+  const send = async (file: File) => {
+    if (upload.get().isRunning) return;
+    const explain = (cause: unknown) => getErrorMessage(cause, 'The upload failed');
+    const outcome = await runUpload(file, async (onPercent) => {
+      if (file.size > MAX_FILE_SIZE) throw new Error(IPA_TOO_LARGE_MESSAGE);
+      return api.uploadIpa(file, onPercent);
+    }, explain);
+    if (fileRef.current) fileRef.current.value = '';
+    if (!outcome) return;
+    if (outcome.ok) {
+      toast('success', whatCame(outcome.value.data, `Uploaded ${file.name}`));
+      void reload();
+    // On this page what went wrong stands below the file. Somewhere else it takes a message.
+    } else if (!upload.isWatched) {
+      toast('error', `${file.name} was not added. ${explain(outcome.cause)}`);
     }
   };
 
@@ -111,16 +91,14 @@ export default function AppsPage() {
     if (!files?.length || uploading) return;
     const f = files[0];
     if (!f.name.endsWith('.ipa')) {
-      toast('warning', 'Please select an .ipa file');
+      toast('warning', 'Choose an .ipa file');
       return;
     }
-    setSelectedFile(f);
-    upload(f);
+    void send(f);
   };
 
-  const handleClick = () => {
-    if (uploading) return;
-    fileRef.current?.click();
+  const chooseFile = () => {
+    if (!uploading) fileRef.current?.click();
   };
 
   const onDropFiles = (files: FileList) => {
@@ -128,40 +106,28 @@ export default function AppsPage() {
   };
 
   const handleImportUrl = async () => {
-    if (!importUrl.trim() || importing) return;
-    setImporting(true);
-    try {
-      const res = await api.importIpaFromUrl(importUrl.trim());
-      const ipa = res.data;
-      if (ipa?.previousVersion) {
-        toast('success', `Updated from v${ipa.previousVersion.version} (${formatFileSize(ipa.previousVersion.fileSize)}) → v${ipa.bundleShortVersion} (${formatFileSize(ipa.fileSize)})`);
-      } else {
-        toast('success', `Imported ${ipa?.bundleName ?? 'IPA'}`);
-      }
-      setImportUrl('');
-      setShowUrlImport(false);
-      reload(true);
-    } catch (e: unknown) {
-      toast('error', getErrorMessage(e, 'Import failed'));
-    } finally {
-      setImporting(false);
+    if (!linkImport.get().link.trim() || linkImport.get().isRunning) return;
+    const explain = (cause: unknown) => getErrorMessage(cause, 'The import failed');
+    const outcome = await runLinkImport(api.importIpaFromUrl, explain);
+    if (!outcome) return;
+    if (outcome.ok) {
+      const { data } = outcome.value;
+      toast('success', whatCame(data, `Imported ${data?.bundleName ?? 'the app file'}`));
+      void reload();
+    } else if (!linkImport.isWatched) {
+      toast('error', `The app from your link was not imported. ${sentence(explain(outcome.cause))} Library still shows it.`);
     }
   };
 
   const remove = async (ipa: IpaArtifact) => {
-    const ok = await confirm({
-      title: 'Delete IPA',
-      message: `Delete "${ipa.bundleName ?? ipa.originalName}"? This cannot be undone.`,
-      confirmLabel: 'Delete',
-      danger: true,
-    });
-    if (!ok) return;
     try {
-      await api.deleteIpa(ipa.id);
-      toast('success', 'IPA deleted');
-      void reload(true);
+      await deletion.start([ipa], confirm, async () => {
+        await api.deleteIpa(ipa.id);
+        toast('success', 'File deleted');
+        void reload();
+      });
     } catch (e: unknown) {
-      toast('error', getErrorMessage(e, 'Failed to delete IPA'));
+      toast('error', getErrorMessage(e, 'The file was not deleted'));
     }
   };
 
@@ -180,63 +146,59 @@ export default function AppsPage() {
   };
 
   const bulkDelete = async () => {
-    if (selectedIds.size === 0) return;
-    const ok = await confirm({
-      title: 'Delete Selected IPAs',
-      message: `Delete ${selectedIds.size} selected IPA${selectedIds.size !== 1 ? 's' : ''}? This cannot be undone.`,
-      confirmLabel: `Delete ${selectedIds.size}`,
-      danger: true,
-    });
-    if (!ok) return;
-    setBulkDeleting(true);
-    let deleted = 0;
-    for (const id of selectedIds) {
-      try {
-        await api.deleteIpa(id);
-        deleted++;
-      } catch {
-        /* continue with remaining */
-      }
+    const files = valueOf(appFiles, []).filter((ipa) => selectedIds.has(ipa.id));
+    try {
+      await deletion.start(files, confirm, async () => {
+        setBulkDeleting(true);
+        let deleted = 0;
+        for (const file of files) {
+          try {
+            await api.deleteIpa(file.id);
+            deleted++;
+          } catch (e: unknown) {
+            toast('error', `${file.bundleName ?? file.originalName} was not deleted. ${getErrorMessage(e, '')}`.trim());
+          }
+        }
+        if (deleted > 0) toast('success', `Deleted ${deleted} file${deleted !== 1 ? 's' : ''}`);
+        exitSelectionMode();
+        setBulkDeleting(false);
+        void reload();
+      });
+    } catch (e: unknown) {
+      toast('error', getErrorMessage(e, 'Could not check which apps need this'));
     }
-    toast('success', `Deleted ${deleted} IPA${deleted !== 1 ? 's' : ''}`);
-    exitSelectionMode();
-    setBulkDeleting(false);
-    void reload(true);
   };
 
   return (
     <div className="sl-page animate-fadeIn">
       <PageHeader
         eyebrow="Library"
-        title="IPA Library"
-        description="Upload, manage, and install apps from your local IPA collection."
+        title="Your app files"
+        description="Upload an app file (.ipa), then install it on a device."
         stats={[
-          { label: 'Library Size', value: ipas.length, tone: 'teal' },
-          { label: 'Upload State', value: uploading ? `${uploadPct}%` : 'Idle', tone: uploading ? 'amber' : 'slate' },
-          { label: 'Max File Size', value: '4 GB', tone: 'sky' },
+          { label: 'Files', value: countText(appFiles, (files) => files.length), tone: 'teal' },
+          { label: 'Upload', value: uploading ? `${uploadPct}%` : 'Not running', tone: uploading ? 'amber' : 'slate' },
+          { label: 'Largest file', value: UI_LIMITS.maxIpaFileSizeText, tone: 'sky' },
         ]}
       />
 
       <SectionHeading
         eyebrow="Upload"
-        title="Add new IPA"
+        title="Add an app file"
       />
 
       {refreshing && !uploading && (
-        <div className="sl-card px-4 py-2 text-[12px] text-[var(--sl-muted)]">Refreshing IPA library...</div>
+        <div className="sl-card px-4 py-2 text-[12px] text-[var(--sl-muted)]">Loading app files...</div>
       )}
 
       {/* Upload zone */}
       <DropZone onDrop={onDropFiles} accept=".ipa" className="cursor-pointer">
         <div
-          onClick={() => !uploading && handleClick()}
+          {...asButton(chooseFile, uploading)}
           className={`relative p-8 text-center transition-all ${
             uploading ? 'cursor-wait' : 'cursor-pointer'
           }`}
-          role="button"
-          tabIndex={0}
-          aria-label="Upload IPA file. Click or drag and drop an .ipa file here."
-          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleClick(); } }}
+          aria-label="Upload an app file. Click, or drop an .ipa file here."
         >
           <input
             ref={fileRef}
@@ -276,55 +238,59 @@ export default function AppsPage() {
                   <path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5" />
                 </svg>
               </div>
-              <p className="text-[14px] font-semibold text-[var(--sl-text)]">Drop an .ipa file here or click to browse</p>
-              <p className="text-[12px] text-[var(--sl-muted)] mt-1">Accepts .ipa files up to 4 GB</p>
+              <p className="text-[14px] font-semibold text-[var(--sl-text)]">Drop an app file (.ipa) here, or click to choose one</p>
+              <p className="text-[12px] text-[var(--sl-muted)] mt-1">Up to {UI_LIMITS.maxIpaFileSizeText}</p>
             </>
           )}
         </div>
       </DropZone>
+      <FormError id="upload-error" title="The file was not added" message={uploadError} className="mt-2" />
 
-      {!showUrlImport && (
+      {!importing.isOpen && (
         <button
-          onClick={() => setShowUrlImport(true)}
+          onClick={() => changeImport({ isOpen: true })}
           className="mt-2 flex items-center gap-1.5 text-[12px] text-[var(--sl-muted)] hover:text-[var(--sl-accent)] transition-colors"
         >
           <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
             <path strokeLinecap="round" strokeLinejoin="round" d="M13.19 8.688a4.5 4.5 0 011.242 7.244l-4.5 4.5a4.5 4.5 0 01-6.364-6.364l1.757-1.757m9.86-2.54a4.5 4.5 0 00-1.242-7.244l-4.5-4.5a4.5 4.5 0 00-6.364 6.364L4.34 8.798" />
           </svg>
-          Import from URL
+          Import from a link
         </button>
       )}
 
-      {showUrlImport && (
+      {importing.isOpen && (
         <div className="sl-card p-4 mt-2 animate-fadeInUp">
           <div className="flex items-center justify-between mb-3">
-            <h3 className="text-sm font-semibold text-[var(--sl-text)]">Import from URL</h3>
-            <button onClick={() => setShowUrlImport(false)} className="text-[var(--sl-muted)] hover:text-[var(--sl-text)]">
+            <h3 className="text-sm font-semibold text-[var(--sl-text)]">Import from a link</h3>
+            <button onClick={() => changeImport({ isOpen: false })} aria-label="Close" className="-m-2 rounded-md p-2 text-[var(--sl-muted)] hover:text-[var(--sl-text)]">
               <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" /></svg>
             </button>
           </div>
           <div className="flex gap-2">
             <input
               type="url"
-              value={importUrl}
-              onChange={e => setImportUrl(e.target.value)}
+              value={importing.link}
+              onChange={e => changeImport({ link: e.target.value })}
               onKeyDown={e => e.key === 'Enter' && handleImportUrl()}
               placeholder="https://example.com/app.ipa"
               className="sl-input flex-1"
+              aria-label="Link to an app file"
+              aria-describedby={importing.problem ? 'import-error' : undefined}
               autoFocus
             />
-            <button onClick={handleImportUrl} disabled={!importUrl.trim() || importing} className="sl-btn-primary sl-btn-sm">
-              {importing ? 'Importing...' : 'Import'}
+            <button onClick={handleImportUrl} disabled={!importing.link.trim() || importing.isRunning} className="sl-btn-primary sl-btn-sm">
+              {importing.isRunning ? 'Importing...' : 'Import'}
             </button>
           </div>
-          <p className="text-[11px] text-[var(--sl-muted)] mt-2">Paste a direct download URL to an .ipa file.</p>
+          <p className="text-[11px] text-[var(--sl-muted)] mt-2">Paste a link that leads straight to an .ipa file.</p>
+          <FormError id="import-error" title="The app was not imported" message={importing.problem} className="mt-3" />
         </div>
       )}
 
       {/* IPA list */}
-      {loading ? (
+      <LoadedList from={lists.appFiles} loading={
         <div className="animate-fadeIn space-y-2">
-          <SectionHeading eyebrow="Shelf" title="Ready to install" />
+          <SectionHeading eyebrow="Library" title="Ready to install" />
           {[1, 2, 3].map((i) => (
             <div key={i} className="sl-card flex items-center justify-between p-3.5">
               <div className="flex items-center gap-3 min-w-0">
@@ -345,52 +311,52 @@ export default function AppsPage() {
             </div>
           ))}
         </div>
-      ) : ipas.length === 0 ? (
+      } empty={
         <EmptyState
-          title="No IPAs yet"
-          description="Upload your first IPA to get started with sideloading apps to your device."
+          title="No app files yet"
+          description="Upload an app file (.ipa) to install it on your iPhone or iPad."
           icon={
             <svg className="w-10 h-10" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1}>
               <path strokeLinecap="round" strokeLinejoin="round" d="M20.25 7.5l-.625 10.632a2.25 2.25 0 01-2.247 2.118H6.622a2.25 2.25 0 01-2.247-2.118L3.75 7.5m8.25 3v6.75m0 0l-3-3m3 3l3-3M3.375 7.5h17.25c.621 0 1.125-.504 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125z" />
             </svg>
           }
           action={
-            <button onClick={handleClick} className="sl-btn-primary flex items-center gap-2" aria-label="Upload your first IPA file">
+            <button onClick={chooseFile} className="sl-btn-primary flex items-center gap-2" aria-label="Upload your first app file">
               <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" /></svg>
-              Upload your first IPA
+              Upload your first app file
             </button>
           }
         />
-      ) : (
-        <div className="space-y-2 stagger-children">
+      }>
+        {(ipas) => <div className="space-y-2 stagger-children">
           <SectionHeading
-            eyebrow="Shelf"
+            eyebrow="Library"
             title="Ready to install"
             action={
               <div className="flex items-center gap-2">
                 <button
                   onClick={() => selectionMode ? exitSelectionMode() : setSelectionMode(true)}
                   className={selectionMode ? 'sl-btn-ghost sl-btn-sm border border-[var(--sl-accent)] text-[var(--sl-accent)]' : 'sl-btn-ghost sl-btn-sm'}
-                  aria-label={selectionMode ? 'Cancel selection' : 'Select IPAs'}
+                  aria-label={selectionMode ? 'Cancel selection' : 'Select files'}
                 >
                   {selectionMode ? 'Cancel' : 'Select'}
                 </button>
-                <button onClick={() => openInstall()} className="sl-btn-primary sl-btn-sm" aria-label="Install an app from library">Install App</button>
+                <button onClick={() => openInstall()} className="sl-btn-primary sl-btn-sm" aria-label="Install an app from Library">Install app</button>
               </div>
             }
           />
-          {ipas.length > 3 && (
+          {(ipas.length > 3 || searchQuery) && (
             <SearchInput
               value={searchQuery}
               onChange={setSearchQuery}
-              placeholder="Search by name, bundle ID, or version..."
+              placeholder="Search by name, bundle ID or version..."
             />
           )}
-          {filteredIpas.length === 0 && searchQuery ? (
+          {matching(ipas).length === 0 && searchQuery ? (
             <div className="sl-card px-4 py-8 text-center">
-              <p className="text-[13px] text-[var(--sl-muted)]">No IPAs matching &ldquo;{searchQuery}&rdquo;</p>
+              <p className="text-[13px] text-[var(--sl-muted)]">No app files match &ldquo;{searchQuery}&rdquo;</p>
             </div>
-          ) : filteredIpas.map(ipa => (
+          ) : matching(ipas).map(ipa => (
             <div key={ipa.id} className={`sl-card sl-card-interactive group p-3.5 animate-fadeInUp ${selectionMode && selectedIds.has(ipa.id) ? 'ring-1 ring-[var(--sl-accent)]' : ''}`}>
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-3 min-w-0">
@@ -414,12 +380,12 @@ export default function AppsPage() {
                   )}
                   <div className="min-w-0">
                     <p className="text-[13px] font-semibold text-[var(--sl-text)] truncate">{ipa.bundleName ?? ipa.originalName}</p>
-                    <div className="flex items-center gap-2 mt-0.5">
+                    <div className="flex flex-wrap items-center gap-x-2 mt-0.5">
                       {ipa.bundleId && <span className="text-[11px] font-mono text-[var(--sl-muted)] truncate max-w-[180px]">{ipa.bundleId}</span>}
                       {ipa.bundleShortVersion && <span className="text-[11px] text-[var(--sl-muted)]">v{ipa.bundleShortVersion}</span>}
                       <span className="text-[11px] text-[var(--sl-muted)]">{formatFileSize(ipa.fileSize)}</span>
                       {(ipa.extensions?.length ?? 0) > 0 && (
-                        <span className="text-[11px] text-[var(--sl-accent)]">{ipa.extensions.length} ext{ipa.extensions.length > 1 ? 's' : ''}</span>
+                        <span className="text-[11px] text-[var(--sl-accent)]">{ipa.extensions.length} extension{ipa.extensions.length > 1 ? 's' : ''}</span>
                       )}
                     </div>
                   </div>
@@ -429,20 +395,22 @@ export default function AppsPage() {
                     <button
                       onClick={() => setExpandedIpa(expandedIpa === ipa.id ? null : ipa.id)}
                       className="text-[var(--sl-muted)] hover:text-[var(--sl-text)] transition-colors p-1"
-                      aria-label={expandedIpa === ipa.id ? 'Collapse details' : 'Expand details'}
+                      aria-label={expandedIpa === ipa.id ? 'Hide details' : 'Show details'}
                     >
                       <svg className={`w-4 h-4 transition-transform ${expandedIpa === ipa.id ? 'rotate-180' : ''}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M19.5 8.25l-7.5 7.5-7.5-7.5" /></svg>
                     </button>
                     <button
                       onClick={() => openInstall({ ipaId: ipa.id })}
-                      className="sl-btn-primary sl-btn-sm sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
+                      className="sl-btn-primary sl-btn-sm sl-hover-action transition-opacity"
                       aria-label={`Install ${ipa.bundleName ?? ipa.originalName}`}
                     >
                       Install
                     </button>
                     <button
                       onClick={() => remove(ipa)}
-                      className="sl-btn-danger sl-btn-xs sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
+                      // Not disabled while another one is asked about: that would take the focus away.
+                      aria-disabled={isDeletionOpen}
+                      className="sl-btn-danger sl-btn-xs sl-hover-action transition-opacity aria-disabled:opacity-50"
                       aria-label={`Delete ${ipa.bundleName ?? ipa.originalName}`}
                     >
                       Delete
@@ -455,7 +423,7 @@ export default function AppsPage() {
                   <div className="grid grid-cols-2 gap-3 text-[12px]">
                     <div><span className="text-[var(--sl-muted)]">Bundle ID</span><p className="font-mono text-[var(--sl-text)]">{ipa.bundleId}</p></div>
                     <div><span className="text-[var(--sl-muted)]">Version</span><p className="text-[var(--sl-text)]">{ipa.bundleShortVersion} ({ipa.bundleVersion})</p></div>
-                    <div><span className="text-[var(--sl-muted)]">Min iOS</span><p className="text-[var(--sl-text)]">{ipa.minOsVersion || 'Not specified'}</p></div>
+                    <div><span className="text-[var(--sl-muted)]">Needs iOS</span><p className="text-[var(--sl-text)]">{ipa.minOsVersion || 'Not stated'}</p></div>
                     <div><span className="text-[var(--sl-muted)]">Size</span><p className="text-[var(--sl-text)]">{formatFileSize(ipa.fileSize)}</p></div>
                   </div>
                   {ipa.extensions.length > 0 && (
@@ -470,7 +438,7 @@ export default function AppsPage() {
                   )}
                   {Object.keys(ipa.entitlements).length > 0 && (
                     <div>
-                      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--sl-muted)] mb-1">Entitlements</p>
+                      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--sl-muted)] mb-1">What the app asks for</p>
                       <div className="space-y-0.5">
                         {Object.entries(ipa.entitlements).map(([key, val]) => (
                           <div key={key} className="text-[12px] font-mono"><span className="text-[var(--sl-accent)]">{key}</span> <span className="text-[var(--sl-muted)]">= {JSON.stringify(val)}</span></div>
@@ -489,9 +457,9 @@ export default function AppsPage() {
             </div>
           ))}
 
-          {/* Floating bulk delete bar */}
+          {/* It stays in view while the list passes, and stands below the last file at the end. */}
           {selectionMode && selectedIds.size > 0 && (
-            <div className="fixed bottom-6 left-1/2 z-50 -translate-x-1/2 animate-fadeInUp">
+            <div className="sticky bottom-4 z-20 mx-auto w-fit animate-fadeInUp">
               <div className="flex items-center gap-3 rounded-2xl border border-[var(--sl-border)] bg-[var(--sl-surface)] px-5 py-3 shadow-2xl backdrop-blur-xl">
                 <span className="text-[13px] text-[var(--sl-text)]">{selectedIds.size} selected</span>
                 <button
@@ -500,13 +468,13 @@ export default function AppsPage() {
                   className="sl-btn-danger sl-btn-sm flex items-center gap-2"
                 >
                   {bulkDeleting && <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white/30 border-t-white" />}
-                  {bulkDeleting ? 'Deleting...' : `Delete Selected (${selectedIds.size})`}
+                  {bulkDeleting ? 'Deleting...' : `Delete selected (${selectedIds.size})`}
                 </button>
               </div>
             </div>
           )}
-        </div>
-      )}
+        </div>}
+      </LoadedList>
     </div>
   );
 }

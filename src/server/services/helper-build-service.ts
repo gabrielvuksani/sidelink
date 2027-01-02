@@ -2,12 +2,17 @@
 // Xcode build logic for the iOS helper IPA: team ID resolution,
 // build/export orchestration, and doctor diagnostics.
 
+import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import type { AppContext } from '../context';
 import { commandExists, runCommandStrict } from '../utils/command';
-import { getHelperIpaPath } from '../utils/paths';
+import { AppError, ValidationError } from '../utils/errors';
+import { keepAnswer, markOf } from '../utils/keep-answer';
+import { getBuiltHelperIpaPath, getHelperIpaPath } from '../utils/paths';
 import { diagnoseAppleRuntime } from '../apple/runtime-diagnostics';
 import { getHelperPairingState } from './helper-pairing-service';
 
@@ -63,12 +68,21 @@ export function isTeamResolutionBuildError(message: string): boolean {
   return /(No Account for Team|No profiles for|requires a development team|provisioning profile)/i.test(message);
 }
 
+/** Says which team Xcode could not use, and Xcode's own reason when there is one. */
+function teamError(teamId: string, message: string): AppError {
+  const reason = message.match(/error: (.+?)(?: \(in target .*\))?$/m)?.[1];
+  return new AppError('HELPER_TEAM_REFUSED', `Xcode could not build the iPhone app with the team ${teamId}`, 422,
+    reason ? `It says: ${reason}` : 'In Xcode, open Settings and then Accounts, and sign in with the Apple Account of this team.');
+}
+
 // ─── Team ID Resolution ──────────────────────────────────────────────
 
-export async function resolveHelperTeamId(ctx: AppContext, requestedTeamId?: string): Promise<TeamResolution> {
-  const fromRequest = normalizeTeamId(requestedTeamId);
-  if (fromRequest) {
-    return { teamId: fromRequest, source: 'request' };
+export async function resolveHelperTeamId(ctx: AppContext, requestedTeamId?: unknown, findSigningTeams = detectTeamIdsFromSigningIdentity): Promise<TeamResolution> {
+  const typed = String(requestedTeamId ?? '').trim();
+  if (typed) {
+    const teamId = normalizeTeamId(typed);
+    if (!teamId) throw new ValidationError('A team ID has 10 letters and numbers. Check the one you typed.');
+    return { teamId, source: 'request' };
   }
 
   const fromEnv = normalizeTeamId(process.env.SIDELINK_TEAM_ID);
@@ -92,17 +106,12 @@ export async function resolveHelperTeamId(ctx: AppContext, requestedTeamId?: str
     return { teamId: fromAnyAccount, source: 'apple-account-any' };
   }
 
-  const fromSigningIdentity = await detectTeamIdFromSigningIdentity();
+  const [fromSigningIdentity] = await findSigningTeams();
   if (fromSigningIdentity) {
     return { teamId: fromSigningIdentity, source: 'xcode-signing-identity' };
   }
 
   return { teamId: null, source: 'none' };
-}
-
-export async function detectTeamIdFromSigningIdentity(): Promise<string | null> {
-  const teamIds = await detectTeamIdsFromSigningIdentity();
-  return teamIds[0] ?? null;
 }
 
 export async function detectTeamIdsFromSigningIdentity(): Promise<string[]> {
@@ -130,7 +139,16 @@ export async function detectTeamIdsFromSigningIdentity(): Promise<string[]> {
   }
 }
 
-export async function listFallbackTeamIds(ctx: AppContext, preferredTeamId: string | null): Promise<string[]> {
+/** For the pages that ask every 15 seconds. A new certificate changes the keychain's file. */
+const keptSigningTeams = keepAnswer(
+  detectTeamIdsFromSigningIdentity,
+  () => markOf(path.join(os.homedir(), 'Library', 'Keychains', 'login.keychain-db')),
+  (teamIds) => teamIds.length > 0,
+);
+
+/** Other teams to try when Xcode cannot build with this one. Whoever typed a team wants that one and no other. */
+export async function listFallbackTeamIds(ctx: AppContext, { teamId: preferredTeamId, source }: TeamResolution): Promise<string[]> {
+  if (source === 'request') return [];
   const allCandidates = dedupeTeamIds([
     ...ctx.appleAccounts.list()
       .filter((account) => account.status === 'active')
@@ -157,13 +175,29 @@ export function buildCommandEnv(overrides?: Record<string, string>): Record<stri
 
 // ─── IPA Build & Import ──────────────────────────────────────────────
 
+type HelperSources = { projectDir: string; exportOptionsPath: string };
+type PairScripts = {
+  computeHelperSourceHash(root: string, sources: HelperSources): string;
+  getProvenancePath(ipa: string): string;
+  promoteHelperReleasePair(output: string, made: string, check: () => void): void;
+  verifyHelperProvenance(root: string, ipa: string, receipt: undefined, sourceHash: string): boolean;
+  writeHelperProvenance(root: string, ipa: string, signing: string, sourceHash: string, sources: HelperSources): unknown;
+};
+
+/** The app file and its receipt are made and swapped in by the same scripts as in an export. They lie beside the project. */
+function loadPairScripts(root: string): PairScripts {
+  const load = createRequire(path.join(root, 'package.json'));
+  return Object.assign({}, ...['write-build-manifest', 'write-helper-provenance', 'build-helper-artifact'].map((name) => load(`./scripts/${name}.cjs`)));
+}
+
+/** Builds in a folder of its own. The app from before stays until the new one is checked, and a file somebody set is only read. */
 export async function buildHelperIpa(teamId?: string, fallbackTeamIds: string[] = []): Promise<string | null> {
   if (process.platform !== 'darwin') {
-    throw new Error('Helper IPA build requires macOS with Xcode. Use a prebuilt helper IPA on this platform.');
+    throw new Error('Building the iPhone app needs a Mac with Xcode. Here you need a ready-made one.');
   }
 
   if (!(await commandExists('xcodebuild'))) {
-    throw new Error('xcodebuild is not available. Install full Xcode and open it once to finish setup.');
+    throw new Error('Xcode is missing. Install it and open it once.');
   }
 
   const helperProjectDir = process.env.SIDELINK_HELPER_PROJECT_DIR
@@ -183,22 +217,51 @@ export async function buildHelperIpa(teamId?: string, fallbackTeamIds: string[] 
   }
 
   if (!fs.existsSync(projectFile)) {
-    throw new Error('Missing iOS helper project. Ensure ios-helper/SidelinkHelper exists and includes SidelinkHelper.xcodeproj or project.yml.');
+    throw new Error('The project of the iPhone app is missing: ios-helper/SidelinkHelper, with SidelinkHelper.xcodeproj or project.yml.');
   }
 
-  const archivePath = path.join(process.cwd(), 'tmp', 'helper', 'SidelinkHelper.xcarchive');
-  const exportDir = path.join(process.cwd(), 'tmp', 'helper', 'export');
   const exportOptionsPlist = process.env.SIDELINK_HELPER_EXPORT_OPTIONS_PLIST
     ? path.resolve(process.env.SIDELINK_HELPER_EXPORT_OPTIONS_PLIST)
     : path.join(helperProjectDir, 'ExportOptions.plist');
 
   if (!fs.existsSync(exportOptionsPlist)) {
-    throw new Error(`Missing ExportOptions.plist at ${exportOptionsPlist}`);
+    throw new Error(`This file is missing: ${exportOptionsPlist}`);
   }
 
-  await fsPromises.mkdir(path.join(process.cwd(), 'tmp', 'helper'), { recursive: true });
-  await fsPromises.rm(exportDir, { recursive: true, force: true });
-  await fsPromises.mkdir(exportDir, { recursive: true });
+  const root = process.cwd();
+  const output = getBuiltHelperIpaPath();
+  const scripts = loadPairScripts(root);
+  if (fs.existsSync(output) !== fs.existsSync(scripts.getProvenancePath(output))) {
+    throw new Error(`${path.dirname(output)} holds only one of SidelinkHelper.ipa and SidelinkHelper.provenance.json. Move it away and try again.`);
+  }
+  const sources = { projectDir: helperProjectDir, exportOptionsPath: exportOptionsPlist };
+  const sourceHash = scripts.computeHelperSourceHash(root, sources);
+
+  await fsPromises.mkdir(path.dirname(output), { recursive: true });
+  const work = await fsPromises.mkdtemp(path.join(path.dirname(output), '.build-'));
+  try {
+    const made = path.join(work, 'SidelinkHelper.ipa');
+    const selectedTeamId = await exportHelperIpa(made, { projectFile, scheme, exportOptionsPlist }, teamId, fallbackTeamIds);
+    scripts.writeHelperProvenance(root, made, 'development-signed', sourceHash, sources);
+    scripts.promoteHelperReleasePair(output, made, () => {
+      if (!scripts.verifyHelperProvenance(root, output, undefined, sourceHash)) throw new Error('The finished app and its receipt do not belong together.');
+    });
+    return selectedTeamId;
+  } finally {
+    await fsPromises.rm(work, { recursive: true, force: true });
+  }
+}
+
+/** Has Xcode make this file, with one team after the other, and says which one it took. Everything else stays beside the file. */
+async function exportHelperIpa(
+  made: string,
+  { projectFile, scheme, exportOptionsPlist }: { projectFile: string; scheme: string; exportOptionsPlist: string },
+  teamId: string | undefined,
+  fallbackTeamIds: string[],
+): Promise<string | null> {
+  const archivePath = path.join(path.dirname(made), 'SidelinkHelper.xcarchive');
+  const exportDir = path.join(path.dirname(made), 'export');
+  await fsPromises.mkdir(exportDir);
 
   const candidates = dedupeTeamIds([
     normalizeTeamId(teamId),
@@ -249,9 +312,8 @@ export async function buildHelperIpa(teamId?: string, fallbackTeamIds: string[] 
       const message = err instanceof Error ? err.message : String(err);
       lastError = err instanceof Error ? err : new Error(message);
       const hasNext = i < candidateList.length - 1;
-      if (!hasNext || !isTeamResolutionBuildError(message)) {
-        throw lastError;
-      }
+      const isAboutTeam = isTeamResolutionBuildError(message);
+      if (!hasNext || !isAboutTeam) throw isAboutTeam && candidate ? teamError(candidate, message) : lastError;
     }
   }
 
@@ -259,22 +321,19 @@ export async function buildHelperIpa(teamId?: string, fallbackTeamIds: string[] 
     throw lastError;
   }
 
-  const helperIpaPath = getHelperIpaPath();
   const exportEntries = await fsPromises.readdir(exportDir);
   const ipaName = exportEntries.find((entry) => entry.toLowerCase().endsWith('.ipa'));
   if (!ipaName) {
-    throw new Error('xcodebuild export finished but no IPA was produced.');
+    throw new Error('Xcode finished, but made no app file.');
   }
 
-  const sourceIpaPath = path.join(exportDir, ipaName);
-  await fsPromises.mkdir(path.dirname(helperIpaPath), { recursive: true });
-  await fsPromises.copyFile(sourceIpaPath, helperIpaPath);
+  await fsPromises.rename(path.join(exportDir, ipaName), made);
 
   return selectedTeamId;
 }
 
 export async function importHelperIpaIntoLibrary(ctx: AppContext, helperIpaPath: string) {
-  const targetPath = path.join(ctx.uploadDir, `helper-${Date.now()}.ipa`);
+  const targetPath = path.join(ctx.uploadDir, `helper-${randomUUID()}.ipa`);
   await fsPromises.mkdir(ctx.uploadDir, { recursive: true });
   await fsPromises.copyFile(helperIpaPath, targetPath);
   return ctx.ipas.processUpload(targetPath, 'SidelinkHelper.ipa');
@@ -292,7 +351,7 @@ export async function buildHelperDoctorSnapshot(ctx: AppContext) {
 
   const hasXcodebuild = process.platform === 'darwin' ? await commandExists('xcodebuild') : false;
   const hasXcodegen = process.platform === 'darwin' ? await commandExists('xcodegen') : false;
-  const resolvedTeam = await resolveHelperTeamId(ctx);
+  const resolvedTeam = await resolveHelperTeamId(ctx, undefined, keptSigningTeams);
   const appleRuntime = await diagnoseAppleRuntime();
   const pairing = getHelperPairingState(ctx);
 

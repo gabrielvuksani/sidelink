@@ -1,18 +1,28 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import {
   api,
-  type Apple2FAChallenge,
   type AppleAppIdRecord,
   type AppleAppIdUsageRecord,
-  type AppleCertificateRecord,
 } from '../lib/api';
+import { certificateStatus, type CertificateStatus } from '../lib/plain-words';
+import { challengeAfter } from '../lib/apple-code';
+import { END_NOT_KNOWN, endTime } from '../lib/time-left';
 import { getErrorMessage } from '../lib/errors';
 import { usePageRefresh } from '../hooks/usePageRefresh';
+import { useAppleSignIn } from '../hooks/useAppleSignIn';
+import { useSSE } from '../hooks/useSSE';
 import { useToast } from '../components/Toast';
 import { useConfirm } from '../components/ConfirmModal';
+import { AppleCodeField } from '../components/AppleCodeField';
+import { ErrorBox, FormError } from '../components/ErrorBox';
+import { LoadedList } from '../components/LoadedList';
+import { countText, listIn, useLoad, valueOf } from '../lib/loads';
+import { appsOnDevices } from '../lib/delete-file';
+import { describeAccountRemoval } from '../../../shared/account-removal';
+import { lists } from '../lib/lists';
 import { StatusBadge, PageHeader, EmptyState, SectionHeading, ExpiryBadge, PasswordInput } from '../components/Shared';
-import { getUiSnapshot, setUiSnapshot } from '../lib/ui-snapshot-cache';
-import type { AppleAccount, DashboardState } from '../../../shared/types';
+import type { Apple2FAChallenge, AppleAccount, InstalledApp } from '../../../shared/types';
+import { CERTIFICATE_ENDS_SOON_DAYS, isCertificateOver } from '../../../shared/certificate';
 import { FREE_ACCOUNT_LIMITS, PAID_ACCOUNT_LIMITS } from '../../../shared/constants';
 
 /* ── Account type badge ─────────────────────────────────────────────── */
@@ -22,10 +32,11 @@ function AccountTypeBadge({ accountType }: { accountType: AppleAccount['accountT
     return (
       <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/20 bg-emerald-500/10 px-2 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-emerald-300">
         <svg className="w-2.5 h-2.5" fill="currentColor" viewBox="0 0 20 20"><path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.857-9.809a.75.75 0 00-1.214-.882l-3.483 4.79-1.88-1.88a.75.75 0 10-1.06 1.061l2.5 2.5a.75.75 0 001.137-.089l4-5.5z" clipRule="evenodd" /></svg>
-        Pro
+        Paid
       </span>
     );
   }
+  if (accountType !== 'free') return null;
   return (
     <span className="inline-flex items-center rounded-full border border-amber-500/20 bg-amber-500/10 px-2 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-amber-300">
       Free
@@ -39,66 +50,49 @@ function AccountLimitsInfo({ accountType }: { accountType: AppleAccount['account
     return (
       <div className="mt-2 flex flex-wrap gap-2">
         <span className="rounded-full border border-emerald-500/15 bg-emerald-500/[0.06] px-2 py-0.5 text-[10px] text-emerald-300">
-          Apps: Unlimited
+          No app limit
         </span>
         <span className="rounded-full border border-emerald-500/15 bg-emerald-500/[0.06] px-2 py-0.5 text-[10px] text-emerald-300">
-          App IDs: Unlimited
+          No App ID limit
         </span>
         <span className="rounded-full border border-emerald-500/15 bg-emerald-500/[0.06] px-2 py-0.5 text-[10px] text-emerald-300">
-          Cert: {limits.certExpiryDays}d
+          Apps last {limits.profileExpiryDays} days
         </span>
       </div>
     );
   }
+  if (accountType !== 'free') return null;
   const limits = FREE_ACCOUNT_LIMITS;
   return (
     <div className="mt-2 flex flex-wrap gap-2">
       <span className="rounded-full border border-amber-500/15 bg-amber-500/[0.06] px-2 py-0.5 text-[10px] text-amber-300">
-        {limits.maxAppsPerDevice} apps/device
+        {limits.maxAppsPerDevice} apps per device
       </span>
       <span className="rounded-full border border-amber-500/15 bg-amber-500/[0.06] px-2 py-0.5 text-[10px] text-amber-300">
-        {limits.maxAppIds} App IDs
+        {limits.maxNewAppIdsPerWeek} new App IDs in 7 days
       </span>
       <span className="rounded-full border border-amber-500/15 bg-amber-500/[0.06] px-2 py-0.5 text-[10px] text-amber-300">
-        Cert: {limits.certExpiryDays}d
+        Apps last {limits.profileExpiryDays} days
       </span>
     </div>
   );
 }
 
-/* ── Certificate status badge lookup ────────────────────────────────── */
+/* ── Certificate status ─────────────────────────────────────────────── */
 
-const certStatusConfig: Record<string, { label: string; classes: string }> = {
-  revoked: {
-    label: 'Revoked',
-    classes: 'border-[var(--sl-border)] bg-[var(--sl-surface)] text-[var(--sl-muted)]',
-  },
-  expired: {
-    label: 'Expired',
-    classes: 'border-red-500/20 bg-red-500/10 text-red-300',
-  },
-  expiring: {
-    label: 'Expiring',
-    classes: 'border-amber-500/20 bg-amber-500/10 text-amber-300',
-  },
-  active: {
-    label: 'Active',
-    classes: 'border-emerald-500/20 bg-emerald-500/10 text-emerald-300',
-  },
+const CERTIFICATE_LOOKS: Record<CertificateStatus, { badge: string; card: string }> = {
+  'Ended early': { badge: 'border-[var(--sl-border)] bg-[var(--sl-surface)] text-[var(--sl-muted)]', card: 'border-[var(--sl-border)] bg-[var(--sl-surface-soft)] opacity-60' },
+  Expired: { badge: 'border-red-500/20 bg-red-500/10 text-red-300', card: 'border-red-500/20 bg-red-500/[0.04]' },
+  'Not seen at Apple': { badge: 'border-amber-500/20 bg-amber-500/10 text-amber-300', card: 'border-amber-500/20 bg-amber-500/[0.04]' },
+  [END_NOT_KNOWN]: { badge: 'border-amber-500/20 bg-amber-500/10 text-amber-300', card: 'border-amber-500/20 bg-amber-500/[0.04]' },
+  'Ends soon': { badge: 'border-amber-500/20 bg-amber-500/10 text-amber-300', card: 'border-amber-500/20 bg-amber-500/[0.04]' },
+  Valid: { badge: 'border-emerald-500/20 bg-emerald-500/10 text-emerald-300', card: 'border-[var(--sl-border)] bg-[var(--sl-surface-soft)]' },
 };
 
-function getCertStatus(isRevoked: boolean, isExpired: boolean, isExpiring: boolean): string {
-  if (isRevoked) return 'revoked';
-  if (isExpired) return 'expired';
-  if (isExpiring) return 'expiring';
-  return 'active';
-}
-
-function CertStatusBadge({ status }: { status: string }) {
-  const cfg = certStatusConfig[status] ?? certStatusConfig.active;
+function CertStatusBadge({ status }: { status: CertificateStatus }) {
   return (
-    <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[9px] font-semibold uppercase tracking-wider ${cfg.classes}`}>
-      {cfg.label}
+    <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[9px] font-semibold uppercase tracking-wider ${CERTIFICATE_LOOKS[status].badge}`}>
+      {status}
     </span>
   );
 }
@@ -116,14 +110,11 @@ function CertTimeline({ cert }: { cert: { createdAt: string; expiresAt: string; 
 
   return (
     <div className="mt-2">
-      <div className="flex justify-between text-[11px] text-[var(--sl-muted)] mb-1">
-        <span>Created</span>
-        <span>{daysLeft > 0 ? `${daysLeft}d remaining` : 'Expired'}</span>
-      </div>
+      <p className="mb-1 text-[11px] text-[var(--sl-muted)]">Created {new Date(cert.createdAt).toLocaleDateString()}</p>
       <div className="h-2 rounded-full bg-white/[0.06] overflow-hidden">
         <div
           className={`h-full rounded-full transition-all ${
-            daysLeft <= 1 ? 'bg-[var(--sl-danger)]' : daysLeft <= 3 ? 'bg-[var(--sl-warning)]' : 'bg-[var(--sl-accent)]'
+            daysLeft <= 1 ? 'bg-[var(--sl-danger)]' : daysLeft <= CERTIFICATE_ENDS_SOON_DAYS ? 'bg-[var(--sl-warning)]' : 'bg-[var(--sl-accent)]'
           }`}
           style={{ width: `${pct}%` }}
         />
@@ -132,112 +123,55 @@ function CertTimeline({ cert }: { cert: { createdAt: string; expiresAt: string; 
   );
 }
 
-/* ── Page snapshot type ─────────────────────────────────────────────── */
-
-type AppleAccountsPageSnapshot = {
-  accounts: AppleAccount[];
-  usageByAccount: DashboardState['weeklyAppIdUsage'];
-  appIds: AppleAppIdRecord[];
-  appIdUsage: AppleAppIdUsageRecord[];
-  certificates: AppleCertificateRecord[];
-};
-
 export default function AppleAccountPage() {
-  const warmSnapshot = getUiSnapshot<AppleAccountsPageSnapshot>('page:apple');
-  const [accounts, setAccounts] = useState<AppleAccount[]>(warmSnapshot?.data.accounts ?? []);
-  const [usageByAccount, setUsageByAccount] = useState<DashboardState['weeklyAppIdUsage']>(warmSnapshot?.data.usageByAccount ?? {});
-  const [appIds, setAppIds] = useState<AppleAppIdRecord[]>(warmSnapshot?.data.appIds ?? []);
-  const [appIdUsage, setAppIdUsage] = useState<AppleAppIdUsageRecord[]>(warmSnapshot?.data.appIdUsage ?? []);
-  const [certificates, setCertificates] = useState<AppleCertificateRecord[]>(warmSnapshot?.data.certificates ?? []);
-  const [loading, setLoading] = useState(!warmSnapshot);
+  const accounts = useLoad(lists.accounts);
+  const appIds = useLoad(lists.appIds);
+  const certificates = useLoad(lists.certificates);
   const [loadingDetails, setLoadingDetails] = useState(false);
-  const [showSignIn, setShowSignIn] = useState(false);
-  const snapshotRef = useRef<AppleAccountsPageSnapshot>({
-    accounts: warmSnapshot?.data.accounts ?? [],
-    usageByAccount: warmSnapshot?.data.usageByAccount ?? {},
-    appIds: warmSnapshot?.data.appIds ?? [],
-    appIdUsage: warmSnapshot?.data.appIdUsage ?? [],
-    certificates: warmSnapshot?.data.certificates ?? [],
-  });
+  /** The Apple ID to start with, empty for a new one, null when the form is closed. */
+  const [signInAs, setSignInAs] = useState<string | null>(null);
 
-  useEffect(() => { document.title = 'Apple ID — SideLink'; }, []);
-
-  const syncSnapshot = useCallback((next: AppleAccountsPageSnapshot) => {
-    snapshotRef.current = next;
-    setAccounts(next.accounts);
-    setUsageByAccount(next.usageByAccount);
-    setAppIds(next.appIds);
-    setAppIdUsage(next.appIdUsage);
-    setCertificates(next.certificates);
-    setUiSnapshot('page:apple', next);
+  const reload = useCallback(async () => {
+    setLoadingDetails(true);
+    await Promise.all([lists.accounts, lists.appIds, lists.certificates].map((load) => load.read()));
+    setLoadingDetails(false);
   }, []);
 
-  const reload = useCallback(async (force = false) => {
-    if (!snapshotRef.current.accounts.length) {
-      setLoading(true);
-    }
+  usePageRefresh(reload, { minIntervalMs: 15_000 });
 
-    const [accountsResponse, dashboardResponse] = await Promise.all([
-      api.listAppleAccounts({ bypassCache: force }),
-      api.dashboard({ bypassCache: force }).catch(() => ({ data: { weeklyAppIdUsage: {} } as DashboardState })),
-    ]);
-
-    const coreSnapshot: AppleAccountsPageSnapshot = {
-      accounts: accountsResponse.data ?? [],
-      usageByAccount: dashboardResponse.data?.weeklyAppIdUsage ?? {},
-      appIds: snapshotRef.current.appIds,
-      appIdUsage: snapshotRef.current.appIdUsage,
-      certificates: snapshotRef.current.certificates,
-    };
-    syncSnapshot(coreSnapshot);
-    setLoading(false);
-    setLoadingDetails(true);
-
-    const [appIdsResponse, appIdUsageResponse, certificatesResponse] = await Promise.all([
-      api.listAppleAppIds(false, { bypassCache: force }).catch(() => ({ data: [] as AppleAppIdRecord[] })),
-      api.listAppleAppIdUsage({ bypassCache: force }).catch(() => ({ data: [] as AppleAppIdUsageRecord[] })),
-      api.listAppleCertificates({ bypassCache: force }).catch(() => ({ data: [] as AppleCertificateRecord[] })),
-    ]);
-
-    syncSnapshot({
-      accounts: coreSnapshot.accounts,
-      usageByAccount: coreSnapshot.usageByAccount,
-      appIds: appIdsResponse.data ?? [],
-      appIdUsage: appIdUsageResponse.data ?? [],
-      certificates: certificatesResponse.data ?? [],
-    });
-    setLoadingDetails(false);
-  }, [syncSnapshot]);
-
-  usePageRefresh(reload, { initialForce: !warmSnapshot, minIntervalMs: 15_000 });
+  useSSE({
+    'account-update': (data) => {
+      if (Array.isArray(data)) lists.accounts.arrived(data as AppleAccount[]);
+    },
+  });
 
   return (
     <div className="sl-page animate-fadeIn">
       <PageHeader
-        eyebrow="Signing Identity"
-        title="Apple Accounts"
-        description="Manage signing accounts, certificates, and App ID usage."
+        eyebrow="Apple Account"
+        title="Your Apple Accounts"
+        description="SideLink signs your apps with them. Your App IDs and certificates are here too."
         actions={(
-          <button onClick={() => setShowSignIn(true)} className="sl-btn-primary flex items-center gap-2">
+          <button onClick={() => setSignInAs('')} className="sl-btn-primary flex items-center gap-2">
             <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" /></svg>
-            Add Account
+            Add Apple Account
           </button>
         )}
         stats={[
-          { label: 'Accounts', value: accounts.length, tone: 'teal' },
-          { label: 'Active', value: accounts.filter((account) => account.status === 'active').length, tone: 'lime' },
-          { label: 'Certificates', value: certificates.length, tone: 'sky' },
-          { label: 'App IDs', value: appIds.length, tone: 'amber' },
+          { label: 'Apple Accounts', value: countText(accounts, (all) => all.length), tone: 'teal' },
+          { label: 'Signed in', value: countText(accounts, (all) => all.filter((account) => account.status === 'active').length), tone: 'lime' },
+          { label: 'Certificates', value: countText(certificates, (all) => all.length), tone: 'sky' },
+          { label: 'App IDs', value: countText(appIds, ({ ids }) => ids.length), tone: 'amber' },
         ]}
       />
 
-      {showSignIn && (
+      {signInAs !== null && (
         <div className="animate-fadeInUp">
-          <SignInForm onDone={() => { setShowSignIn(false); void reload(true); }} />
+          <SignInForm key={signInAs} initialAppleId={signInAs} onDone={() => { setSignInAs(null); void reload(); }} />
         </div>
       )}
 
-      {loading && accounts.length === 0 ? (
+      <LoadedList from={lists.accounts} loading={
         <div className="space-y-4 animate-fadeIn">
           {/* Account card skeletons */}
           {Array.from({ length: 2 }).map((_, i) => (
@@ -260,106 +194,105 @@ export default function AppleAccountPage() {
             <div className="sl-skeleton h-3 w-3/5" />
           </div>
         </div>
-      ) : accounts.length === 0 ? (
+      } empty={
         <EmptyState
-          title="No Apple ID added"
-          description="Add your Apple ID to sign and install apps on your devices."
+          title="No Apple Account added"
+          description="SideLink signs apps with your Apple Account, so it needs one before it can install anything."
           icon={<svg className="w-10 h-10" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1}><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 5.25a3 3 0 013 3m3 0a6 6 0 01-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1121.75 8.25z" /></svg>}
         />
-      ) : (
-        <div className="space-y-6 stagger-children">
+      }>
+        {(accounts) => <div className="space-y-6 stagger-children">
           {loadingDetails && (
-            <div className="sl-card px-4 py-2 text-[12px] text-[var(--sl-muted)]">Refreshing App IDs and certificate inventory...</div>
+            <div className="sl-card px-4 py-2 text-[12px] text-[var(--sl-muted)]">Loading App IDs and certificates...</div>
           )}
           <div className="space-y-2">
-            <SectionHeading eyebrow="Accounts" title="Signing roster" description="Each account card keeps weekly pressure, team identity, and re-auth state visible." />
+            <SectionHeading title="Apple Accounts" />
             {accounts.map(a => (
-              <AccountCard key={a.id} account={a} usageByAccount={usageByAccount} onRemove={reload} />
+              <AccountCard key={a.id} account={a} weeklyUsage={valueOf(appIds, null)?.usage.find((entry) => entry.accountId === a.id)} onRemove={reload} onEnterPassword={() => setSignInAs(a.appleId)} />
             ))}
           </div>
 
           <section className="sl-card p-5 space-y-4">
             <div>
               <h3 className="text-[13px] font-semibold text-[var(--sl-text)]">App IDs</h3>
-              <p className="mt-1 text-[12px] text-[var(--sl-muted)]">Track active identifiers and weekly free-account consumption.</p>
+              <p className="mt-1 text-[12px] text-[var(--sl-muted)]">Each app and each extension needs one. Apple decides how many you can make. The numbers here only count what SideLink made.</p>
             </div>
 
-            {loadingDetails && appIdUsage.length === 0 && (
-              <p className="text-[12px] text-[var(--sl-muted)]">Loading App ID usage...</p>
-            )}
-            {appIdUsage.length > 0 && (
-              <div className="grid gap-2 md:grid-cols-2">
-                {appIdUsage.map(entry => (
-                  <div key={entry.accountId} className="rounded-xl border border-[var(--sl-border)] bg-[var(--sl-surface-soft)] p-3 text-xs">
-                    <p className="font-semibold text-[var(--sl-text)]">{entry.appleId}</p>
-                    <p className="mt-1 text-[var(--sl-muted)]">Active: {entry.active}/{entry.maxActive}</p>
-                    <p className="text-[var(--sl-muted)]">This week: {entry.weeklyCreated}/{entry.maxWeekly}</p>
-                  </div>
-                ))}
+            <LoadedList from={lists.appIds} isEmpty={({ ids, usage }) => ids.length + usage.length === 0}
+              loading={<p className="text-[12px] text-[var(--sl-muted)]">Loading App IDs...</p>}
+              empty={<p className="text-[12px] text-[var(--sl-muted)]">No App IDs yet.</p>}
+            >
+              {({ ids, usage }) => <>
+              {usage.length > 0 && (
+                <div className="grid gap-2 md:grid-cols-2">
+                  {usage.map(entry => (
+                    <div key={entry.accountId} className="rounded-xl border border-[var(--sl-border)] bg-[var(--sl-surface-soft)] p-3 text-xs">
+                      <p className="font-semibold text-[var(--sl-text)]">{entry.appleId}</p>
+                      <p className="mt-1 text-[var(--sl-muted)]">Made by SideLink in the last 7 days: {entry.weeklyCreated}{entry.weeklyLimit !== null && ` of ${entry.weeklyLimit}`}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="space-y-2">
+                {ids.length === 0 && <p className="text-[12px] text-[var(--sl-muted)]">No App IDs yet.</p>}
+                {ids.map(appId => <AppIdRow key={appId.id} appId={appId} onChanged={reload} />)}
               </div>
-            )}
-
-            <div className="space-y-2">
-              {loadingDetails && appIds.length === 0 ? (
-                <p className="text-[12px] text-[var(--sl-muted)]">Loading tracked App IDs...</p>
-              ) : appIds.length === 0 ? (
-                <p className="text-[12px] text-[var(--sl-muted)]">No tracked App IDs yet.</p>
-              ) : appIds.map(appId => (
-                <AppIdRow key={appId.id} appId={appId} onChanged={reload} />
-              ))}
-            </div>
+              </>}
+            </LoadedList>
           </section>
 
           <section className="sl-card p-5 space-y-4">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h3 className="text-[13px] font-semibold text-[var(--sl-text)]">Certificates</h3>
-                <p className="mt-1 text-[12px] text-[var(--sl-muted)]">Signing certificates tracked for your Apple IDs. Rotate when PPQ blocks app verification.</p>
+                <p className="mt-1 text-[12px] text-[var(--sl-muted)]">Your apps are signed with these, and stop opening when one ends. Replace one that is over or that Apple no longer has.</p>
               </div>
             </div>
 
-            {loadingDetails && certificates.length === 0 ? (
-              <p className="text-[12px] text-[var(--sl-muted)]">Loading signing certificates...</p>
-            ) : certificates.length === 0 ? (
-              <p className="text-[12px] text-[var(--sl-muted)]">No signing certificates tracked yet.</p>
-            ) : (
-              <div className="space-y-2">
+            <LoadedList from={lists.certificates}
+              loading={<p className="text-[12px] text-[var(--sl-muted)]">Loading certificates...</p>}
+              empty={<p className="text-[12px] text-[var(--sl-muted)]">No certificates yet.</p>}
+            >
+              {(certificates) => <div className="space-y-2">
                 {certificates.map((certificate) => {
                   const expiresAt = new Date(certificate.expiresAt);
-                  const daysLeft = Math.max(0, Math.ceil((expiresAt.getTime() - Date.now()) / (1000 * 60 * 60 * 24)));
-                  const isExpired = daysLeft <= 0;
-                  const isExpiring = daysLeft <= 2;
-                  const isRevoked = !!certificate.revokedAt;
+                  const status = certificateStatus(certificate);
+                  const isOver = isCertificateOver(certificate);
+                  // How many days are left counts only while Apple has it.
+                  const isEndKnown = endTime(certificate.expiresAt) !== null;
+                  const hasDays = !isOver && isEndKnown && status !== 'Not seen at Apple';
                   const matchingAccount = accounts.find((a) => a.id === certificate.accountId);
 
                   return (
-                    <div key={certificate.id} className={`rounded-xl border p-3 ${isRevoked ? 'border-[var(--sl-border)] bg-[var(--sl-surface-soft)] opacity-60' : isExpired ? 'border-red-500/20 bg-red-500/[0.04]' : isExpiring ? 'border-amber-500/20 bg-amber-500/[0.04]' : 'border-[var(--sl-border)] bg-[var(--sl-surface-soft)]'}`}>
+                    <div key={certificate.id} className={`rounded-xl border p-3 ${CERTIFICATE_LOOKS[status].card}`}>
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                             <p className="text-[12px] font-semibold text-[var(--sl-text)] truncate">{certificate.commonName}</p>
-                            <CertStatusBadge status={getCertStatus(isRevoked, isExpired, isExpiring)} />
+                            <CertStatusBadge status={status} />
                           </div>
-                          <p className="mt-1 font-mono text-[11px] text-[var(--sl-muted)] truncate">Serial: {certificate.serialNumber}</p>
-                          <div className="mt-1 flex items-center gap-2">
-                            <ExpiryBadge expiresAt={certificate.expiresAt} />
-                            <span className="text-[11px] text-[var(--sl-muted)]">· {expiresAt.toLocaleDateString()}</span>
-                          </div>
+                          <p className="mt-1 font-mono text-[11px] text-[var(--sl-muted)] truncate">Serial number: {certificate.serialNumber}</p>
+                          {status !== 'Ended early' && isEndKnown && (
+                            <div className="mt-1 flex items-center gap-2">
+                              {hasDays && <ExpiryBadge expiresAt={certificate.expiresAt} />}
+                              <span className="text-[11px] text-[var(--sl-muted)]">{hasDays ? '· ' : isOver ? 'Ended ' : 'Ends '}{expiresAt.toLocaleDateString()}</span>
+                            </div>
+                          )}
                           <p className="mt-1 text-[11px] text-[var(--sl-muted)]">{certificate.accountAppleId ?? certificate.teamName ?? certificate.teamId}</p>
-                          <CertTimeline cert={certificate} />
+                          {hasDays && <CertTimeline cert={certificate} />}
                         </div>
-                        {!isRevoked && matchingAccount?.status === 'active' && (
-                          <CertRotateButton accountId={certificate.accountId} onRotated={() => void reload(true)} />
+                        {!isOver && matchingAccount?.status === 'active' && (
+                          <CertRotateButton accountId={certificate.accountId} certificateId={certificate.id} onDone={() => void reload()} />
                         )}
                       </div>
                     </div>
                   );
                 })}
-              </div>
-            )}
+              </div>}
+            </LoadedList>
           </section>
-        </div>
-      )}
+        </div>}
+      </LoadedList>
     </div>
   );
 }
@@ -371,7 +304,7 @@ function AppIdRow({ appId, onChanged }: { appId: AppleAppIdRecord; onChanged: ()
   const remove = async () => {
     const ok = await confirm({
       title: 'Delete App ID',
-      message: `Delete ${appId.bundleId}? This will free the identifier for future installs if Apple allows deletion.`,
+      message: `Delete the App ID of ${appId.name} (${appId.bundleId})? A later install can then use it again, if Apple allows it to be deleted.`,
       confirmLabel: 'Delete',
       danger: true,
     });
@@ -382,7 +315,7 @@ function AppIdRow({ appId, onChanged }: { appId: AppleAppIdRecord; onChanged: ()
       toast('success', 'App ID deleted');
       onChanged();
     } catch (e: unknown) {
-      toast('error', getErrorMessage(e, 'Failed to delete App ID'));
+      toast('error', getErrorMessage(e, 'The App ID was not deleted'));
     }
   };
 
@@ -394,23 +327,35 @@ function AppIdRow({ appId, onChanged }: { appId: AppleAppIdRecord; onChanged: ()
           <p className="mt-1 font-mono text-[11px] text-[var(--sl-muted)] truncate">{appId.bundleId}</p>
           <p className="mt-1 text-[11px] text-[var(--sl-muted)]">{appId.accountAppleId ?? appId.teamName ?? appId.teamId}</p>
         </div>
-        <button onClick={remove} className="sl-btn-danger sl-btn-xs">Delete</button>
+        {appId.usedBy
+          ? <p className="max-w-[55%] text-right text-[11px] text-[var(--sl-muted)] [overflow-wrap:anywhere]">Used by {appId.usedBy}</p>
+          : <button onClick={remove} className="sl-btn-danger sl-btn-xs">Delete</button>}
       </div>
     </div>
   );
 }
 
-function AccountCard({ account, usageByAccount, onRemove }: { account: AppleAccount; usageByAccount: DashboardState['weeklyAppIdUsage']; onRemove: () => void }) {
+function AccountCard({ account, weeklyUsage, onRemove, onEnterPassword }: { account: AppleAccount; weeklyUsage?: AppleAppIdUsageRecord; onRemove: () => void; onEnterPassword: () => void }) {
   const [removing, setRemoving] = useState(false);
   const [reAuthState, setReAuthState] = useState<'idle' | 'loading' | '2fa' | '2fa-submitting'>('idle');
+  const [challenge, setChallenge] = useState<Apple2FAChallenge | null>(null);
   const [code, setCode] = useState('');
   const [error, setError] = useState('');
   const { toast } = useToast();
   const confirm = useConfirm();
 
-  const needsReAuth = account.status === 'requires_2fa' || account.status === 'session_expired';
-  const weeklyUsage = usageByAccount?.[account.id];
-  const usageLabel = weeklyUsage ? `${weeklyUsage.used}/${weeklyUsage.limit} App IDs this week` : null;
+  // Apple refused the saved password, so trying it again cannot help.
+  const passwordRefused = account.status === 'session_expired';
+  const needsReAuth = account.status === 'requires_2fa' || passwordRefused;
+  const usageLabel = weeklyUsage && weeklyUsage.weeklyLimit !== null ? `${weeklyUsage.weeklyCreated}/${weeklyUsage.weeklyLimit} App IDs this week` : null;
+
+  // The code can also be entered in Activity, in another window or on the phone.
+  useEffect(() => {
+    if (account.status !== 'active') return;
+    setReAuthState((state) => state === '2fa' ? 'idle' : state);
+    setCode('');
+    setError('');
+  }, [account.status]);
 
   const startReAuth = async () => {
     setError('');
@@ -418,13 +363,14 @@ function AccountCard({ account, usageByAccount, onRemove }: { account: AppleAcco
     try {
       const res = await api.reAuthAccount(account.id);
       if (res.data && 'requires2FA' in res.data && res.data.requires2FA) {
+        setChallenge(res.data as Apple2FAChallenge);
         setReAuthState('2fa');
       } else {
-        toast('success', `Re-authenticated ${account.appleId}`);
+        toast('success', `Signed in as ${account.appleId}`);
         onRemove();
       }
     } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Re-authentication failed'));
+      setError(getErrorMessage(e, 'Signing in did not work'));
       setReAuthState('idle');
     }
   };
@@ -434,20 +380,32 @@ function AccountCard({ account, usageByAccount, onRemove }: { account: AppleAcco
     setReAuthState('2fa-submitting');
     try {
       await api.reAuthSubmit2FA(account.id, code);
-      toast('success', `Re-authenticated ${account.appleId}`);
+      toast('success', `Signed in as ${account.appleId}`);
       setCode('');
       setReAuthState('idle');
       onRemove();
     } catch (e: unknown) {
-      setError(getErrorMessage(e, '2FA verification failed'));
-      setReAuthState('2fa');
+      setError(getErrorMessage(e, 'The code was not accepted'));
+      setCode('');
+      const next = challengeAfter(e);
+      if (next) setChallenge(next);
+      setReAuthState(next === null ? 'idle' : '2fa');
     }
   };
 
   const remove = async () => {
+    let apps: InstalledApp[];
+    try {
+      apps = listIn(await api.listInstalledApps()).filter((app) => app.accountId === account.id);
+    } catch (e: unknown) {
+      toast('error', getErrorMessage(e, 'Could not check which apps need this'));
+      return;
+    }
+    const { message, losses } = describeAccountRemoval(account, apps);
     const ok = await confirm({
-      title: 'Remove Apple ID',
-      message: `Are you sure you want to remove ${account.appleId}? Apps signed with this account will still work until they expire.`,
+      title: 'Remove Apple Account',
+      message,
+      details: losses,
       confirmLabel: 'Remove',
       danger: true,
     });
@@ -457,8 +415,8 @@ function AccountCard({ account, usageByAccount, onRemove }: { account: AppleAcco
       await api.removeAppleAccount(account.id);
       toast('success', `Removed ${account.appleId}`);
       onRemove();
-    } catch {
-      toast('error', 'Failed to remove account');
+    } catch (e: unknown) {
+      toast('error', getErrorMessage(e, 'The Apple Account was not removed'));
     } finally {
       setRemoving(false);
     }
@@ -468,36 +426,36 @@ function AccountCard({ account, usageByAccount, onRemove }: { account: AppleAcco
     <div className="sl-card overflow-hidden animate-fadeInUp">
       <div className="p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
-          <div className={`flex h-9 w-9 items-center justify-center rounded-lg shrink-0 ${needsReAuth ? 'bg-amber-500/10' : 'bg-indigo-500/10'}`}>
-            <svg className={`w-4.5 h-4.5 ${needsReAuth ? 'text-amber-400' : 'text-indigo-400'}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 5.25a3 3 0 013 3m3 0a6 6 0 01-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1121.75 8.25z" /></svg>
+          <div className={`flex h-9 w-9 items-center justify-center rounded-lg shrink-0 ${needsReAuth ? 'bg-amber-500/10' : 'bg-[var(--sl-accent)]/10'}`}>
+            <svg className={`w-4.5 h-4.5 ${needsReAuth ? 'text-amber-400' : 'text-[var(--sl-accent)]'}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 5.25a3 3 0 013 3m3 0a6 6 0 01-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1121.75 8.25z" /></svg>
           </div>
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <p className="text-[13px] font-semibold text-[var(--sl-text)] truncate">{account.appleId}</p>
-              <AccountTypeBadge accountType={account.accountType ?? 'free'} />
+              <AccountTypeBadge accountType={account.accountType ?? 'unknown'} />
             </div>
             <div className="flex flex-wrap items-center gap-2 mt-0.5">
               <StatusBadge status={account.status} />
               <span className="text-[11px] text-[var(--sl-muted)]">
-                {account.teamName ?? 'Unknown Team'}
+                {account.teamName ?? 'Unknown team'}
               </span>
               {usageLabel && (
                 <span className="text-[11px] text-amber-300/90">{usageLabel}</span>
               )}
             </div>
-            <AccountLimitsInfo accountType={account.accountType ?? 'free'} />
+            <AccountLimitsInfo accountType={account.accountType ?? 'unknown'} />
           </div>
         </div>
         <div className="flex items-center gap-1.5">
           {needsReAuth && reAuthState === 'idle' && (
-            <button onClick={startReAuth} className="text-[12px] font-semibold text-amber-400 hover:text-amber-300 px-2.5 py-1.5 rounded-lg hover:bg-amber-500/8 transition-all">
-              Re-authenticate
+            <button onClick={passwordRefused ? onEnterPassword : startReAuth} className="text-[12px] font-semibold text-amber-400 hover:text-amber-300 px-2.5 py-1.5 rounded-lg hover:bg-amber-500/8 transition-all">
+              {passwordRefused ? 'Enter the password' : 'Sign in again'}
             </button>
           )}
           {reAuthState === 'loading' && (
             <span className="text-[12px] text-[var(--sl-muted)] flex items-center gap-1.5 px-2.5 py-1.5">
               <span className="h-3 w-3 animate-spin rounded-full border-2 border-amber-500/30 border-t-amber-400" />
-              Authenticating...
+              Signing in...
             </span>
           )}
           <button
@@ -513,23 +471,16 @@ function AccountCard({ account, usageByAccount, onRemove }: { account: AppleAcco
       {/* Inline 2FA prompt for re-auth */}
       {(reAuthState === '2fa' || reAuthState === '2fa-submitting') && (
         <div className="border-t border-[var(--sl-border)] px-4 py-3.5 bg-amber-500/[0.02]">
-          {error && (
-            <div className="sl-card sl-card-red p-2.5 mb-3">
-              <p className="text-red-400 text-[12px]">{error}</p>
-            </div>
-          )}
-          <p className="text-[12px] text-[var(--sl-muted)] mb-2.5">Enter the 6-digit code from your trusted Apple device.</p>
-          <div className="flex items-center gap-2">
-            <input
-              type="text"
-              inputMode="numeric"
-              maxLength={6}
-              placeholder="000000"
-              value={code}
-              onChange={e => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-              className="sl-input w-32 text-center tracking-[0.3em] font-mono"
-              autoFocus
-            />
+          <AppleCodeField
+            challenge={challenge}
+            onChallenge={(next, reason = '') => { setError(next ? '' : reason); if (next) setChallenge(next); else setReAuthState('idle'); }}
+            code={code}
+            onCode={setCode}
+            onSubmit={() => { void submitReAuth2FA(); }}
+            error={error}
+            disabled={reAuthState === '2fa-submitting'}
+            autoFocus
+          >
             <button
               onClick={submitReAuth2FA}
               disabled={reAuthState === '2fa-submitting' || code.length !== 6}
@@ -538,210 +489,135 @@ function AccountCard({ account, usageByAccount, onRemove }: { account: AppleAcco
               {reAuthState === '2fa-submitting' ? (
                 <span className="flex items-center gap-1.5">
                   <span className="h-3 w-3 animate-spin rounded-full border-2 border-white/30 border-t-white" />
-                  Verifying
+                  Checking
                 </span>
-              ) : 'Verify'}
+              ) : 'Submit code'}
             </button>
             <button onClick={() => { setReAuthState('idle'); setCode(''); setError(''); }} className="sl-btn-ghost sl-btn-sm">Cancel</button>
-          </div>
+          </AppleCodeField>
         </div>
       )}
 
       {/* Error banner (non-2FA) */}
       {error && reAuthState === 'idle' && (
-        <div className="border-t border-[var(--sl-border)] px-4 py-2.5">
-          <p className="text-red-400 text-[12px]">{error}</p>
-        </div>
+        <ErrorBox message={error} className="m-3" />
       )}
     </div>
   );
 }
 
-function SignInForm({ onDone }: { onDone: () => void }) {
-  const [step, setStep] = useState<'credentials' | '2fa'>('credentials');
-  const [appleId, setAppleId] = useState('');
+export function SignInForm({ initialAppleId, onDone }: { initialAppleId: string; onDone: () => void }) {
+  const [appleId, setAppleId] = useState(initialAppleId);
   const [password, setPassword] = useState('');
-  const [code, setCode] = useState('');
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [twoFAInfo, setTwoFAInfo] = useState<Apple2FAChallenge | null>(null);
+  const [signIn, { step, challenge, code, error, isBusy }] = useAppleSignIn();
   const { toast } = useToast();
 
-  // Keep the password captured in a ref after the credential step so the
-  // React state form can be emptied immediately. Displayed state (`password`)
-  // is cleared as soon as the credential step succeeds so it doesn't survive
-  // in the DOM/devtools through the 2FA challenge; the ref remains only long
-  // enough to complete the 2FA verify, then is zeroed.
-  const passwordRef = useRef<string>('');
+  // The form opens at the top of the page, which can be far from the account.
+  useEffect(() => {
+    document.getElementById(initialAppleId ? 'apple-pwd' : 'apple-id')?.focus();
+  }, [initialAppleId]);
 
-  const signIn = async () => {
-    setError('');
-    setLoading(true);
-    try {
-      const res = await api.appleSignIn(appleId, password);
-      passwordRef.current = password;
-      if (res.data && 'requires2FA' in res.data && res.data.requires2FA) {
-        setTwoFAInfo(res.data as Apple2FAChallenge);
-        setPassword('');
-        setStep('2fa');
-      } else {
-        setPassword('');
-        passwordRef.current = '';
-        toast('success', 'Apple ID signed in successfully');
-        onDone();
-      }
-    } catch (e: unknown) {
-      const body = (e as { data?: Apple2FAChallenge })?.data ?? (e as Apple2FAChallenge);
-      if (body?.requires2FA) {
-        setTwoFAInfo(body);
-        setPassword('');
-        setStep('2fa');
-      } else {
-        setError(getErrorMessage(e, 'Sign in failed'));
-      }
-    } finally {
-      setLoading(false);
-    }
-  };
+  // It is not needed on the page any more.
+  useEffect(() => { if (step === 'code') setPassword(''); }, [step]);
 
-  const submit2FA = async () => {
-    setError('');
-    setLoading(true);
-    try {
-      await api.submitApple2FA({ appleId, password: passwordRef.current, code });
-      passwordRef.current = '';
-      toast('success', 'Apple ID verified successfully');
-      onDone();
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, '2FA verification failed'));
-    } finally {
-      setLoading(false);
-    }
+  const finish = async (signingIn: Promise<boolean>) => {
+    if (!await signingIn) return;
+    toast('success', 'Signed in to Apple');
+    onDone();
   };
+  const submit = () => { void finish(signIn.start(appleId, password)); };
+  const submitCode = () => { void finish(signIn.sendCode()); };
 
   return (
     <div className="sl-card p-6 animate-scaleIn">
       <div className="flex items-center justify-between mb-5">
         <h3 className="text-[13px] font-semibold text-[var(--sl-text)]">
-          {step === 'credentials' ? 'Apple ID Sign In' : 'Two-Factor Authentication'}
+          {step === 'form' ? 'Sign in to Apple' : 'Code from Apple'}
         </h3>
         <button onClick={onDone} className="sl-btn-ghost sl-btn-xs">Cancel</button>
       </div>
 
-      {error && (
-        <div className="sl-card sl-card-red p-3 mb-4">
-          <p className="text-red-400 text-[12px]">{error}</p>
-        </div>
-      )}
+      {step === 'form' && <FormError id="apple-error" title="Signing in did not work" message={error} className="mb-4" />}
 
-      {step === 'credentials' ? (
-        <div className="space-y-3">
+      {step === 'form' ? (
+        <form onSubmit={(event) => { event.preventDefault(); submit(); }} className="space-y-3">
           <div>
-            <label htmlFor="apple-id" className="text-[12px] text-[var(--sl-muted)] block mb-1.5">Apple ID</label>
-            <input id="apple-id" type="text" autoComplete="email" placeholder="name@example.com" value={appleId} onChange={e => setAppleId(e.target.value)} className="sl-input" />
+            <label htmlFor="apple-id" className="text-[12px] text-[var(--sl-muted)] block mb-1.5">Apple Account</label>
+            <input id="apple-id" type="text" autoComplete="email" placeholder="name@example.com" value={appleId} readOnly={isBusy} onChange={e => setAppleId(e.target.value)} aria-describedby={error ? 'apple-error' : undefined} className="sl-input" />
           </div>
           <div>
             <label htmlFor="apple-pwd" className="text-[12px] text-[var(--sl-muted)] block mb-1.5">Password</label>
-            <PasswordInput id="apple-pwd" autoComplete="off" placeholder="Password" value={password} onChange={setPassword} />
+            <PasswordInput id="apple-pwd" autoComplete="off" placeholder="Password" value={password} readOnly={isBusy} onChange={setPassword} aria-describedby={error ? 'apple-error' : undefined} />
           </div>
-          <p className="text-[11px] text-[var(--sl-muted)] opacity-60">Your Apple ID is used to sign apps. Credentials are encrypted at rest.</p>
-          <button onClick={signIn} disabled={loading || !appleId || !password} className="sl-btn-primary w-full">
-            {loading ? (
+          <p className="text-[11px] text-[var(--sl-muted)] opacity-60">SideLink signs your apps with this Apple Account. It saves the password encrypted, on the computer it runs on.</p>
+          <button type="submit" disabled={isBusy || !appleId || !password} className="sl-btn-primary w-full">
+            {isBusy ? (
               <span className="flex items-center justify-center gap-2">
                 <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/30 border-t-white" />
                 Signing in...
               </span>
-            ) : 'Sign In'}
+            ) : 'Sign in'}
           </button>
-        </div>
+        </form>
       ) : (
         <div className="space-y-3">
-          <p className="text-[12px] text-[var(--sl-muted)]">Enter the 6-digit code from your trusted Apple device.</p>
-          <input
-            type="text"
-            inputMode="numeric"
-            maxLength={6}
-            placeholder="000000"
-            value={code}
-            onChange={e => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-            className="sl-input text-center tracking-[0.5em] font-mono"
+          <AppleCodeField
+            challenge={challenge}
+            onChallenge={signIn.receiveChallenge}
+            code={code}
+            onCode={signIn.typeCode}
+            onSubmit={submitCode}
+            error={error}
+            disabled={isBusy}
             autoFocus
           />
-          <button onClick={submit2FA} disabled={loading || code.length !== 6} className="sl-btn-primary w-full">
-            {loading ? (
+          <button onClick={submitCode} disabled={isBusy || code.length !== 6} className="sl-btn-primary w-full">
+            {isBusy ? (
               <span className="flex items-center justify-center gap-2">
                 <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/30 border-t-white" />
-                Verifying...
+                Checking...
               </span>
-            ) : 'Verify'}
+            ) : 'Submit code'}
           </button>
-
-          <div className="pt-2 border-t border-[var(--sl-border)] space-y-3">
-            {twoFAInfo?.trustedPhoneNumbers && twoFAInfo.trustedPhoneNumbers.length > 0 ? (
-              <div>
-                <p className="text-[12px] text-[var(--sl-muted)] mb-2">Need an SMS instead?</p>
-                <div className="flex flex-wrap gap-2">
-                  {twoFAInfo.trustedPhoneNumbers.map((phone) => (
-                    <button
-                      key={phone.id}
-                      type="button"
-                      onClick={async () => {
-                        try {
-                          await api.requestAppleSMS(appleId, phone.id);
-                          toast('info', `SMS code sent to ${phone.numberWithDialCode}`);
-                        } catch (e: unknown) {
-                          setError(getErrorMessage(e, 'Failed to send SMS'));
-                        }
-                      }}
-                      className="sl-btn-ghost sl-btn-xs"
-                    >
-                      SMS to {phone.numberWithDialCode}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ) : (
-              <div className="flex items-start gap-2 rounded-xl border border-amber-500/15 bg-amber-500/[0.04] p-3">
-                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4 text-amber-500 mt-0.5 flex-shrink-0" aria-hidden="true">
-                  <path fillRule="evenodd" d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495zM10 6a.75.75 0 01.75.75v3.5a.75.75 0 01-1.5 0v-3.5A.75.75 0 0110 6zm0 9a1 1 0 100-2 1 1 0 000 2z" clipRule="evenodd" />
-                </svg>
-                <p className="text-[12px] text-amber-400/90">
-                  <span className="font-semibold">Trusted-device verification only.</span>{' '}
-                  Apple did not expose any SMS fallback numbers for this session.
-                </p>
-              </div>
-            )}
-          </div>
         </div>
       )}
     </div>
   );
 }
 
-function CertRotateButton({ accountId, onRotated }: { accountId: string; onRotated: () => void }) {
+function CertRotateButton({ accountId, certificateId, onDone }: { accountId: string; certificateId: string; onDone: () => void }) {
   const [rotating, setRotating] = useState(false);
   const { toast } = useToast();
   const confirm = useConfirm();
 
   const handleRotate = async () => {
+    let apps: InstalledApp[];
+    try {
+      apps = listIn(await api.listInstalledApps()).filter((app) => app.certificateId === certificateId && app.status === 'active');
+    } catch (e: unknown) {
+      toast('error', getErrorMessage(e, 'Could not check which apps need this'));
+      return;
+    }
     const ok = await confirm({
-      title: 'Rotate Certificate',
-      message: 'This will revoke the current signing certificate and create a new one. All active apps signed with this certificate will need to be re-signed. Continue?',
-      confirmLabel: 'Rotate',
+      title: 'Replace certificate',
+      message: `SideLink ends this certificate and gets a new one from Apple. Every app signed with the old one is due at once, and can stop opening until it is renewed. Keep your devices connected.${apps.length > 0 ? ' It signed:' : ''}`,
+      details: appsOnDevices(apps),
+      confirmLabel: 'Replace',
       danger: true,
     });
     if (!ok) return;
 
     setRotating(true);
     try {
-      const res = await api.rotateCertificate(accountId);
+      const res = await api.rotateCertificate(accountId, certificateId);
       const data = res.data;
-      toast('success', `Certificate rotated. ${data?.revokedCount ?? 0} old cert(s) revoked.`);
-      onRotated();
+      toast('success', `Certificate replaced.${data ? ` ${data.revokedCount} old certificate${data.revokedCount === 1 ? '' : 's'} ended.` : ''}`);
     } catch (e: unknown) {
-      toast('error', getErrorMessage(e, 'Certificate rotation failed'));
+      toast('error', getErrorMessage(e, 'The certificate was not replaced'));
     } finally {
       setRotating(false);
+      // Also after a failure: Apple may have ended the old one, or the account may need a sign-in now.
+      onDone();
     }
   };
 
@@ -756,7 +632,7 @@ function CertRotateButton({ accountId, onRotated }: { accountId: string; onRotat
       ) : (
         <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}><path strokeLinecap="round" strokeLinejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0l3.181 3.183a8.25 8.25 0 0013.803-3.7M4.031 9.865a8.25 8.25 0 0113.803-3.7l3.181 3.182" /></svg>
       )}
-      {rotating ? 'Rotating...' : 'Rotate'}
+      {rotating ? 'Replacing...' : 'Replace'}
     </button>
   );
 }

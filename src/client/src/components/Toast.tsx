@@ -1,9 +1,11 @@
 // ─── Toast System ────────────────────────────────────────────────────
 // Global toast notifications to replace alert()/confirm().
 
-import { useState, useCallback, createContext, useContext, useRef } from 'react';
+import { useState, useCallback, createContext, useContext, useEffect, useRef } from 'react';
 import type { ReactNode } from 'react';
-import { UI_LIMITS } from '../../../shared/constants';
+import { createPortal } from 'react-dom';
+import { useMessagePlace } from '../lib/open-windows';
+import { noteTimeMs } from '../lib/plain-words';
 
 export type ToastType = 'success' | 'error' | 'info' | 'warning';
 
@@ -44,13 +46,18 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const toast = useCallback((type: ToastType, message: string) => {
     const id = ++nextId.current;
     setToasts(prev => [...prev.slice(-4), { id, type, message }]); // max 5
-    setTimeout(() => dismiss(id), UI_LIMITS.toastTimeoutMs);
+    setTimeout(() => dismiss(id), noteTimeMs(message));
   }, [dismiss]);
+
+  // Outside an open window a message lies behind it, cannot be pressed and is not read out.
+  const place = useMessagePlace();
+  const told = useRef(new Set<number>()).current;
+  const stack = <ToastContainer toasts={toasts} dismiss={dismiss} told={told} />;
 
   return (
     <ToastContext value={{ toasts, toast, dismiss }}>
       {children}
-      <ToastContainer toasts={toasts} dismiss={dismiss} />
+      {place ? createPortal(stack, place) : stack}
     </ToastContext>
   );
 }
@@ -62,35 +69,42 @@ const toastIcons: Record<ToastType, React.ReactNode> = {
   warning: <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z" /></svg>,
 };
 
-function ToastContainer({ toasts, dismiss }: { toasts: Toast[]; dismiss: (id: number) => void }) {
+const toastColors: Record<ToastType, string> = {
+  success: 'bg-green-500/[0.12] border-green-500/20 text-green-200',
+  error: 'bg-red-500/[0.12] border-red-500/20 text-red-200',
+  info: 'bg-sky-500/[0.12] border-sky-500/20 text-sky-200',
+  warning: 'bg-amber-500/[0.12] border-amber-500/20 text-amber-200',
+};
+
+function ToastContainer({ toasts, dismiss, told }: { toasts: Toast[]; dismiss: (id: number) => void; told: Set<number> }) {
   if (toasts.length === 0) return null;
 
-  const colors: Record<ToastType, string> = {
-    success: 'bg-green-500/[0.12] border-green-500/20 text-green-200',
-    error: 'bg-red-500/[0.12] border-red-500/20 text-red-200',
-    info: 'bg-indigo-500/[0.12] border-indigo-500/20 text-indigo-200',
-    warning: 'bg-amber-500/[0.12] border-amber-500/20 text-amber-200',
-  };
+  return (
+    <div className="sl-toast-stack fixed flex max-w-sm flex-col gap-2 right-[max(1rem,env(safe-area-inset-right))] left-[max(1rem,env(safe-area-inset-left))] sm:left-auto">
+      {toasts.map(t => <ToastMessage key={t.id} toast={t} onDismiss={() => dismiss(t.id)} told={told} />)}
+    </div>
+  );
+}
+
+function ToastMessage({ toast, onDismiss, told }: { toast: Toast; onDismiss: () => void; told: Set<number> }) {
+  // It moves when a window opens or closes, and is not news again then.
+  const [isNew] = useState(() => !told.has(toast.id));
+  useEffect(() => { told.add(toast.id); }, [told, toast.id]);
 
   return (
-    <div className="fixed z-50 flex flex-col gap-2 max-w-sm right-[max(1rem,env(safe-area-inset-right))] bottom-[max(1rem,env(safe-area-inset-bottom))] left-[max(1rem,env(safe-area-inset-left))] sm:left-auto" role="status" aria-live="polite">
-      {toasts.map(t => (
-        <div
-          key={t.id}
-          className={`flex items-start gap-3 px-4 py-3 rounded-xl border shadow-lg backdrop-blur-md ${t.dismissing ? 'animate-slideOutBottom' : 'animate-slideInBottom'} ${colors[t.type]}`}
-          role="alert"
-        >
-          <span className="shrink-0 mt-0.5">{toastIcons[t.type]}</span>
-          <p className="text-[13px] flex-1 leading-relaxed">{t.message}</p>
-          <button
-            onClick={() => dismiss(t.id)}
-            className="text-current opacity-50 hover:opacity-100 shrink-0 p-0.5 rounded-md transition-opacity"
-            aria-label="Dismiss notification"
-          >
-            <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" /></svg>
-          </button>
-        </div>
-      ))}
+    <div
+      className={`flex items-start gap-3 px-4 py-3 rounded-xl border shadow-lg backdrop-blur-md ${toast.dismissing ? 'animate-slideOutBottom' : isNew ? 'animate-slideInBottom' : ''} ${toastColors[toast.type]}`}
+      role={isNew ? 'alert' : undefined}
+    >
+      <span className="shrink-0 mt-0.5">{toastIcons[toast.type]}</span>
+      <p className="text-[13px] flex-1 leading-relaxed">{toast.message}</p>
+      <button
+        onClick={onDismiss}
+        className="-my-1.5 -mr-2 shrink-0 rounded-md p-2.5 text-current opacity-50 transition-opacity hover:opacity-100"
+        aria-label="Dismiss notification"
+      >
+        <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" /></svg>
+      </button>
     </div>
   );
 }

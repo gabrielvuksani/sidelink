@@ -51,7 +51,7 @@ function main() {
   console.log(`[python:bundle] Using ${python}`);
   console.log(`[python:bundle] Building for ${platform}-${arch}`);
 
-  run(python, ['-m', 'pip', 'install', 'pyinstaller', '-r', 'python-bundle/requirements.txt']);
+  // build.py makes an environment for each program itself.
   run(python, ['python-bundle/build.py', '--onedir'], {
     SIDELINK_PLATFORM: platform,
     SIDELINK_ARCH: arch,

@@ -1,7 +1,8 @@
 import { Routes, Route, Navigate, useNavigate } from 'react-router-dom';
-import { useState, useEffect, lazy, Suspense } from 'react';
-import { api, setSessionExpiredHandler } from './lib/api';
+import { useState, useEffect, useCallback, lazy, Suspense } from 'react';
+import { api, setSessionExpiredHandler, type SetupAccess } from './lib/api';
 import { getElectronAPI } from './lib/electron';
+import { endLogin } from './lib/login';
 import { ToastProvider, useToast } from './components/Toast';
 import { ConfirmProvider } from './components/ConfirmModal';
 import { InstallModalProvider } from './components/InstallModal';
@@ -9,6 +10,11 @@ import Layout from './components/Layout';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { CommandPalette } from './components/CommandPalette';
 import LoginPage from './pages/LoginPage';
+import {
+  NAVIGATION_DESTINATIONS,
+  getNavigationByAction,
+  type NavigationDestinationId,
+} from '../../shared/navigation';
 
 const DashboardPage = lazy(() => import('./pages/DashboardPage'));
 const SetupWizard = lazy(() => import('./pages/SetupWizard'));
@@ -20,6 +26,18 @@ const InstalledPage = lazy(() => import('./pages/InstalledPage'));
 const LogsPage = lazy(() => import('./pages/LogsPage'));
 const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 const SourcesPage = lazy(() => import('./pages/SourcesPage'));
+
+const AUTHENTICATED_PAGE_COMPONENTS = {
+  today: DashboardPage,
+  apple: AppleAccountPage,
+  devices: DevicesPage,
+  library: AppsPage,
+  activity: InstallPage,
+  apps: InstalledPage,
+  logs: LogsPage,
+  sources: SourcesPage,
+  settings: SettingsPage,
+} satisfies Record<NavigationDestinationId, React.LazyExoticComponent<React.ComponentType>>;
 
 function PageSuspense({ children }: { children: React.ReactNode }) {
   return (
@@ -39,9 +57,12 @@ function PageSuspense({ children }: { children: React.ReactNode }) {
 export default function App() {
   const [authState, setAuthState] = useState<{
     loading: boolean;
+    /** The server did not say how things are, so no page can be right. */
+    unreachable: boolean;
     setupComplete: boolean;
     authenticated: boolean;
-  }>({ loading: true, setupComplete: false, authenticated: false });
+    setup?: SetupAccess;
+  }>({ loading: true, unreachable: false, setupComplete: false, authenticated: false });
   const [wasSessionExpired, setWasSessionExpired] = useState(false);
 
   // Register global 401 handler
@@ -52,11 +73,22 @@ export default function App() {
     });
   }, []);
 
+  // What one person saw is not kept for whoever signs in next.
   useEffect(() => {
+    if (authState.authenticated) return;
+    endLogin();
+  }, [authState.authenticated]);
+
+  const loadStatus = useCallback(() => {
+    setAuthState(s => ({ ...s, loading: true }));
     api.authStatus()
-      .then(res => setAuthState({ loading: false, ...(res.data ?? { setupComplete: false, authenticated: false }) }))
-      .catch(() => setAuthState({ loading: false, setupComplete: false, authenticated: false }));
+      .then(({ data }) => {
+        if (!data) throw new Error('No answer');
+        setAuthState({ loading: false, unreachable: false, ...data });
+      })
+      .catch(() => setAuthState(s => ({ ...s, loading: false, unreachable: true })));
   }, []);
+  useEffect(loadStatus, [loadStatus]);
 
   if (authState.loading) {
     return (
@@ -66,12 +98,26 @@ export default function App() {
           <div className="flex items-center gap-3">
             <div className="h-8 w-8 animate-spin rounded-full border-2 border-[var(--sl-accent)]/70 border-t-transparent" />
             <div>
-              <p className="text-sm font-medium text-[var(--sl-text)]">Loading SideLink</p>
-              <p className="text-xs text-[var(--sl-muted)]">Preparing the desktop control surface...</p>
+              <p className="text-sm font-medium text-[var(--sl-text)]">Starting SideLink</p>
+              <p className="text-xs text-[var(--sl-muted)]">This takes a moment.</p>
             </div>
           </div>
           </div>
         </div>
+      </div>
+    );
+  }
+
+  if (authState.unreachable) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-[var(--sl-bg)] px-4">
+        <section role="alert" className="sl-panel w-full max-w-md">
+          <h1 className="text-xl font-semibold text-[var(--sl-text)]">SideLink does not answer</h1>
+          <p className="mt-2 text-sm leading-6 text-[var(--sl-muted)]">
+            It may still be starting, or it is not running on its computer. Your apps, Apple Accounts and settings are not affected.
+          </p>
+          <button onClick={loadStatus} className="sl-btn-primary mt-5" autoFocus>Try again</button>
+        </section>
       </div>
     );
   }
@@ -81,7 +127,7 @@ export default function App() {
     return (
       <ToastProvider>
         <PageSuspense>
-          <SetupWizard onComplete={() => setAuthState(s => ({ ...s, setupComplete: true, authenticated: true }))} />
+          <SetupWizard access={authState.setup} onComplete={() => setAuthState(s => ({ ...s, setupComplete: true, authenticated: true }))} />
         </PageSuspense>
       </ToastProvider>
     );
@@ -93,7 +139,6 @@ export default function App() {
       <ToastProvider>
         <LoginPage
           onLogin={() => { setAuthState(s => ({ ...s, authenticated: true })); setWasSessionExpired(false); }}
-          onReset={() => setAuthState(s => ({ ...s, setupComplete: false, authenticated: false }))}
           sessionExpired={wasSessionExpired}
         />
       </ToastProvider>
@@ -110,15 +155,16 @@ export default function App() {
                 <DeepLinkHandler />
                 <NativeNotifications />
                 <Routes>
-                  <Route path="/" element={<PageSuspense><DashboardPage /></PageSuspense>} />
-                  <Route path="/apple" element={<PageSuspense><AppleAccountPage /></PageSuspense>} />
-                  <Route path="/devices" element={<PageSuspense><DevicesPage /></PageSuspense>} />
-                  <Route path="/apps" element={<PageSuspense><AppsPage /></PageSuspense>} />
-                  <Route path="/install" element={<PageSuspense><InstallPage /></PageSuspense>} />
-                  <Route path="/installed" element={<PageSuspense><InstalledPage /></PageSuspense>} />
-                  <Route path="/logs" element={<PageSuspense><LogsPage /></PageSuspense>} />
-                  <Route path="/sources" element={<PageSuspense><SourcesPage /></PageSuspense>} />
-                  <Route path="/settings" element={<PageSuspense><SettingsPage /></PageSuspense>} />
+                  {NAVIGATION_DESTINATIONS.map((destination) => {
+                    const Page = AUTHENTICATED_PAGE_COMPONENTS[destination.id];
+                    return (
+                      <Route
+                        key={destination.id}
+                        path={destination.path}
+                        element={<PageSuspense><Page /></PageSuspense>}
+                      />
+                    );
+                  })}
                   <Route path="*" element={<Navigate to="/" replace />} />
                 </Routes>
               </ErrorBoundary>
@@ -129,19 +175,6 @@ export default function App() {
   );
 }
 
-/** Map sidelink:// deep link actions to client routes */
-const DEEP_LINK_ROUTES: Record<string, string> = {
-  install: '/install',
-  apps: '/apps',
-  devices: '/devices',
-  apple: '/apple',
-  settings: '/settings',
-  logs: '/logs',
-  sources: '/sources',
-  installed: '/installed',
-  dashboard: '/',
-};
-
 function DeepLinkHandler() {
   const navigate = useNavigate();
 
@@ -150,10 +183,10 @@ function DeepLinkHandler() {
     if (!api?.onDeepLink) return;
 
     const unsub = api.onDeepLink(({ action, params }) => {
-      const route = DEEP_LINK_ROUTES[action];
-      if (route) {
+      const destination = getNavigationByAction(action);
+      if (destination) {
         const qs = new URLSearchParams(params).toString();
-        navigate(qs ? `${route}?${qs}` : route);
+        navigate(qs ? `${destination.path}?${qs}` : destination.path);
       }
     });
     api.markRendererReady?.();

@@ -1,18 +1,22 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { api } from '../lib/api';
 import { getErrorMessage } from '../lib/errors';
+import { FormError } from './ErrorBox';
+import { LoadError } from './LoadedList';
 import { useToast } from './Toast';
 import { useElectron } from '../hooks/useElectron';
 import { HelperPairingPanel } from './HelperPairingPanel';
-import { useDesktopHealth } from '../hooks/useDesktopHealth';
+import { iphoneApp, runWork } from '../lib/library-transfers';
+import { lists } from '../lib/lists';
+import { problemOf, useLoad, valueOf } from '../lib/loads';
+import { useStore } from '../lib/store';
 
 const TEAM_SOURCE_LABELS: Record<string, string> = {
-  request: 'Manual override',
-  env: 'Environment',
-  'apple-account-authenticated': 'Connected Apple account',
-  'apple-account-any': 'Saved Apple account',
-  'xcode-signing-identity': 'Xcode signing identity',
-  none: 'Not detected',
+  request: 'typed in here',
+  env: 'the setting SIDELINK_TEAM_ID',
+  'apple-account-authenticated': 'the Apple Account you are signed in with',
+  'apple-account-any': 'a saved Apple Account',
+  'xcode-signing-identity': 'Xcode',
 };
 
 // ─── Shared sub-components ──────────────────────────────────────────
@@ -24,7 +28,6 @@ function SigningTeamSection({
   setOverrideTeamId,
   teamId,
   setTeamId,
-  infoSlot,
 }: {
   detectedTeamId: string | null | undefined;
   detectedTeamIdSource: string | null | undefined;
@@ -32,17 +35,14 @@ function SigningTeamSection({
   setOverrideTeamId: (v: boolean) => void;
   teamId: string;
   setTeamId: (v: string) => void;
-  infoSlot?: React.ReactNode;
 }) {
+  const source = TEAM_SOURCE_LABELS[detectedTeamIdSource ?? ''];
   return (
     <div className="space-y-3 rounded-[24px] border border-[var(--sl-border)] bg-[linear-gradient(180deg,rgba(14,165,233,0.08),rgba(255,255,255,0.02))] p-4 sm:p-5">
-      <div className={infoSlot ? 'flex flex-wrap items-start justify-between gap-3' : ''}>
-        <div>
-          <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-[var(--sl-muted)]">Signing team</p>
-          <p className="mt-2 font-mono text-sm text-[var(--sl-text)]">{detectedTeamId ?? 'Unavailable'}</p>
-          <p className="mt-1 text-[11px] text-[var(--sl-muted)]">Source: {TEAM_SOURCE_LABELS[detectedTeamIdSource ?? 'none']}</p>
-        </div>
-        {infoSlot}
+      <div>
+        <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-[var(--sl-muted)]">Apple team</p>
+        <p className="mt-2 font-mono text-sm text-[var(--sl-text)]">{detectedTeamId ?? 'Not known'}</p>
+        {source && <p className="mt-1 text-[11px] text-[var(--sl-muted)]">From {source}</p>}
       </div>
 
       <label className="flex items-center gap-2 text-xs text-[var(--sl-muted)]">
@@ -52,12 +52,12 @@ function SigningTeamSection({
           onChange={(event) => setOverrideTeamId(event.target.checked)}
           className="h-4 w-4 rounded border-[var(--sl-border)] bg-transparent text-[var(--sl-accent)] focus:ring-[var(--sl-accent)]"
         />
-        Use manual Team ID override
+        Use another team ID
       </label>
 
       {overrideTeamId && (
         <div>
-          <label className="mb-1.5 block text-xs text-[var(--sl-muted)]">Team ID override</label>
+          <label className="mb-1.5 block text-xs text-[var(--sl-muted)]">Team ID</label>
           <input
             placeholder="XXXXXXXXXX"
             value={teamId}
@@ -89,7 +89,7 @@ function ActionButtons({
         className="sl-btn-secondary flex items-center justify-center gap-2"
       >
         {running && <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white/30 border-t-white" />}
-        {running ? 'Provisioning\u2026' : 'Provision helper'}
+        {running ? 'Adding\u2026' : 'Add to Library'}
       </button>
       {secondaryAction}
     </div>
@@ -100,82 +100,56 @@ function HelperStatus({ label, ok }: { label: string; ok: boolean }) {
   return (
     <div className={`rounded-lg border px-2.5 py-2 ${ok ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200' : 'border-amber-500/30 bg-amber-500/10 text-amber-200'}`}>
       <p className="font-medium">{label}</p>
-      <p className="mt-0.5 text-[11px]">{ok ? 'Ready' : 'Needs setup'}</p>
+      <p className="mt-0.5 text-[11px]">{ok ? 'Ready' : 'Missing'}</p>
     </div>
   );
 }
 
 // ─── Main component ─────────────────────────────────────────────────
 
-export function HelperControlPanel({
-  variant = 'settings',
-  embedded = false,
-}: {
-  variant?: 'settings' | 'overview';
-  embedded?: boolean;
-}) {
+export function HelperControlPanel({ embedded = false }: { embedded?: boolean }) {
   const { toast } = useToast();
   const { info } = useElectron();
-  const [teamId, setTeamId] = useState('');
+  /** Null until somebody types in it. What they empty stays empty. */
+  const [typedTeamId, setTypedTeamId] = useState<string | null>(null);
   const [overrideTeamId, setOverrideTeamId] = useState(false);
-  const [running, setRunning] = useState(false);
-  const [pairingOpenSignal, setPairingOpenSignal] = useState(0);
-  const { data, loading, error, refresh } = useDesktopHealth({
-    autoRefreshMs: 15_000,
-    snapshotKey: 'desktop-health',
-    warmTtlMs: 15_000,
-  });
+  const { isRunning: running = false, problem: addProblem = '' } = useStore(iphoneApp).add ?? {};
+  const health = useLoad(lists.health);
+  const data = valueOf(health, null);
+  const error = problemOf(health);
+  const [isChecking, setChecking] = useState(false);
+  const refresh = async () => {
+    setChecking(true);
+    await lists.health.read();
+    setChecking(false);
+  };
 
   const doctor = data?.helper.doctor ?? null;
   const pairing = data?.helper.pairing ?? null;
   const readinessIssues = data?.readiness.issues ?? [];
 
-  useEffect(() => {
-    if (doctor?.detectedTeamId && !teamId) {
-      setTeamId(doctor.detectedTeamId);
-    }
-  }, [doctor?.detectedTeamId, teamId]);
+  const teamId = typedTeamId ?? doctor?.detectedTeamId ?? '';
 
   const ensureHelper = async () => {
-    setRunning(true);
-    try {
-      const response = await api.ensureHelperIpa(overrideTeamId ? teamId.trim() || undefined : undefined);
-      const helper = response.data;
-      if (helper?.built) {
-        toast('success', `Helper built and imported as ${helper.importedIpa.bundleName}`);
-      } else {
-        toast('success', `Helper imported as ${helper?.importedIpa.bundleName ?? 'SidelinkHelper'}`);
-      }
-      await refresh({ bypassCache: true });
-    } catch (nextError: unknown) {
-      toast('error', getErrorMessage(nextError, 'Failed to ensure helper IPA'));
-    } finally {
-      setRunning(false);
+    const outcome = await runWork(iphoneApp, 'add', () => api.ensureHelperIpa(overrideTeamId ? teamId.trim() || undefined : undefined), (cause) => getErrorMessage(cause, 'The iPhone app was not added to Library'));
+    if (!outcome) return;
+    if (!outcome.ok) {
+      if (!iphoneApp.isWatched) toast('error', 'The iPhone app was not added to Library. Settings says why.');
+      return;
     }
+    const { data: helper } = outcome.value;
+    toast('success', helper?.built
+      ? `The iPhone app was built and is in Library as ${helper.importedIpa.bundleName}`
+      : `The iPhone app is in Library as ${helper?.importedIpa.bundleName ?? 'SidelinkHelper'}`);
+    await refresh();
   };
 
   const platform = doctor?.platform ?? info.platform;
   const canBuild = platform === 'darwin';
 
-  const copy = variant === 'overview'
-    ? {
-        title: 'iPhone helper',
-        subtitle: 'Build health, pairing, and helper import now sit on the same truth source as the rest of the desktop diagnostics.',
-      }
-    : {
-        title: 'iOS Helper',
-        subtitle: 'Pairing state, packaged helper readiness, and macOS build controls now stay aligned with the desktop runtime.',
-      };
-
-  const overviewStatuses = [
-    { label: 'Helper asset', ok: !!doctor?.helperIpaExists, detail: doctor?.helperIpaExists ? 'Ready' : 'Missing' },
-    { label: 'Apple runtime', ok: doctor?.appleAuthReady !== false, detail: doctor?.appleAuthReady === false ? 'Needs repair' : 'Ready' },
-    { label: 'Pairing', ok: !!pairing?.paired, detail: pairing?.paired ? 'Connected' : 'Waiting' },
-  ];
-
   const pairingSubtitle = pairing?.paired
-    ? `Current token source: ${pairing.tokenSource === 'env' ? 'environment override' : 'desktop pairing'}${pairing.pairedAt ? ` \u00b7 paired ${new Date(pairing.pairedAt).toLocaleString()}` : ''}`
-    : 'Generate a fresh desktop code, keep the backend address visible, and use QR only when camera handoff is genuinely faster.';
+    ? `Paired ${pairing.tokenSource === 'env' ? 'through the setting SIDELINK_HELPER_TOKEN' : 'with a code'}${pairing.pairedAt ? ` on ${new Date(pairing.pairedAt).toLocaleString()}` : ''}.`
+    : 'Open SideLink on your iPhone and enter this code, or scan the QR code.';
 
   const signingTeamProps = {
     detectedTeamId: doctor?.detectedTeamId,
@@ -183,93 +157,32 @@ export function HelperControlPanel({
     overrideTeamId,
     setOverrideTeamId,
     teamId,
-    setTeamId,
+    setTeamId: setTypedTeamId,
   };
-
-  const overviewControlSurface = (
-    <>
-      <div className="grid gap-2 min-[440px]:grid-cols-3 text-xs">
-        {overviewStatuses.map((status) => (
-          <div key={status.label} className={`rounded-[22px] border px-3 py-3 sm:px-4 sm:py-4 ${status.ok ? 'border-emerald-400/20 bg-emerald-400/[0.06] text-emerald-100' : 'border-amber-400/20 bg-amber-400/[0.08] text-amber-100'}`}>
-            <p className="text-[10px] font-semibold uppercase tracking-[0.18em] opacity-70">{status.label}</p>
-            <p className="mt-2 text-[13px] font-semibold">{status.detail}</p>
-          </div>
-        ))}
-      </div>
-
-      {canBuild ? (
-        <SigningTeamSection
-          {...signingTeamProps}
-          infoSlot={
-            <div className="rounded-2xl border border-white/8 bg-black/10 px-3 py-2.5 text-[11px] leading-5 text-[var(--sl-muted)]">
-              Build, import, and pairing now read from the same live readiness state instead of diverging across separate widgets.
-            </div>
-          }
-        />
-      ) : (
-        <p className="rounded-[24px] border border-[var(--sl-border)] bg-[var(--sl-surface-soft)] p-4 text-xs leading-5 text-[var(--sl-muted)]">
-          Helper build and export stay macOS + Xcode only. This overview keeps import and pairing controls visible without dragging build-only setup into other workflows.
-        </p>
-      )}
-
-      <ActionButtons
-        onProvision={ensureHelper}
-        running={running}
-        secondaryAction={
-          <button
-            type="button"
-            onClick={() => setPairingOpenSignal((current) => current + 1)}
-            disabled={loading}
-            className="sl-btn-ghost justify-center"
-          >
-            {pairing?.paired ? 'Repair pairing' : 'Pair iPhone'}
-          </button>
-        }
-      />
-    </>
-  );
 
   const body = (
     <div className={`space-y-4 ${embedded ? 'p-0' : 'p-4 sm:p-5'}`}>
-      {loading && !doctor ? (
-        <p className="text-xs text-[var(--sl-muted)]">Loading helper diagnostics...</p>
-      ) : variant === 'overview' ? (
-        <div className="grid gap-4 xl:grid-cols-[minmax(280px,0.88fr),minmax(340px,1.12fr)] 2xl:grid-cols-[minmax(300px,0.82fr),minmax(380px,1.18fr)] xl:items-start">
-          <div className="space-y-4">
-            {overviewControlSurface}
-          </div>
-          <HelperPairingPanel
-            paired={!!pairing?.paired}
-            compact
-            layout="feature"
-            autoRefresh={false}
-            presentation="modal-only"
-            defaultModal="code"
-            openSignal={pairingOpenSignal}
-            showOpenButton={false}
-            title="Pair or repair your helper connection"
-            subtitle={pairing?.paired
-              ? `Paired${pairing.pairedAt ? ` on ${new Date(pairing.pairedAt).toLocaleString()}` : ''}. Open a fresh code only when you want to repair or move the helper connection.`
-              : 'Open the short code or QR from dedicated modals without stretching the overview widget into a long onboarding stack.'}
-          />
-        </div>
+      {health.state === 'loading' ? (
+        <p className="text-xs text-[var(--sl-muted)]">Checking the iPhone app...</p>
       ) : (
         <>
+          {/* Without an answer nobody knows what is missing and what works. */}
+          {doctor && <>
           <div className="grid gap-2 text-xs min-[430px]:grid-cols-2">
-            <HelperStatus label="Helper IPA" ok={!!doctor?.helperIpaExists} />
+            <HelperStatus label="App file" ok={!!doctor?.helperIpaExists} />
             <HelperStatus label="xcodebuild" ok={!!doctor?.hasXcodebuild || !canBuild} />
-            <HelperStatus label="Xcode Project" ok={!!doctor?.xcodeProjectExists || !!doctor?.projectYmlExists} />
+            <HelperStatus label="Xcode project" ok={!!doctor?.xcodeProjectExists || !!doctor?.projectYmlExists} />
             <HelperStatus label="xcodegen" ok={!!doctor?.hasXcodegen || !!doctor?.xcodeProjectExists || !canBuild} />
           </div>
 
-          <div className={`rounded-2xl border px-4 py-3 text-xs leading-5 ${doctor?.appleAuthReady === false ? 'border-amber-500/30 bg-amber-500/10 text-amber-100' : 'border-emerald-500/20 bg-emerald-500/[0.06] text-emerald-100'}`}>
-            <p className="font-semibold uppercase tracking-[0.18em]">Apple Auth Runtime</p>
+          {doctor.appleAuthReady !== undefined && <div className={`rounded-2xl border px-4 py-3 text-xs leading-5 ${doctor.appleAuthReady === false ? 'border-amber-500/30 bg-amber-500/10 text-amber-100' : 'border-emerald-500/20 bg-emerald-500/[0.06] text-emerald-100'}`}>
+            <p className="font-semibold uppercase tracking-[0.18em]">Signing in to Apple</p>
             <p className="mt-2">
-              {doctor?.appleAuthReady === false
-                ? (doctor.appleAuthError ?? 'The packaged Apple helper runtime is not healthy.')
-                : 'The packaged Apple helper runtime passed its local readiness checks.'}
+              {doctor.appleAuthReady === false
+                ? (doctor.appleAuthError ?? 'The part of SideLink that signs in to Apple does not work.')
+                : 'The part of SideLink that signs in to Apple works.'}
             </p>
-          </div>
+          </div>}
 
           {readinessIssues.length > 0 && (
             <div className="rounded-2xl border border-amber-500/20 bg-amber-500/[0.06] px-4 py-3 text-xs leading-6 text-amber-100">
@@ -283,18 +196,19 @@ export function HelperControlPanel({
 
           {!canBuild && (
             <p className="rounded-2xl border border-[var(--sl-border)] bg-[var(--sl-surface-soft)] p-3 text-xs leading-5 text-[var(--sl-muted)]">
-              Helper build/export is macOS + Xcode only. On this OS, SideLink can still import a bundled or prebuilt helper IPA automatically.
+              Building the iPhone app needs a Mac with Xcode. Here SideLink uses a ready-made one, if it has one.
             </p>
           )}
 
+          <FormError id="iphone-app-error" title="The iPhone app was not added to Library" message={addProblem} />
           <ActionButtons
             onProvision={ensureHelper}
             running={running}
             className="xl:flex xl:flex-wrap"
             secondaryAction={
               <button
-                onClick={() => { void refresh({ bypassCache: true }); }}
-                disabled={loading}
+                onClick={() => { void refresh(); }}
+                disabled={isChecking}
                 className="sl-btn-ghost justify-center xl:justify-start"
               >
                 Refresh
@@ -302,16 +216,18 @@ export function HelperControlPanel({
             }
           />
 
+          </>}
+
           <HelperPairingPanel
             paired={!!pairing?.paired}
             compact={false}
-            title={pairing?.paired ? 'Repair or move helper pairing' : 'Pair your iPhone helper'}
+            title={pairing?.paired ? 'Pair again, or move to another iPhone' : 'Pair your iPhone'}
             subtitle={pairingSubtitle}
           />
 
           {doctor?.helperIpaPath && (
             <p className="text-[11px] text-[var(--sl-muted)]">
-              Resolved helper path: <span className="font-mono text-[var(--sl-text)]">{doctor.helperIpaPath}</span>
+              App file: <span className="font-mono text-[var(--sl-text)]">{doctor.helperIpaPath}</span>
             </p>
           )}
         </>
@@ -324,24 +240,20 @@ export function HelperControlPanel({
   }
 
   return (
-    <section className={`sl-card overflow-hidden p-0 ${variant === 'overview' ? 'dashboard-widget dashboard-widget-featured' : 'min-w-0'}`}>
+    <section className="sl-card min-w-0 overflow-hidden p-0">
       <div className="border-b border-[var(--sl-border)] bg-[linear-gradient(180deg,rgba(255,255,255,0.03),transparent)] px-4 py-4 sm:px-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <h3 className="text-[14px] font-semibold tracking-tight text-[var(--sl-text)]">{copy.title}</h3>
-            <p className="mt-1 max-w-lg text-[12px] leading-5 text-[var(--sl-muted)]">{copy.subtitle}</p>
+            <h3 className="text-[14px] font-semibold tracking-tight text-[var(--sl-text)]">iPhone app</h3>
+            <p className="mt-1 max-w-lg text-[12px] leading-5 text-[var(--sl-muted)]">Shows what is due, and starts installs and renewals from your iPhone.</p>
           </div>
-          <span className={`rounded-full border px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.16em] sm:text-[11px] ${pairing?.paired ? 'border-emerald-400/20 bg-emerald-400/10 text-emerald-200' : 'border-sky-400/20 bg-sky-400/10 text-sky-200'}`}>
-            {pairing?.paired ? 'Paired' : 'Pairing required'}
-          </span>
+          {pairing && <span className={`rounded-full border px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.16em] sm:text-[11px] ${pairing.paired ? 'border-emerald-400/20 bg-emerald-400/10 text-emerald-200' : 'border-sky-400/20 bg-sky-400/10 text-sky-200'}`}>
+            {pairing.paired ? 'Paired' : 'Not paired'}
+          </span>}
         </div>
       </div>
 
-      {error && (
-        <div className="px-4 py-3 text-[12px] text-red-300 sm:px-5">
-          {error}
-        </div>
-      )}
+      {error && <LoadError what="The state of the iPhone app" problem={error} whenOld={doctor && 'What you see here is from before.'} onRetry={refresh} className="m-4 mb-0 sm:m-5 sm:mb-0" />}
 
       {body}
     </section>

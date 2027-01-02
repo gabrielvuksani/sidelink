@@ -31,13 +31,12 @@ export function InlineNotice({
 }: {
   title: string;
   children: ReactNode;
-  tone?: 'default' | 'success' | 'warning' | 'danger';
+  tone?: 'default' | 'success' | 'warning';
 }) {
   const toneClass = {
     default: 'border-white/8 bg-white/[0.03] text-[#c5d7e0]',
     success: 'border-emerald-400/18 bg-emerald-400/[0.08] text-emerald-100',
     warning: 'border-amber-400/18 bg-amber-400/[0.07] text-amber-100',
-    danger: 'border-red-400/18 bg-red-400/[0.08] text-red-100',
   }[tone];
 
   return (
@@ -56,6 +55,7 @@ export function StepActions({
   loading = false,
   showSkip = false,
   onSkip,
+  form,
 }: {
   onBack?: () => void;
   onNext: () => void;
@@ -64,9 +64,11 @@ export function StepActions({
   loading?: boolean;
   showSkip?: boolean;
   onSkip?: () => void;
+  /** The id of a form that this button sends, so Enter in one of its fields does the same. */
+  form?: string;
 }) {
   return (
-    <div className="mt-8 flex items-center justify-between gap-4 border-t border-white/6 pt-5">
+    <div className="mt-8 flex flex-wrap items-center justify-between gap-x-4 gap-y-3 whitespace-nowrap border-t border-white/6 pt-5">
       <div>
         {onBack && (
           <button
@@ -78,7 +80,7 @@ export function StepActions({
           </button>
         )}
       </div>
-      <div className="flex items-center gap-3">
+      <div className="ml-auto flex items-center gap-3">
         {showSkip && onSkip && (
           <button
             type="button"
@@ -89,8 +91,9 @@ export function StepActions({
           </button>
         )}
         <button
-          type="button"
-          onClick={onNext}
+          type={form ? 'submit' : 'button'}
+          form={form}
+          onClick={form ? undefined : onNext}
           disabled={nextDisabled || loading}
           className="sl-btn-primary flex items-center gap-2"
         >

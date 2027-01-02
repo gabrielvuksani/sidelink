@@ -17,34 +17,11 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { getAnisetteData, type AnisetteData } from './anisette';
-import {
-  AppleAuthError,
-  Apple2FARequiredError,
-  type AppleTrustedPhoneNumber,
-} from '../utils/errors';
+import { authLogger as logger } from './auth-logger';
+import { findCodeRequest, markPassword, openCodeRequest, type CodeRequest } from './code-request';
+import type { AppleTrustedPhoneNumber } from '../../shared/types';
+import { AppleAuthError, Apple2FARequiredError, CODE_PROBLEMS } from '../utils/errors';
 import { getPythonBinaryPath, hasBundledPython, getScriptsPath, getPythonPackagesPath } from '../utils/paths';
-
-// ─── Module Logger ──────────────────────────────────────────────────
-// Can be overridden via setAuthLogger() to route through LogService.
-
-interface AuthLogger {
-  info(msg: string, meta?: Record<string, unknown>): void;
-  warn(msg: string, meta?: Record<string, unknown>): void;
-  error(msg: string, meta?: Record<string, unknown>): void;
-}
-
-const consoleLogger: AuthLogger = {
-  info: (msg) => console.log(`[APPLE_AUTH] ${msg}`),
-  warn: (msg) => console.warn(`[APPLE_AUTH] ${msg}`),
-  error: (msg) => console.error(`[APPLE_AUTH] ${msg}`),
-};
-
-let logger: AuthLogger = consoleLogger;
-
-/** Override the default console logger (call from context setup). */
-export function setAuthLogger(l: AuthLogger): void {
-  logger = l;
-}
 
 // ─── Types ──────────────────────────────────────────────────────────
 
@@ -64,27 +41,6 @@ export interface AuthResult {
   requires2FA: boolean;
   authType?: string;
   trustedPhoneNumbers?: AppleTrustedPhoneNumber[];
-}
-
-// ─── Pending 2FA Contexts ───────────────────────────────────────────
-
-interface PendingGsaContext {
-  adsid: string;
-  idmsToken: string;
-  trustedPhoneNumbers: AppleTrustedPhoneNumber[];
-}
-
-const pending2FAContexts = new Map<string, PendingGsaContext & { createdAt: number }>();
-
-const PENDING_2FA_TTL_MS = 10 * 60 * 1000; // 10 minutes
-
-function evictStale2FAContexts() {
-  const now = Date.now();
-  for (const [key, ctx] of pending2FAContexts) {
-    if (now - ctx.createdAt > PENDING_2FA_TTL_MS) {
-      pending2FAContexts.delete(key);
-    }
-  }
 }
 
 function normalizeTrustedPhoneNumbers(value: unknown): AppleTrustedPhoneNumber[] {
@@ -160,7 +116,7 @@ async function callGsaHelper(request: Record<string, unknown>): Promise<Record<s
       child.kill('SIGKILL');
       reject(new AppleAuthError(
         'GSA_HELPER_TIMEOUT',
-        'Python GSA auth helper timed out after 60 seconds',
+        'Signing in to Apple timed out after 60 seconds',
       ));
     }, 60_000);
 
@@ -176,7 +132,7 @@ async function callGsaHelper(request: Record<string, unknown>): Promise<Record<s
       if (!stdout) {
         reject(new AppleAuthError(
           'GSA_HELPER_NO_OUTPUT',
-          `Python GSA auth helper produced no output (exit ${code}). stderr: ${stderr.slice(0, 300)}`,
+          `The part of SideLink that signs in to Apple gave no answer (exit ${code}). ${stderr.slice(0, 300)}`,
         ));
         return;
       }
@@ -187,7 +143,8 @@ async function callGsaHelper(request: Record<string, unknown>): Promise<Record<s
       } catch {
         reject(new AppleAuthError(
           'GSA_HELPER_INVALID_JSON',
-          `Failed to parse GSA helper output: ${stdout.slice(0, 300)}`,
+          // The output can hold session keys, so it is not repeated here.
+          `The part of SideLink that signs in to Apple gave an answer that cannot be read (exit ${code}, ${stdout.length} characters).`,
         ));
       }
     });
@@ -196,14 +153,27 @@ async function callGsaHelper(request: Record<string, unknown>): Promise<Record<s
       clearTimeout(timer);
       reject(new AppleAuthError(
         'GSA_HELPER_SPAWN_FAILED',
-        `Failed to spawn Python GSA helper: ${err.message}`,
+        `The part of SideLink that signs in to Apple did not start: ${err.message}`,
       ));
     });
 
-    // Write request JSON to stdin and close it
-    child.stdin.write(JSON.stringify(request));
-    child.stdin.end();
+    // A program that exits early closes its input. Its exit code tells the story.
+    child.stdin.on('error', () => {});
+    child.stdin.end(JSON.stringify(request));
   });
+}
+
+/** Apple's own code and message, also when the helper only sent a text. */
+function helperError(result: Record<string, unknown>): { code: number; message: string } {
+  return {
+    code: Number(result.error_code ?? 0),
+    message: String(result.error_message ?? (typeof result.error === 'string' ? result.error : 'Unknown error')),
+  };
+}
+
+/** No answer from Apple, so nothing is known about the password or the code. */
+function isUnanswered(code: number): boolean {
+  return code === 0 || code === -6 || code === -999 || code >= 500;
 }
 
 // ─── Main Auth Functions ────────────────────────────────────────────
@@ -232,26 +202,29 @@ export async function initiateAuth(
   });
 
   if (authResult.error) {
-    const ec = Number(authResult.error_code ?? 0);
-    const em = String(authResult.error_message ?? 'Unknown error');
+    const { code: ec, message: em } = helperError(authResult);
     logger.error(`GSA error ${ec}: ${em}`);
 
+    // Apple refuses a locked account (-20209) in the same way: only the owner can fix it.
+    if (ec === -20209) {
+      throw new AppleAuthError('APPLE_AUTH_ACCOUNT_LOCKED', 'Apple has locked this Apple Account', 'Unlock it at iforgot.apple.com, then sign in again.');
+    }
     if (ec === -20101 || ec === -22406) {
       throw new AppleAuthError(
         'APPLE_AUTH_INVALID_CREDENTIALS',
-        'Invalid Apple ID or password',
-        'Check your credentials and try again.',
+        'Apple did not accept this Apple Account or password',
+        'Check both and sign in again.',
       );
     }
     if (ec === -20283) {
       throw new AppleAuthError(
         'APPLE_AUTH_ACCOUNT_NOT_FOUND',
-        'Apple account not found',
-        'Check the Apple ID and try again.',
+        'Apple does not know this Apple Account',
+        'Check it and sign in again.',
       );
     }
 
-    throw new AppleAuthError('GSA_ERROR', `Apple auth error ${ec}: ${em}`);
+    throw new AppleAuthError(isUnanswered(ec) ? 'GSA_UNANSWERED' : 'GSA_ERROR', `Signing in to Apple did not work: ${em} (${ec})`);
   }
 
   const adsid = String(authResult.adsid ?? '');
@@ -266,7 +239,7 @@ export async function initiateAuth(
   if (!adsid || !idmsToken) {
     throw new AppleAuthError(
       'GSA_INVALID_SPD',
-      'Missing adsid or idms_token in authentication response',
+      'Apple sent only half an answer to the sign-in (adsid or idms_token). Try again',
     );
   }
 
@@ -276,30 +249,21 @@ export async function initiateAuth(
   if (authType === 'trustedDeviceSecondaryAuth' || authType === 'secondaryAuth') {
     logger.info(`2FA required (${authType})`);
 
-    // Store context for 2FA completion
-    pending2FAContexts.set(appleId, { adsid, idmsToken, trustedPhoneNumbers, createdAt: Date.now() });
-
-    // Trigger 2FA push notification to trusted devices
-    await trigger2FAPush(adsid, idmsToken, anisette);
-
-    // Signal that 2FA is required
-    const partialSession: AuthSession = {
-      cookies: [],
-      sessionToken: '',
-      scnt: '',
-      sessionId: adsid,
+    const request: CodeRequest = {
+      adsid, idmsToken, password: markPassword(password), error: new Apple2FARequiredError(authType, trustedPhoneNumbers),
+      // Without a trusted device the code comes by SMS. Apple numbers phones from 1.
+      ...(authType === 'secondaryAuth' ? { smsPhoneId: trustedPhoneNumbers[0]?.id ?? 1 } : {}),
     };
-
-    throw new Apple2FARequiredError(
-      { scnt: '', xAppleIdSessionId: adsid, authType },
-      partialSession,
-      trustedPhoneNumbers,
-    );
+    // The request stays open when Apple does not send it. The person sees why and can choose another phone.
+    await sendCode(request, request.smsPhoneId, anisette)
+      .catch(error => logger.warn(`Apple did not send the code: ${String(error)}`));
+    openCodeRequest(appleId, request);
+    throw request.error;
   }
 
   // ── Step 3: Fetch App Tokens ─────────────────────────────────
   if (!sk_b64 || !c_b64) {
-    throw new AppleAuthError('GSA_NO_SK', 'Missing sk or c in SPD (needed for app tokens)');
+    throw new AppleAuthError('GSA_NO_SK', 'Apple sent only half an answer to the sign-in (sk or c). Try again');
   }
 
   const authToken = await fetchAppToken(adsid, idmsToken, sk_b64, c_b64, anisette);
@@ -317,31 +281,34 @@ export async function initiateAuth(
 
 // ─── 2FA Support ────────────────────────────────────────────────────
 
-/**
- * Trigger 2FA push notification to trusted devices.
- * Delegates to Python helper.
- */
-async function trigger2FAPush(
-  adsid: string,
-  idmsToken: string,
-  anisette: AnisetteData,
-): Promise<void> {
+/** Asks Apple to send a code: by SMS to this phone, or without one to the trusted devices. */
+async function sendCode(request: CodeRequest, phoneId: number | undefined, anisette: AnisetteData): Promise<void> {
+  const { error } = request;
   try {
     const result = await callGsaHelper({
-      command: '2fa_trigger',
-      adsid,
-      idms_token: idmsToken,
+      command: phoneId === undefined ? '2fa_trigger' : 'sms_2fa',
+      adsid: request.adsid,
+      idms_token: request.idmsToken,
+      ...(phoneId === undefined ? {} : { phone_id: phoneId }),
       anisette,
     });
-    if (result.triggered) {
-      logger.info('2FA push notification triggered');
-    } else {
-      logger.warn(`2FA push trigger returned: ${result.warning || 'unknown'}`);
+    // Only Apple's own yes means that a code is on its way.
+    if (result.error || !(phoneId === undefined ? result.triggered : result.sent)) {
+      const { code, message } = helperError(result);
+      if (isUnanswered(code)) {
+        throw new AppleAuthError('APPLE_2FA_SEND_UNANSWERED', `SideLink could not reach Apple to send ${phoneId === undefined ? 'a code to your devices' : 'the SMS'}.`);
+      }
+      if (phoneId === undefined) throw new AppleAuthError('APPLE_2FA_PUSH_FAILED', `Apple did not send a code to your devices: ${message}`);
+      const phone = error.trustedPhoneNumbers.find(entry => entry.id === phoneId)?.numberWithDialCode;
+      throw new AppleAuthError('APPLE_2FA_SMS_FAILED', `Apple did not send the SMS${phone ? ` to ${phone}` : ''}: ${message}`);
     }
-  } catch (err) {
-    // Push trigger is best-effort — don't fail the auth flow
-    logger.warn(`Failed to trigger 2FA push (non-fatal): ${String(err)}`);
+  } catch (failure) {
+    error.delivery = { ...error.delivery, problem: failure instanceof Error ? failure : new Error(String(failure)) };
+    throw failure;
   }
+  request.smsPhoneId = phoneId;
+  error.delivery = { sentTo: phoneId ?? 'devices' };
+  logger.info(phoneId === undefined ? 'Code sent to the trusted devices' : 'Code sent by SMS');
 }
 
 /**
@@ -367,14 +334,13 @@ async function fetchAppToken(
   });
 
   if (result.error) {
-    const ec = Number(result.error_code ?? 0);
-    const em = String(result.error_message ?? 'Unknown error');
-    throw new AppleAuthError('GSA_TOKEN_FAILED', `App token fetch failed (${ec}): ${em}`);
+    const { code: ec, message: em } = helperError(result);
+    throw new AppleAuthError(isUnanswered(ec) ? 'GSA_UNANSWERED' : 'GSA_TOKEN_FAILED', `Apple did not finish the sign-in: ${em} (${ec})`);
   }
 
   const token = String(result.token ?? '');
   if (!token) {
-    throw new AppleAuthError('GSA_TOKEN_MISSING', 'No Xcode auth token in response');
+    throw new AppleAuthError('GSA_TOKEN_MISSING', 'Apple sent only half an answer to the sign-in (token). Try again');
   }
 
   return token;
@@ -382,128 +348,60 @@ async function fetchAppToken(
 
 // ─── 2FA Verification ───────────────────────────────────────────────
 
+function requireCodeRequest(appleId: string): CodeRequest {
+  const request = findCodeRequest(appleId);
+  if (request) return request;
+  throw new AppleAuthError('APPLE_NO_SESSION', 'That code is no longer valid. Sign in again to get a new one.');
+}
+
 /**
- * Submit 2FA verification code.
- *
- * In the GSA flow:
- *   1. Validate the security code via gsa.apple.com (Python helper)
- *   2. Re-authenticate entirely (the second attempt succeeds without 2FA)
- *   3. Return the fully authenticated session
- *
- * @param code - 6-digit verification code
- * @param session - Partial session from Apple2FARequiredError (mostly unused in GSA)
- * @param method - 'trusted-device' or 'sms'
- * @param phoneId - Phone number ID for SMS fallback
- * @param appleId - Apple ID (required for GSA re-auth)
- * @param password - Password (required for GSA re-auth)
+ * Submit the code for the open request of this Apple ID, then sign in again.
+ * After a valid code, Apple answers the second sign-in without asking.
  */
-export async function submit2FACode(
-  code: string,
-  session: AuthSession,
-  method: 'trusted-device' | 'sms' = 'trusted-device',
-  phoneId?: number,
-  appleId?: string,
-  password?: string,
-): Promise<AuthSession> {
-  evictStale2FAContexts();
-
-  if (!appleId) {
-    throw new AppleAuthError(
-      'APPLE_2FA_NO_CONTEXT',
-      'Apple ID is required for 2FA code submission',
-    );
-  }
-
-  const ctx = pending2FAContexts.get(appleId);
-  if (!ctx) {
-    throw new AppleAuthError(
-      'APPLE_NO_SESSION',
-      'No pending 2FA session found. Please sign in again.',
-    );
-  }
-
-  const anisette = await getAnisetteData();
-
-  // Validate the security code via Python helper
-  logger.info('Validating 2FA code...');
-
-  const validateResult = await callGsaHelper({
-    command: '2fa_validate',
-    adsid: ctx.adsid,
-    idms_token: ctx.idmsToken,
-    code,
-    anisette,
-  });
-
-  if (validateResult.error) {
-    const ec = Number(validateResult.error_code ?? 0);
-    const em = String(validateResult.error_message ?? 'Unknown error');
-
-    if (ec === -21669) {
-      throw new AppleAuthError(
-        'APPLE_2FA_INVALID_CODE',
-        'Incorrect verification code',
-        'Enter the correct 6-digit code from your trusted device.',
-      );
-    }
-    throw new AppleAuthError('APPLE_2FA_FAILED', `2FA validation error ${ec}: ${em}`);
-  }
-
-  logger.info('2FA code validated ✓');
-
-  // Clean up pending context
-  pending2FAContexts.delete(appleId);
-
-  // Re-authenticate — after successful 2FA, the second attempt should succeed
-  if (!password) {
-    throw new AppleAuthError(
-      'APPLE_2FA_NO_PASSWORD',
-      'Password is required for re-authentication after 2FA',
-    );
+export async function submit2FACode(appleId: string, password: string, code: string): Promise<AuthSession> {
+  const request = requireCodeRequest(appleId);
+  if (!request.accepted) {
+    await validateCode(request, code);
+    request.accepted = true;
+    logger.info('2FA code validated ✓');
   }
 
   logger.info('Re-authenticating after 2FA...');
-  const result = await initiateAuth(appleId, password);
-  return result.session;
+  return (await initiateAuth(appleId, password)).session;
 }
 
-/**
- * Request SMS 2FA code to a specific phone number.
- */
-export async function requestSMS2FA(appleId: string, phoneId: number): Promise<void> {
-  evictStale2FAContexts();
-
-  const ctx = pending2FAContexts.get(appleId);
-  if (!ctx) {
-    throw new AppleAuthError(
-      'APPLE_NO_SESSION',
-      'No pending authentication session. Please sign in again.',
-    );
-  }
-
+async function validateCode(request: CodeRequest, code: string): Promise<void> {
   const anisette = await getAnisetteData();
+  logger.info('Validating 2FA code...');
+
   const result = await callGsaHelper({
-    command: 'sms_2fa',
-    adsid: ctx.adsid,
-    idms_token: ctx.idmsToken,
-    phone_id: phoneId,
+    command: '2fa_validate',
+    adsid: request.adsid,
+    idms_token: request.idmsToken,
+    code,
+    ...(request.smsPhoneId === undefined ? {} : { phone_id: request.smsPhoneId }),
     anisette,
   });
+  if (!result.error) return;
 
-  if (result.error) {
-    const ec = Number(result.error_code ?? 0);
-    const em = String(result.error_message ?? 'Unknown error');
-    throw new AppleAuthError('APPLE_2FA_SMS_FAILED', `SMS 2FA request failed (${ec}): ${em}`);
+  const { code: ec, message: em } = helperError(result);
+  if (ec === -21669) {
+    throw new AppleAuthError('APPLE_2FA_INVALID_CODE', CODE_PROBLEMS.APPLE_2FA_INVALID_CODE);
   }
-
-  logger.info(`SMS 2FA requested for Apple ID ${appleId}`);
+  if (isUnanswered(ec)) throw new AppleAuthError('GSA_UNANSWERED', `Apple did not answer (${ec}): ${em}`);
+  throw new AppleAuthError('APPLE_2FA_FAILED', `Apple did not accept the code: ${em}`);
 }
 
-/**
- * Trust the current session (post-2FA).
- * In the GSA flow, trust is implicit after successful re-authentication.
- */
-export async function trustSession(session: AuthSession): Promise<void> {
-  // No-op in GSA flow — trust is handled by Apple server-side
-  // after a successful re-auth following 2FA validation.
+/** Ask Apple to send the code by SMS to one of the person's phones instead. */
+export async function requestSMS2FA(appleId: string, phoneId: number): Promise<Apple2FARequiredError> {
+  const request = requireCodeRequest(appleId);
+  await sendCode(request, phoneId, await getAnisetteData());
+  return request.error;
+}
+
+/** Ask Apple for another code, the same way as the last one. */
+export async function resendCode(appleId: string): Promise<Apple2FARequiredError> {
+  const request = requireCodeRequest(appleId);
+  await sendCode(request, request.smsPhoneId, await getAnisetteData());
+  return request.error;
 }

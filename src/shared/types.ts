@@ -33,12 +33,27 @@ export interface AppleAuthInit {
   password: string;
 }
 
+export interface AppleTrustedPhoneNumber {
+  id: number;
+  numberWithDialCode: string;
+}
+
+/** What a page needs to ask a person for Apple's code. */
+export interface Apple2FAChallenge {
+  requires2FA: true;
+  appleId: string;
+  authType: string;
+  trustedPhoneNumbers: AppleTrustedPhoneNumber[];
+  /** The ID of a phone, or null when Apple has sent no code. */
+  sentTo: 'devices' | number | null;
+  /** Why the newest code was not sent. */
+  problem: string | null;
+}
+
 export interface Apple2FASubmit {
   appleId: string;
   password: string;
   code: string;
-  method?: 'totp' | 'sms';
-  phoneId?: number;           // for SMS fallback
 }
 
 // ─── Certificates ───────────────────────────────────────────────────
@@ -56,6 +71,8 @@ export interface CertificateRecord {
   portalCertificateId: string;
   expiresAt: string;         // ISO
   revokedAt: string | null;
+  /** Apple was asked to end it and gave no clear answer. Until that is settled nothing is signed with it. */
+  askedToEndAt?: string | null;
   createdAt: string;
 }
 
@@ -85,11 +102,13 @@ export interface ProvisioningProfileRecord {
   profileData: string;
   expiresAt: string;
   createdAt: string;
+  /** When a phone refused it. Then it is not used again. */
+  refusedAt?: string | null;
 }
 
 // ─── Devices ────────────────────────────────────────────────────────
 
-export type DeviceConnectionState = 'online' | 'offline' | 'unpaired';
+export type DeviceConnectionState = 'online' | 'unpaired';
 export type DeviceTransport = 'usb' | 'wifi' | 'unknown';
 
 export interface DeviceInfo {
@@ -101,7 +120,11 @@ export interface DeviceInfo {
   connection: DeviceConnectionState;
   transport: DeviceTransport;
   wifiAddress: string | null;
+  /** Use macOS's authenticated native tunnel, selected by UDID. */
+  nativeTunnel?: boolean;
   paired: boolean;
+  /** SideLink could not look just now, so this is how things were before. Pages show it, and nothing starts for it. */
+  isUncertain?: true;
   batteryLevel?: number | null;
   diskTotalBytes?: number | null;
   diskAvailableBytes?: number | null;
@@ -164,41 +187,175 @@ export interface PipelineStep {
   startedAt: string | null;
   completedAt: string | null;
   error: string | null;
+  /** What people should know although it went well, for example that a part of the app was left out. */
+  note?: string;
 }
 
 export type BundleIdStrategy = 'deterministic' | 'randomized';
+export type InstallJobOperation = 'install' | 'refresh' | 'reactivation' | 'repair';
+export type InstallJobOutcome = 'installed' | 'renewed' | 'reactivated' | 'not_needed';
+
+/** The effective, reproducible choices of a successfully verified install. */
+export interface InstallRecipe {
+  version: 1;
+  accountId: string;
+  teamId: string;
+  deviceUdid: string;
+  originalBundleId: string;
+  effectiveBundleId: string;
+  bundleIdStrategy: BundleIdStrategy;
+  includeExtensions: boolean;
+  extensions: Array<{ originalBundleId: string; effectiveBundleId: string }>;
+  customDisplayName: string | null;
+  displayName: string;
+  entitlementPolicy: 'profile-constrained-v1';
+  artifact: { ipaId: string; sha256: string; bundleVersion: string; bundleShortVersion: string };
+}
+
+/** Device metadata read back after installation, separate from host profile expiry. */
+export interface InstallVerification {
+  deviceUdid: string;
+  deviceName: string;
+  bundleId: string;
+  bundleVersion: string;
+  bundleShortVersion: string;
+  profileValidated: true;
+  verifiedAt: string;
+  /** Where the recorded expiry was confirmed: on the phone, or only from Apple's issued profile. */
+  profileExpirySource: 'issued-profile' | 'device-profile';
+  /** Why device confirmation was not possible, when the source is the issued profile. */
+  deviceProfileCheck?: 'unavailable' | 'not_found';
+  deviceProfiles?: DeviceProfileIdentity[];
+}
+
+export interface DeviceProfileIdentity {
+  uuid: string;
+  applicationIdentifier: string;
+  expiresAt: string;
+}
+
+export type DeviceProfileCheck =
+  | { status: 'matched'; expiresAt: string; profiles: DeviceProfileIdentity[] }
+  | { status: 'not_found'; missing: string[] };
+
+export interface InstalledVersion {
+  /** Null when an older version of SideLink did not save it. */
+  version: string | null;
+  build: string;
+}
+
+export interface InstallRepairInfo {
+  installedAppId: string;
+  appName: string;
+  bundleId: string;
+  deviceUdid: string;
+  deviceName: string | null;
+  accountId: string;
+  accountAppleId: string | null;
+  repairRequired: boolean;
+  installedVersion: InstalledVersion;
+  /** An older version of SideLink installed the app and saved no settings. */
+  olderVersion: boolean;
+  unavailableReason: string | null;
+  artifact: {
+    id: string;
+    name: string;
+    bundleId: string;
+    version: string;
+    build: string;
+    sha256: string;
+    extensions: Array<{ bundleId: string; name: string }>;
+    /** The app was installed from another file. The owner has to say it is the same one. */
+    replacesDeletedFile: boolean;
+    /** It is the same app and version, but no longer the file the app was installed from. */
+    hasChanged: boolean;
+  } | null;
+}
 
 export interface InstallJob {
   id: string;
-  ipaId: string;
+  /** Null when the source IPA was removed after this durable job was created. */
+  ipaId: string | null;
   deviceUdid: string;
   accountId: string;
   /** Whether extensions should be included in signing */
   includeExtensions: boolean;
-  /** Bundle ID generation strategy for PPQ avoidance */
+  /** How SideLink makes the new bundle ID of an app: from the one it came with, or at random. */
   bundleIdStrategy: BundleIdStrategy;
   /** Optional custom display name for the installed app */
   customDisplayName: string | null;
+  /** Immutable app name captured when this durable receipt is admitted. */
+  receiptAppName: string;
+  /** User-visible operation that created this pipeline job. */
+  operation: InstallJobOperation;
+  /** Existing installed-app record this operation is acting on, when applicable. */
+  installedAppId: string | null;
+  /** Set once scheduler-visible terminal effects have been reconciled. */
+  outcomeReconciledAt: string | null;
+  outcome?: InstallJobOutcome | null;
+  outcomeReason?: 'not_due' | 'deactivated' | 'active' | 'too_early' | null;
+  installRecipe?: InstallRecipe | null;
+  verification?: InstallVerification | null;
+  /** Explicit artifact confirmation for a legacy repair; never inferred. */
+  repairArtifactSha256?: string | null;
+  /** The owner asked for this renewal before it was due. */
+  renewEarly?: boolean;
   status: JobStatus;
   currentStep: string | null;
   steps: PipelineStep[];
   error: string | null;
+  /** How things stood when it failed, for the server. Null for a job of an older version. */
+  failedWhen?: Circumstances | null;
+  /** This failure has been settled since, so its message asks for nothing any more. Worked out for each answer about a job. An event does not say it. */
+  isSettled?: boolean;
+  /** Durable monotonic version used to order updates with identical timestamps. */
+  revision: number;
   createdAt: string;
   updatedAt: string;
 }
 
+/**
+ * What can settle a failure. Counts and no comparing of times, because somebody can set the clock,
+ * and then a success from before the failure would look like one since.
+ */
+export interface Circumstances {
+  /** How often this app was put on its device. Null without an app. */
+  renewals: number | null;
+  hasCertificateEnded: boolean;
+  certificates: number;
+  endedCertificates: number;
+  /** When somebody or SideLink last signed in. Only whether it is still the same counts. */
+  signedInAt: string | null;
+}
+
+export interface RefreshJobReceipt {
+  disposition: 'accepted' | 'already_running';
+  job: InstallJob;
+}
+
+/** Without a free place the app waits in line, and there is no job yet. */
+export type RefreshAnswer = RefreshJobReceipt | { disposition: 'waiting'; job: null };
+
 // ─── Installed Apps ─────────────────────────────────────────────────
+
+/** The Apple Account of the app is gone, SideLink uses another Apple team now, or what it saved names two teams. */
+export type InstallAgainReason = 'account-gone' | 'other-team' | 'unclear-team';
 
 export interface InstalledApp {
   id: string;
   deviceUdid: string;
+  /** What the phone is called, as far as SideLink knows. Only in the list for the pages. */
+  deviceName?: string | null;
   accountId: string;
-  ipaId: string;
+  /** Null when the source IPA was removed after installation. */
+  ipaId: string | null;
   status: 'active' | 'deactivated';
   bundleId: string;
   originalBundleId: string;
   appName: string;
+  /** As it was saved. Older versions saved the build here, so show `installedVersion`. */
   appVersion: string;
+  installedVersion?: InstalledVersion;
   certificateId: string;
   profileId: string;
   signedIpaPath: string;
@@ -206,6 +363,16 @@ export interface InstalledApp {
   expiresAt: string;
   lastRefreshAt?: string | null;
   refreshCount?: number;
+  installRecipe?: InstallRecipe | null;
+  /** When Apple stopped listing the certificate it was signed with. The app may not open until it is renewed. */
+  certificateEndedAt?: string | null;
+  /** SideLink cannot renew this app until its owner does something. `whatHelps` says what. The server works all three out in one place, see `answerRenewal`. */
+  renewalRepairRequired?: boolean;
+  /** All it needs is the file it was installed from. It was deleted in Library, it is gone from the disk, or another one lies in its place. */
+  sourceFileMissing?: boolean;
+  /** SideLink can never sign the same app again. */
+  mustInstallAgain?: InstallAgainReason | null;
+  verification?: InstallVerification | null;
 }
 
 // ─── Scheduler ──────────────────────────────────────────────────────
@@ -226,6 +393,13 @@ export interface SchedulerSnapshot {
   pendingRefreshCount: number;
 }
 
+/**
+ * What a due renewal waits for: a sign-in, the owner who replaces the certificate or renews while automatic
+ * renewal is off, the phone, its next try, the next time SideLink asks Apple for a certificate, an older
+ * certificate with which Apple ends every new profile, or Apple's answer whether it has ended the one in use.
+ */
+export type RenewalWait = 'sign-in' | 'certificate' | 'owner' | 'phone' | 'retry' | 'certificate-retry' | 'old-certificate' | 'apple-answer';
+
 export interface AutoRefreshState {
   installedAppId: string;
   bundleId: string;
@@ -233,11 +407,22 @@ export interface AutoRefreshState {
   deviceUdid: string;
   expiresAt: string;
   isExpired: boolean;
+  /** Inside the saved renewal window, also when the owner has to do something first. */
+  isDue: boolean;
+  /** Due, and SideLink can renew it by itself. */
   needsRefresh: boolean;
   msUntilExpiry: number;
   refreshInProgress: boolean;
+  /** Null when nothing holds a due renewal up: it runs already or comes next. */
+  waitsFor: RenewalWait | null;
+  /** When SideLink tries again, for `retry`, `certificate-retry`, `old-certificate` and `apple-answer`. */
+  nextTryAt: string | null;
+  /** What happens next, ready to show, for every app that is due. */
+  nextStep: string | null;
   lastRefreshAt: string | null;
   lastError: string | null;
+  /** Why the last try failed, ready to show. Null when the next step says the same. */
+  failureReason: string | null;
 }
 
 // ─── Logs ───────────────────────────────────────────────────────────
@@ -256,12 +441,49 @@ export interface LogEntry {
 export interface JobLogEntry {
   id: string;
   jobId: string;
+  /** Durable per-job order allocated by SQLite. */
+  sequence: number;
   step: PipelineStepName | null;
   level: LogLevel;
   message: string;
   meta: Record<string, unknown> | null;
   at: string;
 }
+
+export type HelperJobCommand = 'cancel' | 'submit_2fa';
+
+export interface HelperJobStep {
+  name: PipelineStepName;
+  status: StepStatus;
+  startedAt: string | null;
+  completedAt: string | null;
+  note?: string;
+}
+
+/** Allowlisted install-job projection safe to expose across the helper boundary. */
+export interface HelperJob {
+  id: string;
+  title: string;
+  detail: string;
+  operation: InstallJobOperation;
+  status: JobStatus;
+  outcome?: InstallJobOutcome | null;
+  outcomeReason?: 'not_due' | 'deactivated' | 'active' | 'too_early' | null;
+  currentStep: PipelineStepName | null;
+  steps: HelperJobStep[];
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+  eligibleCommands: HelperJobCommand[];
+}
+
+export interface HelperJobUpdateSignal {
+  jobId: string;
+  revision: number;
+  status: JobStatus;
+}
+
+export type HelperJobLogEntry = Omit<JobLogEntry, 'meta'>;
 
 // ─── Local Auth (admin dashboard) ───────────────────────────────────
 
@@ -277,6 +499,11 @@ export interface UserSession {
   userId: string;
   expiresAt: string;
   createdAt: string;
+}
+
+export interface AuthSessionReceipt {
+  userId: string;
+  expiresAt: string;
 }
 
 // ─── Config ─────────────────────────────────────────────────────────
@@ -435,6 +662,23 @@ export interface UserSource {
   createdAt: string;
 }
 
+/** What became of each part of an imported settings file. Sources are given by name. */
+export interface SettingsImport {
+  sourcesImported: number;
+  added: string[];
+  existing: string[];
+  failed: Array<{ name: string; reason: string }>;
+  /** Null when the file has none. A different one is not imported: the one that is here stays until its owner replaces it. */
+  ownSource: null | {
+    state: 'added' | 'same' | 'different';
+    inFile: { name: string; appCount: number };
+    here: { name: string; appCount: number };
+    /** Of the one that is here. Replacing it counts only while it is still that one. */
+    version: string;
+  };
+  renewalSettings: boolean;
+}
+
 export interface UserSourceWithManifest extends UserSource {
   cachedManifest: SourceManifest | null;
 }
@@ -469,6 +713,7 @@ export interface HealthSnapshot {
 export interface HelperPairingStateSnapshot {
   paired: boolean;
   tokenSource: 'db' | 'env' | 'none';
+  staysAfterReset: boolean;
   pairedAt: string | null;
   pairingCodeExpiresAt: string | null;
   pairingCodeActive: boolean;
@@ -496,6 +741,7 @@ export interface DesktopHealthSnapshot {
     paired: number;
   };
   installs: {
+    queued: number;
     running: number;
     waitingFor2FA: number;
     recentFailures: number;
@@ -509,14 +755,17 @@ export interface DesktopHealthSnapshot {
 
 // ─── SSE Events ─────────────────────────────────────────────────────
 
-export type SSEEventType =
-  | 'device-update'
-  | 'job-update'
-  | 'job-log'
-  | 'app-update'
-  | 'account-update'
-  | 'log'
-  | 'scheduler-update';
+export const SSE_EVENT_TYPES = [
+  'device-update',
+  'job-update',
+  'job-log',
+  'app-update',
+  'account-update',
+  'log',
+  'scheduler-update',
+] as const;
+
+export type SSEEventType = (typeof SSE_EVENT_TYPES)[number];
 
 export interface SSEEvent {
   type: SSEEventType;

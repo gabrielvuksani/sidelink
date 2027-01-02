@@ -3,23 +3,35 @@ import forge from 'node-forge';
 
 import { CertificateManager } from '../src/server/apple/certificate-manager';
 import type { AppleCertificate } from '../src/server/apple/developer-services';
+import { appleRefusal } from './support/fake-apple';
 
 // ─── Helpers ────────────────────────────────────────────────────────
 
-/** Build a base64-encoded DER cert that derToPem can decode round-trip. */
-function makeDerCertBase64(commonName: string): string {
-  const keys = forge.pki.rsa.generateKeyPair(1024);
+const YEAR_MS = 365 * 24 * 60 * 60 * 1000;
+const NEXT_YEAR = new Date(Date.now() + YEAR_MS).toISOString();
+const LAST_YEAR = new Date(Date.now() - YEAR_MS).toISOString();
+
+const appleKeys = forge.pki.rsa.generateKeyPair(1024);
+
+/** What Apple makes of a request: a certificate for the key in it. */
+function issue(csrBase64: string): string {
+  const request = forge.pki.certificationRequestFromAsn1(forge.asn1.fromDer(forge.util.decode64(csrBase64)));
   const cert = forge.pki.createCertificate();
-  cert.publicKey = keys.publicKey;
+  cert.publicKey = request.publicKey as forge.pki.PublicKey;
   cert.serialNumber = '01';
   cert.validity.notBefore = new Date('2024-01-01T00:00:00.000Z');
-  cert.validity.notAfter = new Date('2027-01-01T00:00:00.000Z');
-  cert.setSubject([{ name: 'commonName', value: commonName }]);
-  cert.setIssuer([{ name: 'commonName', value: commonName }]);
-  cert.sign(keys.privateKey, forge.md.sha256.create());
-  const derBytes = forge.asn1.toDer(forge.pki.certificateToAsn1(cert)).getBytes();
-  return forge.util.encode64(derBytes);
+  cert.validity.notAfter = new Date(NEXT_YEAR);
+  cert.setSubject([{ name: 'commonName', value: 'SideLink' }]);
+  cert.setIssuer([{ name: 'commonName', value: 'Made-up Apple' }]);
+  cert.sign(appleKeys.privateKey, forge.md.sha256.create());
+  return forge.util.encode64(forge.asn1.toDer(forge.pki.certificateToAsn1(cert)).getBytes());
 }
+
+const TEAMS = {
+  free: { type: 'Individual', memberships: [{ name: 'Xcode Free Provisioning Program' }] },
+  paid: { type: 'Individual', memberships: [{ name: 'Apple Developer Program' }] },
+  unknown: { type: 'Company/Organization', memberships: [] },
+};
 
 function makePortalCert(opts: {
   serialNumber: string;
@@ -39,37 +51,46 @@ function makePortalCert(opts: {
   };
 }
 
-function buildMocks(opts: {
-  portalCerts: AppleCertificate[];
-  ownership?: Array<{ id: string; portalCertificateId: string; serialNumber: string; revokedAt: string | null }>;
-  submitCSRSucceeds: boolean;
-}) {
-  const ownership = opts.ownership ?? [];
+/** Apple with a number of certificate slots. It refuses a request when they are full. */
+function buildMocks(opts: { portalCerts: AppleCertificate[]; slots?: number; tier?: keyof typeof TEAMS }) {
+  const portal = [...opts.portalCerts];
+  const slots = opts.slots ?? 2;
   const db = {
     getActiveCertificate: vi.fn(() => null),
-    listCertificateOwnership: vi.fn(() => ownership),
+    getCertificateInUse: vi.fn(() => null),
+    getCertificateTries: vi.fn(() => null),
+    saveCertificateTries: vi.fn(),
+    listCertificateOwnership: vi.fn(() => []),
     getCertificateById: vi.fn(() => null),
     saveCertificate: vi.fn(),
-    hardDeleteCertificate: vi.fn(),
+    getCertificateRequest: vi.fn(() => null),
+    saveCertificateRequest: vi.fn(),
+    noteCertificateRequest: vi.fn(),
+    saveIssuedCertificate: vi.fn(),
+    markCertificateEndedAtApple: vi.fn(),
+    mayCertificateHaveEnded: vi.fn(() => false),
+    noteCertificateAskedToEnd: vi.fn(),
+    listInstalledApps: vi.fn(() => []),
+    updateAppleAccountType: vi.fn(),
   } as any;
   const client = {
-    listCertificates: vi.fn(async () => opts.portalCerts),
-    revokeCertificate: vi.fn(async () => {}),
-    submitCSR: vi.fn(async () => {
-      if (!opts.submitCSRSucceeds) {
-        const e = new Error('Apple rejected CSR (simulated)');
-        throw e;
-      }
-      return {
+    listCertificates: vi.fn(async () => [...portal]),
+    revokeCertificate: vi.fn(async (_team: string, serial: string) => {
+      portal.splice(portal.findIndex(cert => cert.serialNumber === serial), 1);
+    }),
+    listTeams: vi.fn(async () => [{ teamId: 'TEAM123', name: 'Team', status: 'active', ...TEAMS[opts.tier ?? 'free'] }]),
+    submitCSR: vi.fn(async (_team: string, csr: string) => {
+      if (portal.length >= slots) throw appleRefusal(7460, 'You already have a current iOS Development certificate');
+      portal.push({
         serialNumber: 'NEWCERT123',
         certificateId: 'portal-new-1',
         name: 'iOS Development: SideLink',
         machineName: 'SideLink',
         certificateType: { name: 'iOS Development', displayName: 'iOS Development' },
-        expirationDate: '2027-12-31T00:00:00.000Z',
-        certContent: makeDerCertBase64('SideLink'),
+        expirationDate: NEXT_YEAR,
+        certContent: issue(csr),
         status: 'Issued',
-      } as AppleCertificate;
+      });
     }),
   } as any;
   const logs = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), log: vi.fn() } as any;
@@ -79,27 +100,25 @@ function buildMocks(opts: {
 // ─── Tests ──────────────────────────────────────────────────────────
 
 describe('CertificateManager.ensureCertificate — account-tier policy', () => {
-  it('FREE tier auto-revokes active unmanaged certs and submits a fresh CSR', async () => {
+  it('FREE tier gives up one unmanaged cert when Apple says the slots are full, the one that ends first', async () => {
+    const SOON = new Date(Date.now() + YEAR_MS / 12).toISOString();
     const portalCerts = [
-      makePortalCert({ serialNumber: 'AAAA1111', certificateId: 'p1', expirationDate: '2027-01-01T00:00:00.000Z' }),
-      makePortalCert({ serialNumber: 'BBBB2222', certificateId: 'p2', expirationDate: '2027-06-01T00:00:00.000Z' }),
+      makePortalCert({ serialNumber: 'AAAA1111', certificateId: 'p1', expirationDate: NEXT_YEAR }),
+      makePortalCert({ serialNumber: 'BBBB2222', certificateId: 'p2', expirationDate: SOON }),
     ];
-    const { db, client, logs } = buildMocks({ portalCerts, submitCSRSucceeds: true });
+    const { db, client, logs } = buildMocks({ portalCerts });
 
     const manager = new CertificateManager(db, client, logs);
-    const result = await manager.ensureCertificate('account-1', 'TEAM123', 'free');
+    const result = await manager.ensureCertificate('account-1', 'TEAM123');
 
-    expect(client.revokeCertificate).toHaveBeenCalledTimes(2);
-    expect(client.revokeCertificate).toHaveBeenCalledWith('TEAM123', 'AAAA1111');
-    expect(client.revokeCertificate).toHaveBeenCalledWith('TEAM123', 'BBBB2222');
-    expect(client.submitCSR).toHaveBeenCalledTimes(1);
+    expect(client.revokeCertificate.mock.calls).toEqual([['TEAM123', 'BBBB2222']]);
+    expect(client.submitCSR).toHaveBeenCalledTimes(2);
     expect(result.serialNumber).toBe('NEWCERT123');
-    expect(db.saveCertificate).toHaveBeenCalledTimes(1);
+    expect(db.saveIssuedCertificate).toHaveBeenCalledTimes(1);
 
-    // Each external revoke should emit a CERT_REVOKED log with reason
     const revokeLogs = (logs.info as any).mock.calls.filter((c: any[]) => c[0] === 'CERT_REVOKED');
-    expect(revokeLogs).toHaveLength(2);
-    expect(revokeLogs[0][2]).toMatchObject({ reason: 'free-tier-quota' });
+    expect(revokeLogs).toHaveLength(1);
+    expect(revokeLogs[0][2]).toMatchObject({ serialNumber: 'BBBB2222', madeBySideLink: false });
   });
 
   it('PAID tier refuses to revoke active unmanaged certs and surfaces friendly error with portal URL only', async () => {
@@ -108,18 +127,18 @@ describe('CertificateManager.ensureCertificate — account-tier policy', () => {
         serialNumber: 'AAAA1111',
         certificateId: 'p1',
         name: 'iOS Development: Test',
-        expirationDate: '2027-01-01T00:00:00.000Z',
+        expirationDate: NEXT_YEAR,
       }),
     ];
-    const { db, client, logs } = buildMocks({ portalCerts, submitCSRSucceeds: false });
+    const { db, client, logs } = buildMocks({ portalCerts, slots: portalCerts.length, tier: 'paid' });
 
     const manager = new CertificateManager(db, client, logs);
-    await expect(manager.ensureCertificate('account-1', 'TEAM123', 'paid'))
-      .rejects.toThrow(/development certificates for this team that were not created by SideLink/);
+    await expect(manager.ensureCertificate('account-1', 'TEAM123'))
+      .rejects.toThrow(/certificates for this team that SideLink did not make/);
 
     expect(client.revokeCertificate).not.toHaveBeenCalled();
     try {
-      await manager.ensureCertificate('account-1', 'TEAM123', 'paid');
+      await manager.ensureCertificate('account-1', 'TEAM123');
     } catch (e: any) {
       expect(e.message).toContain('developer.apple.com/account/resources/certificates/list');
       // Paid-only message must NOT include the Xcode hint (that's for unknown tier)
@@ -127,15 +146,24 @@ describe('CertificateManager.ensureCertificate — account-tier policy', () => {
     }
   });
 
+  it('says when another tool’s certificate ends on the reader’s own calendar, or that nobody knows', async () => {
+    const year = new Date().getFullYear() + 1;
+    const late = new Date(year, 5, 1, 23, 30).toISOString();
+    for (const [expirationDate, words] of [[late, `ends on June 1, ${year}`], ['', 'nobody knows when it ends']]) {
+      const { db, client, logs } = buildMocks({ portalCerts: [makePortalCert({ serialNumber: 'AAAA1111', certificateId: 'p1', expirationDate })], slots: 1, tier: 'paid' });
+      await expect(new CertificateManager(db, client, logs).ensureCertificate('account-1', 'TEAM123')).rejects.toThrow(words);
+    }
+  });
+
   it('UNKNOWN tier surfaces friendly error with BOTH Xcode and portal options', async () => {
     const portalCerts = [
-      makePortalCert({ serialNumber: 'AAAA1111', certificateId: 'p1', expirationDate: '2027-01-01T00:00:00.000Z' }),
+      makePortalCert({ serialNumber: 'AAAA1111', certificateId: 'p1', expirationDate: NEXT_YEAR }),
     ];
-    const { db, client } = buildMocks({ portalCerts, submitCSRSucceeds: false });
+    const { db, client } = buildMocks({ portalCerts, slots: portalCerts.length, tier: 'unknown' });
 
     const manager = new CertificateManager(db, client);
     try {
-      await manager.ensureCertificate('account-1', 'TEAM123', 'unknown');
+      await manager.ensureCertificate('account-1', 'TEAM123');
       throw new Error('expected ensureCertificate to throw');
     } catch (e: any) {
       expect(e.message).toContain('Xcode → Settings → Accounts');
@@ -144,47 +172,16 @@ describe('CertificateManager.ensureCertificate — account-tier policy', () => {
     expect(client.revokeCertificate).not.toHaveBeenCalled();
   });
 
-  it('PAID tier still auto-revokes EXPIRED unmanaged certs (they are useless and occupy quota)', async () => {
+  it.each(['paid', 'free'] as const)('%s tier gives up an EXPIRED unmanaged cert and keeps the active one', async tier => {
     const portalCerts = [
-      makePortalCert({
-        serialNumber: 'EXPIRED1',
-        certificateId: 'p1',
-        expirationDate: '2020-01-01T00:00:00.000Z', // expired
-      }),
-      makePortalCert({
-        serialNumber: 'ACTIVE1',
-        certificateId: 'p2',
-        expirationDate: '2027-01-01T00:00:00.000Z',
-      }),
+      makePortalCert({ serialNumber: 'ACTIVE1', certificateId: 'p2', expirationDate: NEXT_YEAR }),
+      makePortalCert({ serialNumber: 'EXPIRED1', certificateId: 'p1', expirationDate: LAST_YEAR }),
     ];
-    const { db, client, logs } = buildMocks({ portalCerts, submitCSRSucceeds: false });
+    const { db, client, logs } = buildMocks({ portalCerts, tier });
 
     const manager = new CertificateManager(db, client, logs);
-    // Should still throw because ACTIVE1 is unmanaged and tier is paid
-    await expect(manager.ensureCertificate('account-1', 'TEAM123', 'paid')).rejects.toThrow();
-
-    // But EXPIRED1 should have been auto-revoked before the throw
-    expect(client.revokeCertificate).toHaveBeenCalledTimes(1);
-    expect(client.revokeCertificate).toHaveBeenCalledWith('TEAM123', 'EXPIRED1');
-
-    const revokeLogs = (logs.info as any).mock.calls.filter((c: any[]) => c[0] === 'CERT_REVOKED');
-    expect(revokeLogs).toHaveLength(1);
-    expect(revokeLogs[0][2]).toMatchObject({ reason: 'expired' });
-  });
-
-  it('FREE tier with mixed expired + active unmanaged certs revokes ALL of them', async () => {
-    const portalCerts = [
-      makePortalCert({ serialNumber: 'EXPIRED1', certificateId: 'p1', expirationDate: '2020-01-01T00:00:00.000Z' }),
-      makePortalCert({ serialNumber: 'ACTIVE1', certificateId: 'p2', expirationDate: '2027-01-01T00:00:00.000Z' }),
-    ];
-    const { db, client, logs } = buildMocks({ portalCerts, submitCSRSucceeds: true });
-
-    const manager = new CertificateManager(db, client, logs);
-    await manager.ensureCertificate('account-1', 'TEAM123', 'free');
-
-    expect(client.revokeCertificate).toHaveBeenCalledTimes(2);
-    expect(client.revokeCertificate).toHaveBeenCalledWith('TEAM123', 'EXPIRED1');
-    expect(client.revokeCertificate).toHaveBeenCalledWith('TEAM123', 'ACTIVE1');
+    expect((await manager.ensureCertificate('account-1', 'TEAM123')).serialNumber).toBe('NEWCERT123');
+    expect(client.revokeCertificate.mock.calls).toEqual([['TEAM123', 'EXPIRED1']]);
   });
 
   it('coalesces concurrent ensureCertificate calls for the same (account, team) onto a single CSR submission', async () => {
@@ -193,9 +190,9 @@ describe('CertificateManager.ensureCertificate — account-tier policy', () => {
     // `(code: 7460) You already have a current iOS Development certificate or
     // a pending certificate request`.
     const portalCerts = [
-      makePortalCert({ serialNumber: 'AAAA1111', certificateId: 'p1', expirationDate: '2027-01-01T00:00:00.000Z' }),
+      makePortalCert({ serialNumber: 'AAAA1111', certificateId: 'p1', expirationDate: NEXT_YEAR }),
     ];
-    const { db, client, logs } = buildMocks({ portalCerts, submitCSRSucceeds: true });
+    const { db, client, logs } = buildMocks({ portalCerts });
 
     // Add a small delay inside submitCSR so the second concurrent call has
     // time to enter ensureCertificate before the first resolves.
@@ -207,32 +204,30 @@ describe('CertificateManager.ensureCertificate — account-tier policy', () => {
 
     const manager = new CertificateManager(db, client, logs);
     const [r1, r2] = await Promise.all([
-      manager.ensureCertificate('account-1', 'TEAM123', 'free'),
-      manager.ensureCertificate('account-1', 'TEAM123', 'free'),
+      manager.ensureCertificate('account-1', 'TEAM123'),
+      manager.ensureCertificate('account-1', 'TEAM123'),
     ]);
 
     // Both callers should receive the SAME cert record (same submitCSR call)
     expect(r1.serialNumber).toBe('NEWCERT123');
     expect(r2).toBe(r1);
     expect(client.submitCSR).toHaveBeenCalledTimes(1);
-    expect(client.listCertificates).toHaveBeenCalledTimes(1);
-    // Each external cert revoked once, not twice
-    expect(client.revokeCertificate).toHaveBeenCalledTimes(1);
+    // A slot was free, so nothing was given up.
+    expect(client.revokeCertificate).not.toHaveBeenCalled();
   });
 
   it('does NOT coalesce calls for different (account, team) pairs', async () => {
     const portalCerts: AppleCertificate[] = [];
-    const { db, client, logs } = buildMocks({ portalCerts, submitCSRSucceeds: true });
+    const { db, client, logs } = buildMocks({ portalCerts });
 
     const manager = new CertificateManager(db, client, logs);
     await Promise.all([
-      manager.ensureCertificate('account-1', 'TEAM-A', 'free'),
-      manager.ensureCertificate('account-2', 'TEAM-B', 'free'),
+      manager.ensureCertificate('account-1', 'TEAM-A'),
+      manager.ensureCertificate('account-2', 'TEAM-B'),
     ]);
 
     // Two distinct accounts → two separate provision flows
     expect(client.submitCSR).toHaveBeenCalledTimes(2);
-    expect(client.listCertificates).toHaveBeenCalledTimes(2);
   });
 
   it('reuses an existing valid cached cert without touching the portal', async () => {
@@ -245,15 +240,15 @@ describe('CertificateManager.ensureCertificate — account-tier policy', () => {
       certificatePem: '',
       privateKeyPem: '',
       portalCertificateId: 'portal-cached',
-      expiresAt: '2099-01-01T00:00:00.000Z',
+      expiresAt: NEXT_YEAR,
       revokedAt: null,
       createdAt: '2025-01-01T00:00:00.000Z',
     };
-    const { db, client, logs } = buildMocks({ portalCerts: [], submitCSRSucceeds: true });
+    const { db, client, logs } = buildMocks({ portalCerts: [] });
     db.getActiveCertificate = vi.fn(() => cached);
 
     const manager = new CertificateManager(db, client, logs);
-    const result = await manager.ensureCertificate('account-1', 'TEAM123', 'free');
+    const result = await manager.ensureCertificate('account-1', 'TEAM123');
 
     expect(result).toBe(cached);
     expect(client.listCertificates).not.toHaveBeenCalled();

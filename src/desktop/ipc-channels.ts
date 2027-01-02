@@ -11,6 +11,7 @@ export const IPC = {
   APP_IS_PACKAGED: 'app:isPackaged',
   APP_DATA_DIR: 'app:dataDir',
   APP_RESET_FRESH: 'app:resetFresh',
+  APP_RECOVER_DASHBOARD: 'app:recoverDashboard',
   APP_RENDERER_READY: 'app:rendererReady',
 
   // ── Window management ──────────────────────────────────────────────
@@ -30,7 +31,6 @@ export const IPC = {
   UPDATER_EVENT: 'updater:event',
 
   // ── Native dialogs ────────────────────────────────────────────────
-  DIALOG_OPEN_FILE: 'dialog:openFile',
   DIALOG_SAVE_FILE: 'dialog:saveFile',
   DIALOG_MESSAGE: 'dialog:message',
 
@@ -42,8 +42,12 @@ export const IPC = {
   // ── Notifications (main → renderer) ────────────────────────────────
   NOTIFY_INSTALL_COMPLETE: 'notify:installComplete',
   NOTIFY_DEVICE_CONNECTED: 'notify:deviceConnected',
-  // ── Deep links (main → renderer) ──────────────────────
-  DEEP_LINK: 'deep-link',} as const;
+
+  // ── Deep links ─────────────────────────────────────────────────────
+  /** Main → renderer: a link waits. */
+  DEEP_LINK: 'deep-link',
+  DEEP_LINK_TAKE: 'deep-link:take',
+} as const;
 
 // ── Type-safe request/response shapes ────────────────────────────────
 
@@ -58,13 +62,6 @@ export interface UpdaterEvent {
     transferred?: number;
   };
   error?: string;
-}
-
-export interface DialogOpenFileOptions {
-  title?: string;
-  filters?: Array<{ name: string; extensions: string[] }>;
-  multiple?: boolean;
-  directory?: boolean;
 }
 
 export interface DialogSaveFileOptions {

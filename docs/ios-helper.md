@@ -1,75 +1,90 @@
-# iOS Helper
+# iPhone App
 
-The iPhone helper is the on-device SideLink companion. It pairs with your desktop session, shows install and refresh state, browses sources, and lets you keep working when you are away from the desktop.
+SideLink on your iPhone works with SideLink on your computer, for when you are away from your desk. You can:
 
-## What The Helper Is For
+- see which apps are due and what needs you
+- look through your sources and app files
+- start installs and renewals, and follow them
+- read what SideLink did
 
-- Pairing your phone to the SideLink desktop/backend
-- Browsing source feeds and IPA library items on device
-- Starting installs from the phone
-- Following live install state and logs
-- Submitting Apple 2FA without losing install context
-- Watching expiry, refresh pressure, and managed app state
+## Pairing
 
-## Current Pairing Model
+1. In SideLink on your computer, choose **Pair iPhone**.
+2. Open SideLink on your iPhone.
+3. Allow what it asks for.
+4. Enter the 6 digits, or scan the QR code.
 
-SideLink now uses a code-first pairing flow.
+The camera is only needed for the QR code. If you do not allow it, or it does not start, enter the 6 digits.
 
-Recommended path:
-
-1. Open the pairing card on desktop.
-2. Keep the 6-digit code visible.
-3. Open the helper.
-4. Grant the requested permissions.
-5. Enter the code manually.
-6. Use QR only when the camera handoff is more convenient.
-
-Why this changed:
-
-- manual code entry is clearer for first-time users
-- it keeps the backend address explicit
-- it avoids turning camera access into the default requirement
+**If your iPhone was paired with version 1.0.0, pair it again after the update.** That version did not save which computer the pairing belongs to, so the new one does not take it over. Your apps and Apple Accounts stay on your computer. Before you install an app, check the Apple Account and the device that stand above Install.
 
 ## Permissions
 
-The helper now asks for the permissions it actually uses up front and shows their current status later in Settings.
+The iPhone app asks for the camera when you scan the QR code, and for the others when you set it up. Settings lists those three. The camera is in the settings of iOS.
 
-| Permission | Why the helper asks for it |
+| Permission | What it is for |
 | --- | --- |
-| Notifications | Refresh and install status updates |
-| Camera | Optional QR pairing |
-| Local Network | Desktop helper discovery and nearby pairing |
-| Background Refresh | Automatic app refresh checks |
+| Notifications | Telling you when the iPhone app asked your computer to renew apps in the background, or could not reach it |
+| Camera | Scanning the QR code, if you want to |
+| Local Network | Finding your computer |
+| Background Refresh | Looking for due apps while SideLink is closed |
 
-If a permission was denied earlier, the helper points users back to iOS Settings instead of leaving them guessing.
+If you said no to one, the app takes you to iOS Settings to change it. iOS never tells an app that Local Network is allowed. It says "Allowed" once SideLink has found your computer, and "Not confirmed" until then.
 
-## Main Helper Tabs
+## Pages
 
 | Tab | What it does |
 | --- | --- |
-| Browse | Explore the source catalog available to the paired SideLink instance |
-| Search | Find apps from enabled source feeds |
-| Installed | Review managed installs, refresh state, hidden quota pressure, and imported IPAs |
-| Settings | Pair or repair, inspect helper status, manage permissions, and view connected server details |
+| Today | See what needs you, which apps are due, and ask your computer to renew |
+| Search | Find apps in your sources |
+| Sources | Look through the sources SideLink has on your computer |
+| Installed | Your installed apps, when they end, your App IDs and your app files |
+| Settings | Pair, permissions, Apple Accounts, automatic renewal, the device for new installs, and your computer |
 
-## Installed Tab Improvements In `v0.8.0`
+## Installed
 
-The helper Installed tab now shows more than a basic install list.
+It shows:
 
-It now surfaces:
+- apps that need you before SideLink can renew them, and what to do
+- active apps, each with its own dates, and with its device when your computer looks after several
+- deactivated apps
+- your app files
+- your App IDs, with Check with Apple to ask Apple for the current list
+- other apps on the device for new installs that did not come from SideLink
+- whether automatic renewal is on, and which apps are due
+- what happens next with each app that is due, or what its renewal waits for
 
-- active managed installs
-- deactivated installs
-- imported IPA library items
-- hidden App ID consumers
-- unmanaged apps present on the selected device
-- auto-refresh state and expiry pressure
+With a free Apple Account the iPhone app warns when a device already has as many apps as Apple allows. It never stops an install: Apple decides.
 
-That brings the iPhone view closer to the desktop installed-management surface.
+Deactivate and Stop Tracking ask first, and name the device they are about.
 
-## Helper Build And Export
+## Installing
 
-On macOS:
+Choose an app file in Files, paste a link, or open an app in Library, Search or Sources. Its page says which Apple Account and device it will use. You change both in Settings. Nothing is installed before you press Install there.
+
+An app file can have up to 2 GB. Keep the iPhone app open until your computer has it.
+
+If the Apple Account or the device changes while your computer gets the file, nothing is installed, and you press Install again. When your computer does not see the device for new installs, SideLink waits for it and takes no other one.
+
+While it installs, a step can say what you should know, for example that SideLink left out a part it cannot sign.
+
+Search shows each app once, from the source with its newest version.
+
+## When Something Does Not Work
+
+The top of the screen says what went wrong, wherever you pressed. It stays there until you close it or press something else.
+
+A list that did not load says so, with a button to try again. What was known before stays, marked as out of date. A number that is not known is a dash.
+
+## Automatic Renewal
+
+One switch counts for your computer and all paired devices. You can change it in SideLink on your computer or in the iPhone app, both under Settings, and each shows a change made on the other. While it is off, SideLink renews nothing by itself and the iPhone app asks for nothing in the background. Apps then stop opening when they expire, unless you renew them yourself.
+
+When the iPhone app cannot reach your computer, it shows what it knew last and says so.
+
+## Build And Export It
+
+You need a Mac with the full Xcode and `xcodegen`, which makes the Xcode project. Your Team ID is in Xcode, in Settings under Accounts.
 
 ```bash
 export SIDELINK_TEAM_ID=YOUR_TEAM_ID
@@ -80,27 +95,23 @@ npm run helper:export
 Expected output:
 
 - `tmp/helper/SidelinkHelper.ipa`
+- `tmp/helper/SidelinkHelper.provenance.json`
+
+The sidecar hashes the sources and the exported app file so local tooling can reject a stale or mismatched build. It is a freshness receipt only; it is not a developer-signed claim that the artifact is an official release.
 
 If you add new Swift files, remember that the Xcode project is generated from `ios-helper/SidelinkHelper/project.yml`, so the project may need regeneration before Xcode sees the new files.
 
-## Desktop-Assisted Helper Flow
+You do not have to build it: SideLink on your computer can add the iPhone app to your Library, and you install it from there.
 
-If you prefer not to build/export by hand, the desktop helper controls can:
+## Known Issues
 
-- validate helper readiness
-- import the helper IPA into the SideLink library
-- create the pairing code
-- show the optional QR handoff
-
-## Practical On-Device Flow
-
-1. Pair the helper to the desktop.
-2. Confirm the helper sees your SideLink state.
-3. Browse sources or open your IPA library.
-4. Start an install.
-5. Enter 2FA inside the helper if Apple requests it.
-6. Use Installed to watch expiry and refresh health later.
+- The iPhone app cannot yet answer Apple's code for a renewal. Enter the code in SideLink on your computer, within ten minutes.
+- You can sign in to an Apple Account in the iPhone app's Settings and type the code there. It says where Apple sent the code and can ask for an SMS. After a wrong code, version 1.0.0 of the iPhone app says "Unauthorized. Check helper token." The pairing is fine. Enter the newest code.
 
 ## Public Download
 
-The helper IPA is also published through the official SideLink source and GitHub Releases. See [official-source](/official-source) for the source URL and direct download links.
+The iPhone app is also in the official SideLink source and on GitHub Releases. Release CI verifies that the semver tag is the exact `origin/main` tip, builds an unsigned, resignable app file in trusted macOS CI, and forwards that same file and receipt into desktop packages and the publisher.
+
+GitHub/Sigstore build provenance is the signed trust proof for the published app file; the JSON sidecar remains its freshness receipt. You can verify a downloaded release with `gh attestation verify SidelinkHelper.ipa -R gabrielvuksani/sidelink`. CI also integrity-gates official npm registry tarballs and installs Python build inputs from exact hashes, one lock for each bundled program.
+
+See [official-source](/official-source) for the source URL and direct download links.
