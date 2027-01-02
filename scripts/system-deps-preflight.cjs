@@ -6,9 +6,9 @@
 //
 // Cross-platform strategy:
 //   1. macOS only: Check for Homebrew
-//   2. Check for Python 3.10+ (Homebrew on macOS, system on Linux/Windows)
+//   2. Check for Python 3.11 to 3.14 (Homebrew on macOS, system on Linux/Windows)
 //   3. Create project-local .venv with required Python packages
-//      (anisette, pymobiledevice3, etc.)
+//      (unicorn, pymobiledevice3, etc.)
 //   4. Check for platform-specific USB stack:
 //      - macOS:   libimobiledevice (via Homebrew)
 //      - Linux:   usbmuxd service
@@ -57,13 +57,6 @@ function run(cmd, args, opts = {}) {
   });
 }
 
-/**
- * Extract the bare package name from a pip specifier (e.g. 'foo>=1.2' → 'foo').
- */
-function pkgName(specifier) {
-  return specifier.split(/[><=!~]/)[0];
-}
-
 const ok   = (msg) => console.log(`\x1b[32m✓\x1b[0m ${msg}`);
 const warn = (msg) => console.log(`\x1b[33m⚠\x1b[0m ${msg}`);
 const fail = (msg) => console.log(`\x1b[31m✗\x1b[0m ${msg}`);
@@ -71,8 +64,21 @@ const info = (msg) => console.log(`  ${msg}`);
 
 // ── Python Discovery ─────────────────────────────────────────────────
 
+// The locked packages install on these. Newest last.
+const PYTHON_MINORS = [11, 12, 13, 14];
+const PYTHON_RANGE = `Python 3.${PYTHON_MINORS[0]} to 3.${PYTHON_MINORS.at(-1)}`;
+
+/** The minor version a Python says it has, or null when it does not run. */
+function pythonMinor(cmd, args = []) {
+  const r = spawnSync(cmd, [...args, '--version'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] });
+  const m = `${r.stdout || ''}${r.stderr || ''}`.match(/Python 3\.(\d+)/);
+  return m ? Number(m[1]) : null;
+}
+
+const isSupportedPython = (minor) => PYTHON_MINORS.includes(minor);
+
 /**
- * Find the best Python 3 binary (3.10+ required).
+ * Find the newest Python the locked packages work with.
  * Checks platform-specific locations, then falls back to PATH.
  */
 function findPython3() {
@@ -82,8 +88,8 @@ function findPython3() {
       ? spawnSync('brew', ['--prefix'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] }).stdout.trim()
       : '/opt/homebrew';
 
-    for (const ver of ['3.13', '3.12', '3.11', '3.10']) {
-      const candidate = path.join(brewPrefix, 'bin', `python${ver}`);
+    for (const minor of PYTHON_MINORS.toReversed()) {
+      const candidate = path.join(brewPrefix, 'bin', `python3.${minor}`);
       if (fs.existsSync(candidate)) return candidate;
     }
   }
@@ -91,8 +97,8 @@ function findPython3() {
   if (IS_WIN) {
     // Windows: check common Python install locations
     const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-    for (const ver of ['313', '312', '311', '310']) {
-      const candidate = path.join(localAppData, 'Programs', 'Python', `Python${ver}`, 'python.exe');
+    for (const minor of PYTHON_MINORS.toReversed()) {
+      const candidate = path.join(localAppData, 'Programs', 'Python', `Python3${minor}`, 'python.exe');
       if (fs.existsSync(candidate)) return candidate;
     }
   }
@@ -100,22 +106,20 @@ function findPython3() {
   // All platforms: try python3 (or python on Windows) on PATH
   const pythonCmd = IS_WIN ? 'python' : 'python3';
   const sys = which(pythonCmd);
-  if (sys) {
-    const r = spawnSync(sys, ['--version'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] });
-    const output = (r.stdout || '') + (r.stderr || '');
-    const m = output.match(/Python 3\.(\d+)/);
-    if (m && parseInt(m[1], 10) >= 10) return sys;
+  if (sys && isSupportedPython(pythonMinor(sys))) return sys;
+
+  // Linux: python3 can be too new or too old while a fitting one sits beside it
+  if (!IS_WIN) {
+    for (const minor of PYTHON_MINORS.toReversed()) {
+      const versioned = which(`python3.${minor}`);
+      if (versioned) return versioned;
+    }
   }
 
   // Windows: also try the py launcher
   if (IS_WIN) {
     const py = which('py');
-    if (py) {
-      const r = spawnSync(py, ['-3', '--version'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] });
-      const output = (r.stdout || '') + (r.stderr || '');
-      const m = output.match(/Python 3\.(\d+)/);
-      if (m && parseInt(m[1], 10) >= 10) return py;
-    }
+    if (py && isSupportedPython(pythonMinor(py))) return py;
   }
 
   return null;
@@ -136,7 +140,7 @@ function checkBrew() {
   return false;
 }
 
-// ── Check: Python 3.10+ ─────────────────────────────────────────────
+// ── Check: Python ────────────────────────────────────────────────────
 
 function checkPython() {
   const py = findPython3();
@@ -147,7 +151,8 @@ function checkPython() {
     return true;
   }
 
-  fail('Python 3.10+ not found.');
+  const other = pythonMinor(IS_WIN ? 'python' : 'python3');
+  fail(`${PYTHON_RANGE} not found.${other === null ? '' : ` Python 3.${other} is here, but some packages do not install on it.`}`);
   if (IS_MAC) {
     info('Install: brew install python@3.13');
   } else if (IS_LINUX) {
@@ -167,13 +172,12 @@ function checkVenv() {
   const venvPython = IS_WIN
     ? path.join(venvDir, 'Scripts', 'python.exe')
     : path.join(venvDir, 'bin', 'python3');
-  const venvPip = IS_WIN
-    ? path.join(venvDir, 'Scripts', 'pip.exe')
-    : path.join(venvDir, 'bin', 'pip');
+  const runtimeLock = path.join(process.cwd(), 'python-bundle', 'requirements.lock');
+  const bootstrapLock = path.join(process.cwd(), 'python-bundle', 'requirements-bootstrap.lock');
 
   const py = findPython3();
   if (!py) {
-    warn('Cannot set up Python venv — Python 3.10+ not available.');
+    warn(`Cannot set up Python venv — ${PYTHON_RANGE} not available.`);
     return false;
   }
 
@@ -184,8 +188,9 @@ function checkVenv() {
     const probe = run(venvPython, ['-c', 'print("ok")'], {
       timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'],
     });
-    if (probe.status !== 0 || !(probe.stdout || '').includes('ok')) {
-      warn('Existing .venv is stale (broken interpreter). Recreating...');
+    const broken = probe.status !== 0 || !(probe.stdout || '').includes('ok');
+    if (broken || !isSupportedPython(pythonMinor(venvPython))) {
+      warn(`Existing .venv is ${broken ? 'stale (broken interpreter)' : `not on ${PYTHON_RANGE}`}. Recreating...`);
       fs.rmSync(venvDir, { recursive: true, force: true });
       needsCreation = true;
     }
@@ -201,46 +206,42 @@ function checkVenv() {
     }
   }
 
-  // All Python packages the server needs at runtime:
-  //   anisette            — provisioning data generation
-  //   srp, etc.           — GSA Apple authentication
-  //   truststore          — system CA store access (macOS SSL)
-  //   pymobiledevice3     — USB/WiFi device detection, app install, profiles
-  const requiredPackages = [
-    'anisette>=1.2.0',
-    'srp==1.0.21',
-    'requests==2.32.3',
-    'cryptography==44.0.3',
-    'truststore>=0.10.0',
-    'pymobiledevice3>=4.0.0',
+  if (!fs.existsSync(runtimeLock) || !fs.existsSync(bootstrapLock)) {
+    warn('A required Python dependency lock is missing.');
+    return false;
+  }
+
+  // Reconcile on every install. pip performs no download when the exact locked
+  // environment is already present, but repairs stale or mismatched versions.
+  info('Verifying Python packages against the hashed runtime lock...');
+  const bootstrapArgs = [
+    '-m', 'pip', 'install', '--require-hashes', '-r', bootstrapLock,
   ];
-
-  // Check if all packages are already installed in venv
-  let allInstalled = true;
-  for (const pkg of requiredPackages) {
-    const name = pkgName(pkg);
-    const checkR = run(venvPip, ['show', name], { timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'] });
-    if (checkR.status !== 0) {
-      allInstalled = false;
-      break;
-    }
+  const bootstrapR = run(venvPython, bootstrapArgs, { timeout: 300000 });
+  if (bootstrapR.status !== 0) {
+    warn('Failed to install the hashed Python build backend.');
+    info(`Run manually: ${venvPython} ${bootstrapArgs.join(' ')}`);
+    return false;
   }
-  if (allInstalled) {
-    ok('Python venv + all packages');
-    return true;
-  }
-
-  // Install all required packages into venv
-  info('Installing Python packages into .venv (this may take a minute)...');
-  const installR = run(venvPip, ['install', ...requiredPackages], { timeout: 300000 });
-  if (installR.status === 0) {
-    ok('Python venv + packages installed');
-    return true;
+  const installArgs = [
+    '-m', 'pip', 'install', '--no-build-isolation', '--require-hashes', '-r', runtimeLock,
+  ];
+  const installR = run(venvPython, installArgs, { timeout: 300000 });
+  if (installR.status !== 0) {
+    warn('Failed to install Python packages from the hashed runtime lock.');
+    info(`Run manually: ${venvPython} ${installArgs.join(' ')}`);
+    return false;
   }
 
-  warn('Failed to install Python packages into .venv.');
-  info(`Run manually: ${venvPip} install ${requiredPackages.map(p => `'${p}'`).join(' ')}`);
-  return false;
+  const checkR = run(venvPython, ['-m', 'pip', 'check'], { timeout: 30000 });
+  if (checkR.status !== 0) {
+    warn('Python package dependency verification failed.');
+    info(`Run manually: ${venvPython} -m pip check`);
+    return false;
+  }
+
+  ok('Python venv matches hashed runtime lock');
+  return true;
 }
 
 // ── Check: USB stack (platform-specific) ─────────────────────────────
@@ -352,4 +353,6 @@ function main() {
   }
 }
 
-main();
+if (require.main === module) main();
+
+module.exports = { findPython3, isSupportedPython };

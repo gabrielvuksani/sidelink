@@ -5,6 +5,8 @@ struct AppIDsView: View {
     @State private var searchText = ""
     @State private var deleteConfirmation: DestructiveConfirmation?
 
+    private var state: LoadState { model.loadState(.appIds) }
+
     private var trackedAccounts: Int {
         Set(model.appIds.compactMap { $0.accountAppleId }.filter { !$0.isEmpty }).count
     }
@@ -29,15 +31,16 @@ struct AppIDsView: View {
                 VStack(alignment: .leading, spacing: 24) {
                     VStack(alignment: .leading, spacing: 18) {
                         SidelinkSectionIntro(
-                            eyebrow: "Signing",
+                            eyebrow: "Apple Account",
                             title: "App IDs",
-                            subtitle: "Review bundle mappings, slot usage, and cleanup opportunities without the old utility-list feel."
+                            subtitle: "Apple gives each app, and each extension in it, an App ID. See which app uses each one, and delete those that none uses."
                         )
 
-                        HStack(spacing: 12) {
-                            SidelinkMetricTile(label: "Total", value: "\(model.appIds.count)")
-                            SidelinkMetricTile(label: "Shown", value: "\(filteredAppIds.count)", tint: .slAccent2)
-                            SidelinkMetricTile(label: "Accounts", value: "\(trackedAccounts)", tint: .slWarning)
+                        SidelinkTileRow {
+                            SidelinkMetricTile(label: "Total", value: state.number(model.appIds.count))
+                            SidelinkMetricTile(label: "Shown", value: state.number(filteredAppIds.count), tint: .slAccent2)
+                            // A longer word is cut off beside the other two.
+                            SidelinkMetricTile(label: "Accounts", value: state.number(trackedAccounts), tint: .slWarning)
                         }
                     }
                     .liquidPanel()
@@ -45,39 +48,28 @@ struct AppIDsView: View {
                     if !model.appIdUsage.isEmpty {
                         VStack(alignment: .leading, spacing: 14) {
                             SidelinkSectionIntro(
-                                eyebrow: "Usage",
-                                title: "Account slot usage",
-                                subtitle: "Each Apple ID shows active app slots and this week’s creation budget."
+                                eyebrow: "Limit",
+                                title: "New App IDs This Week",
+                                subtitle: "What SideLink made in the last 7 days. Apple counts too, and Apple decides."
                             )
 
                             VStack(spacing: 12) {
                                 ForEach(model.appIdUsage) { usage in
                                     HStack(spacing: 14) {
-                                        SlotGaugeRing(
-                                            used: usage.active,
-                                            total: usage.maxActive,
-                                            size: 52
-                                        )
+                                        if let limit = usage.weeklyLimit {
+                                            SlotGaugeRing(
+                                                used: usage.weeklyCreated,
+                                                total: limit,
+                                                size: 52
+                                            )
+                                        }
 
                                         VStack(alignment: .leading, spacing: 4) {
-                                            Text(usage.appleId)
+                                            AddressText(usage.appleId)
                                                 .font(.subheadline.bold())
-                                            HStack(spacing: 16) {
-                                                VStack(alignment: .leading, spacing: 2) {
-                                                    Text("Active Slots")
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.secondary)
-                                                    Text("\(usage.active) / \(usage.maxActive)")
-                                                        .font(.caption.bold().monospacedDigit())
-                                                }
-                                                VStack(alignment: .leading, spacing: 2) {
-                                                    Text("This Week")
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.secondary)
-                                                    Text("\(usage.weeklyCreated) / \(usage.maxWeekly)")
-                                                        .font(.caption.bold().monospacedDigit())
-                                                }
-                                            }
+                                            Text(usage.weeklyLimit.map { "New this week: \(usage.weeklyCreated) of \($0)" } ?? "New this week: \(usage.weeklyCreated)")
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(.secondary)
                                         }
                                         Spacer()
                                     }
@@ -88,24 +80,11 @@ struct AppIDsView: View {
                         .liquidPanel()
                     }
 
-                    if filteredAppIds.isEmpty {
-                        VStack(spacing: 12) {
-                            Image(systemName: "app.badge.checkmark")
-                                .font(.system(size: 36))
-                                .foregroundStyle(.secondary)
-                            Text(searchText.isEmpty ? "No App IDs" : "No matching App IDs")
-                                .font(.headline)
-                            Text(searchText.isEmpty
-                                 ? "Install an app and App IDs will appear here automatically."
-                                 : "Try a broader search query.")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
+                    LoadedList(state: state, isEmpty: model.appIds.isEmpty, retry: model.loadAppIds) {
+                        if filteredAppIds.isEmpty {
+                            NothingHere(icon: "app.badge.checkmark", title: "No Matching App IDs", text: "Search for something else.")
+                                .liquidPanel()
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 28)
-                        .liquidPanel()
-                    } else {
                         LazyVStack(spacing: 12) {
                             ForEach(filteredAppIds) { appId in
                                 VStack(alignment: .leading, spacing: 12) {
@@ -119,7 +98,7 @@ struct AppIDsView: View {
                                         }
                                         Spacer()
                                         PillBadge(
-                                            text: appId.originalBundleId == appId.bundleId ? "Original" : "Mapped",
+                                            text: appId.originalBundleId == appId.bundleId ? "Original" : "Changed",
                                             color: appId.originalBundleId == appId.bundleId ? .slSuccess : .slAccent,
                                             small: true
                                         )
@@ -151,30 +130,39 @@ struct AppIDsView: View {
                                         Spacer()
                                         Text(SidelinkDateFormatting.relativeDate(appId.createdAt))
                                             .font(.caption2)
-                                            .foregroundStyle(.tertiary)
+                                            .foregroundStyle(Color.slMuted)
                                     }
 
-                                    Button(role: .destructive) {
-                                        SidelinkHaptics.impact(.light)
-                                        deleteConfirmation = DestructiveConfirmation(
-                                            title: "Delete App ID",
-                                            message: "Remove \(appId.name) (\(appId.bundleId))? This may free a slot but cannot be undone.",
-                                            buttonLabel: "Delete"
-                                        ) {
-                                            Task { await model.deleteAppId(appId.id) }
+                                    if let app = appId.usedBy {
+                                        Text("Used by \(app)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    } else {
+                                        Button(role: .destructive) {
+                                            SidelinkHaptics.impact(.light)
+                                            deleteConfirmation = DestructiveConfirmation(
+                                                title: "Delete App ID",
+                                                message: "Remove \(appId.name) (\(appId.bundleId))? This cannot be undone.",
+                                                buttonLabel: "Delete"
+                                            ) {
+                                                Task { await model.deleteAppId(appId.id) }
+                                            }
+                                        } label: {
+                                            Label("Delete App ID", systemImage: "trash")
+                                                .font(.caption.bold())
+                                                .frame(maxWidth: .infinity)
                                         }
-                                    } label: {
-                                        Label("Delete App ID", systemImage: "trash")
-                                            .font(.caption.bold())
-                                            .frame(maxWidth: .infinity)
+                                        .buttonStyle(.bordered)
+                                        .tint(.slDanger)
+                                        .controlSize(.small)
                                     }
-                                    .buttonStyle(.bordered)
-                                    .tint(.slDanger)
-                                    .controlSize(.small)
                                 }
                                 .liquidPanel()
                             }
                         }
+                    } empty: {
+                        NothingHere(icon: "app.badge.checkmark", title: "No App IDs", text: "Install an app and App IDs will appear here automatically.")
+                            .liquidPanel()
                     }
                 }
                 .padding(.horizontal, 20)
@@ -183,18 +171,14 @@ struct AppIDsView: View {
         }
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchText, prompt: "Search App IDs")
-        .refreshable { await model.loadAppIds(sync: true) }
+        .refreshable { await model.loadAppIds() }
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Text("App IDs")
                     .font(.headline.weight(.semibold))
             }
             ToolbarItem(placement: .primaryAction) {
-                Button {
-                    Task { await model.loadAppIds(sync: true) }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
+                CheckAppIDsWithAppleButton(model: model)
             }
         }
         .task { await model.loadAppIds() }
@@ -215,4 +199,29 @@ struct AppIDsView: View {
         }
     }
 
+}
+/// The only place that makes the computer ask Apple for its list. Apple may answer with a code request,
+/// so opening or refreshing a screen must not do it.
+struct CheckAppIDsWithAppleButton: View {
+    @ObservedObject var model: HelperViewModel
+    @State private var isChecking = false
+
+    var body: some View {
+        Button {
+            Task {
+                isChecking = true
+                await model.checkAppIdsWithApple()
+                isChecking = false
+            }
+        } label: {
+            if isChecking {
+                ProgressView()
+                    .controlSize(.small)
+                    .accessibilityLabel("Checking with Apple")
+            } else {
+                Text("Check with Apple")
+            }
+        }
+        .disabled(isChecking || !model.isPaired)
+    }
 }

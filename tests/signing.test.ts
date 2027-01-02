@@ -1,6 +1,10 @@
 // Signing Engine Unit Tests
 import { describe, it, expect } from "vitest";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { brokenProgram, manyProcessors, realProgram, twoProcessors } from "./support/programs";
 
 describe("Signing Strategy Selection", () => {
   it("auto selects native on macOS when codesign exists", async () => {
@@ -51,7 +55,7 @@ describe("Signing Strategy Selection", () => {
         platform: "linux",
         hasCodesign: async () => true,
       }),
-    ).rejects.toThrow(/requires macOS/i);
+    ).rejects.toThrow(/works only on a Mac/);
   });
 });
 
@@ -104,43 +108,84 @@ describe("Mach-O Parser", () => {
     expect(m.CPU_TYPE_ARM64).toBe(0x0100000c);
   });
 
-  it("parseMachO rejects invalid data", async () => {
-    const { parseMachO } = await import("../src/server/signing/macho");
-    expect(() => parseMachO(Buffer.alloc(2))).toThrow();
-    expect(() => parseMachO(crypto.randomBytes(256))).toThrow();
+  it("takes nothing for a program that is none", async () => {
+    const { readPrograms } = await import("../src/server/signing/macho");
+    // The third begins like a file with several programs, and is one of Java.
+    for (const file of [Buffer.alloc(0), Buffer.alloc(2), Buffer.alloc(4), Buffer.from("a note"), Buffer.from("cafebabe00000034001d0a0006000f09", "hex")]) {
+      expect(await readPrograms(file)).toBeNull();
+    }
   });
 
-  it("parseMachO parses minimal 64-bit header", async () => {
-    const { parseMachO, MH_MAGIC_64 } = await import("../src/server/signing/macho");
-    const buf = Buffer.alloc(32);
-    buf.writeUInt32LE(MH_MAGIC_64, 0);
-    buf.writeUInt32LE(0x0100000c, 4);
-    buf.writeUInt32LE(0, 8);
-    buf.writeUInt32LE(2, 12);
-    buf.writeUInt32LE(0, 16);
-    buf.writeUInt32LE(0, 20);
-    buf.writeUInt32LE(0, 24);
-    buf.writeUInt32LE(0, 28);
-    const parsed = parseMachO(buf);
-    expect(parsed.isFat).toBe(false);
-    expect(parsed.slices).toHaveLength(1);
-    expect(parsed.slices[0].header.is64).toBe(true);
-    expect(parsed.slices[0].header.ncmds).toBe(0);
+  it("knows a library that was built into the app, also for several processors", async () => {
+    const { readPrograms } = await import("../src/server/signing/macho");
+    const library = Buffer.from("!<arch>\n and more");
+    expect((await readPrograms(library))!.programs).toEqual([]);
+    expect((await readPrograms(manyProcessors([library, library])))!.programs).toEqual([]);
   });
 
-  it("getExecutableSize returns slice size", async () => {
-    const { parseMachO, getExecutableSize, MH_MAGIC_64 } = await import("../src/server/signing/macho");
+  it("reads the shortest program there is", async () => {
+    const { readPrograms, codeSize, MH_MAGIC_64 } = await import("../src/server/signing/macho");
     const buf = Buffer.alloc(512);
-    buf.writeUInt32LE(MH_MAGIC_64, 0);
-    buf.writeUInt32LE(0x0100000c, 4);
-    buf.writeUInt32LE(0, 8);
-    buf.writeUInt32LE(2, 12);
-    buf.writeUInt32LE(0, 16);
-    buf.writeUInt32LE(0, 20);
-    buf.writeUInt32LE(0, 24);
-    buf.writeUInt32LE(0, 28);
-    const parsed = parseMachO(buf);
-    expect(getExecutableSize(parsed.slices[0])).toBe(512);
+    [MH_MAGIC_64, 0x0100000c, 0, 2].forEach((word, index) => buf.writeUInt32LE(word, index * 4));
+    const { programs, table } = (await readPrograms(buf))!;
+    expect(table).toBeNull();
+    expect(programs).toHaveLength(1);
+    expect(programs[0]).toMatchObject({ is64: true, type: 2, size: 512, signature: null });
+    expect(codeSize(programs[0])).toBe(512);
+  });
+
+  it("finds the same in a file as in memory, for each processor", async () => {
+    const { readPrograms } = await import("../src/server/signing/macho");
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), "sidelink-programs-"));
+    fs.writeFileSync(path.join(folder, "two"), twoProcessors);
+    const found = (await readPrograms(path.join(folder, "two")))!;
+    fs.rmSync(folder, { recursive: true });
+    expect(found).toEqual(await readPrograms(twoProcessors));
+    expect(found.programs.map(({ offset, signature, last }) => [offset, signature?.offset, last?.offset])).toEqual([[0x4000, 16480, 16384], [0xc000, undefined, 16384]]);
+  });
+
+  // Every number in a program can be a lie. None may lead to more memory, or past the end of the file.
+  const huge = 0xffffffff;
+  const [signed, unsigned] = [realProgram(true), realProgram(false)];
+  const twice = (() => { const buf = brokenProgram({ commands: 4, commandBytes: 152 + 72 + 32 }); signed.copy(buf, 272, 256, 272); return buf; })();
+  it.each<[string, Buffer]>([
+    ["is cut off after the first word", signed.subarray(0, 4)],
+    ["is cut off in its beginning", signed.subarray(0, 40)],
+    ["is cut off at its end", signed.subarray(0, 16400)],
+    ["names far too many commands", brokenProgram({ commands: huge })],
+    ["names more commands than it has", brokenProgram({ commands: 4 })],
+    ["has commands longer than the file", brokenProgram({ commandBytes: huge })],
+    ["has commands that end too early", brokenProgram({ commandBytes: 160 })],
+    ["has a command without any length", brokenProgram({ firstCommandSize: 0 })],
+    ["has a command longer than all of them", brokenProgram({ firstCommandSize: huge })],
+    ["has a segment too short for what it holds", brokenProgram({ firstCommandSize: 64 })],
+    ["names far too many sections", brokenProgram({ sections: huge })],
+    ["has a segment past its end", brokenProgram({ lastSegmentSize: 1n << 32n })],
+    ["has a segment that begins past its end", brokenProgram({ lastSegmentOffset: 1n << 32n })],
+    ["has a segment with a number no computer counts to", brokenProgram({ lastSegmentSize: (1n << 64n) - 1n })],
+    ["has a signature 64 MB away", brokenProgram({ signatureOffset: 64 << 20 })],
+    ["has a signature 4 GB away", brokenProgram({ signatureOffset: huge })],
+    ["has a signature longer than the file", brokenProgram({ signatureSize: huge })],
+    ["has a signature in its own beginning", brokenProgram({ signatureOffset: 64 })],
+    ["has a signature in the middle of its code", brokenProgram({ signatureOffset: 8192 })],
+    ["names two signatures", twice],
+    ["is for no processor at all", Buffer.from("cafebabe00000000", "hex")],
+    ["is for more processors than there are", manyProcessors([signed, unsigned], [], 44)],
+    ["is for one more processor than it holds", manyProcessors([signed.subarray(0, 0)], [], 1)],
+    ["wants a place at a multiple of 64 MB", manyProcessors([signed], [{ alignment: 26 }])],
+    ["wants a place at a multiple of 4 GB", manyProcessors([signed], [{ alignment: 32 }])],
+    ["does not keep to its own multiple", manyProcessors([signed], [{ offset: 0x4004 }])],
+    ["has a program inside its table", manyProcessors([signed], [{ offset: 0 }])],
+    ["has a program past its end", manyProcessors([signed], [{ offset: 0xffffc000 }])],
+    ["has a program longer than the file", manyProcessors([signed], [{ size: huge }])],
+    ["has programs that lie in each other", manyProcessors([signed, unsigned], [{}, { offset: 0x4000 }])],
+    ["has a program that reaches into the next one", manyProcessors([signed.subarray(0, 200), unsigned])],
+    ["mixes a program and a built-in library", manyProcessors([signed, Buffer.from("!<arch>\n and more")])],
+  ])("stops at a program that %s", async (_what, file) => {
+    const { readPrograms } = await import("../src/server/signing/macho");
+    const before = process.memoryUsage().arrayBuffers;
+    await expect(readPrograms(file)).rejects.toMatchObject({ code: "PROGRAM_BROKEN", message: "Its program is damaged. Download the app file again." });
+    expect(process.memoryUsage().arrayBuffers - before).toBeLessThan(8 << 20);
   });
 });
 
@@ -151,7 +196,7 @@ describe("Code Signature Structures", () => {
     expect(cs.CSMAGIC_EMBEDDED_SIGNATURE).toBe(0xfade0cc0);
     expect(cs.CSMAGIC_ENTITLEMENTS).toBe(0xfade7171);
     expect(cs.CS_HASHTYPE_SHA256).toBe(2);
-    expect(cs.CS_PAGE_SIZE).toBe(16384);
+    expect(cs.CS_PAGE_SIZE).toBe(4096);
   });
 
   it("buildEntitlementsBlob produces valid blob", async () => {
@@ -194,12 +239,15 @@ describe("Code Signature Structures", () => {
     expect(sha256.length).toBe(32);
   });
 
-  it("computeCodeHashes splits into pages", async () => {
-    const { computeCodeHashes, CS_PAGE_SIZE, CS_HASHTYPE_SHA256 } = await import("../src/server/signing/codesign-structures");
-    const data = Buffer.alloc(CS_PAGE_SIZE * 2 + 100, 0xaa);
-    const hashes = computeCodeHashes(data, CS_PAGE_SIZE, CS_HASHTYPE_SHA256);
-    expect(hashes).toHaveLength(3);
-    for (const h of hashes) expect(h.length).toBe(32);
+  it("PageHashes splits into pages, whatever pieces the bytes come in", async () => {
+    const { PageHashes, CS_PAGE_SIZE } = await import("../src/server/signing/codesign-structures");
+    const data = crypto.randomBytes(CS_PAGE_SIZE * 2 + 100);
+    const expected = [0, 1, 2].map((page) => crypto.createHash("sha256").update(data.subarray(page * CS_PAGE_SIZE, (page + 1) * CS_PAGE_SIZE)).digest());
+    for (const step of [1, 100, CS_PAGE_SIZE, CS_PAGE_SIZE + 1, data.length]) {
+      const pages = new PageHashes(data.length);
+      for (let start = 0; start < data.length; start += step) pages.add(data.subarray(start, start + step));
+      expect(pages.end(), `in pieces of ${step}`).toEqual(Buffer.concat(expected));
+    }
   });
 
   it("buildCodeDirectory produces valid blob", async () => {
@@ -216,7 +264,7 @@ describe("Code Signature Structures", () => {
       hashType: CS_HASHTYPE_SHA256,
       codeLimit: 8192,
       pageSize: 4096,
-      codeHashes,
+      codeHashes: Buffer.concat(codeHashes),
       specialHashes,
     });
     expect(cd.readUInt32BE(0)).toBe(CSMAGIC_CODEDIRECTORY);
@@ -245,7 +293,7 @@ describe("Code Signature Structures", () => {
       hashType: CS_HASHTYPE_SHA256,
       codeLimit: 4096,
       pageSize: 4096,
-      codeHashes,
+      codeHashes: Buffer.concat(codeHashes),
       specialHashes,
     });
 
@@ -268,30 +316,30 @@ describe("Code Signature Structures", () => {
     expect(hashOffset - nSpecialSlots * hashSize).toBeGreaterThan(0);
   });
 
-  // C-03: Verify DER entitlements blob
-  it("buildDEREntitlementsBlob produces valid DER blob (C-03)", async () => {
+  it("buildDEREntitlementsBlob writes the bytes codesign on macOS 26 made from the same entitlements", async () => {
     const { buildDEREntitlementsBlob } = await import("../src/server/signing/codesign-structures");
-    const xml = "<plist><dict><key>get-task-allow</key><true/></dict></plist>";
-    const blob = buildDEREntitlementsBlob(xml);
-    // DER magic is 0xfade7172
-    expect(blob.readUInt32BE(0)).toBe(0xfade7172);
-    expect(blob.readUInt32BE(4)).toBe(8 + Buffer.byteLength(xml, "utf8"));
-    expect(blob.subarray(8).toString("utf8")).toBe(xml);
+    const madeByCodesign = [
+      "fade7172000000ff7081f4020101b081ee302c0c166170706c69636174696f6e2d6964656e7469666965720c125445414d2e636f6d2e6e65772e6368",
+      "65636b301e0c0f6170732d656e7669726f6e6d656e740c0b646576656c6f706d656e74302b0c23636f6d2e6170706c652e646576656c6f7065722e74",
+      "65616d2d6964656e7469666965720c045445414d30130c0e6765742d7461736b2d616c6c6f770101ff30220c166b6579636861696e2d616363657373",
+      "2d67726f75707330080c065445414d2e2a30220c0c6d6164652d75702d6c6973743012b01030060c01610c017830060c016201010030140c0e6d6164",
+      "652d75702d6e756d6265720202012c",
+    ].join("");
+    const blob = buildDEREntitlementsBlob({
+      "get-task-allow": true, "application-identifier": "TEAM.com.new.check", "keychain-access-groups": ["TEAM.*"], "aps-environment": "development",
+      "com.apple.developer.team-identifier": "TEAM", "made-up-number": 300, "made-up-list": [{ b: false, a: "x" }],
+    });
+    expect(blob.toString("hex")).toBe(madeByCodesign);
+    expect(() => buildDEREntitlementsBlob({ strange: 1.5 })).toThrow(/a form SideLink does not know/);
   });
 
-  // E-03: Bounds checking on malformed Mach-O
-  it("parseMachO rejects truncated buffer (E-03)", async () => {
-    const { parseMachO } = await import("../src/server/signing/macho");
-    // Too small for any valid header
-    expect(() => parseMachO(Buffer.alloc(4))).toThrow();
-  });
-
-  it("parseMachO rejects absurd FAT arch count (E-03)", async () => {
-    const { parseMachO, FAT_MAGIC } = await import("../src/server/signing/macho");
-    const buf = Buffer.alloc(64);
-    buf.writeUInt32BE(FAT_MAGIC, 0);
-    buf.writeUInt32BE(100, 4); // nfat_arch = 100 (unreasonable)
-    expect(() => parseMachO(buf)).toThrow(/unreasonable/i);
+  it("buildDEREntitlementsBlob writes every length in its shortest form", async () => {
+    const { buildDEREntitlementsBlob } = await import("../src/server/signing/codesign-structures");
+    const forms = ([[0x7f, "0c7f"], [0x80, "0c8180"], [0xff, "0c81ff"], [0x100, "0c820100"], [0xffff, "0c82ffff"], [0x10000, "0c83010000"]] as const);
+    for (const [length, form] of forms) {
+      const blob = buildDEREntitlementsBlob({ a: "x".repeat(length) }).toString("hex");
+      expect(blob, `${length} letters`).toContain(`0c0161${form}7878`);
+    }
   });
 });
 
@@ -346,5 +394,17 @@ describe("Bundle ID Strategies", () => {
     const mgr = new (AppIdManager as any)(null, null);
     const result = mgr.resolveBundleId("com.example.app", "TEAM123", "randomized", null);
     expect(result).toMatch(/^com\.\w+\.sl[0-9a-f]{10}$/);
+  });
+});
+
+describe('explicit installed App ID identity', () => {
+  it('does not substitute a different saved App ID with the same original bundle', async () => {
+    const { AppIdManager } = await import('../src/server/services/app-id-manager');
+    const original = { id: 'old', bundleId: 'com.old.mapping', originalBundleId: 'com.demo', portalAppIdId: 'portal-old' };
+    const exact = { id: 'wanted', bundleId: 'com.preserved.identity', originalBundleId: 'com.demo', portalAppIdId: 'portal-exact' };
+    const client = { listAppIds: async () => [original, exact].map(app => ({ appIdId: app.portalAppIdId, identifier: app.bundleId })) } as any;
+    const db = { saveAppId: (row: any) => [original, exact].find(app => app.bundleId === row.bundleId && app.portalAppIdId === row.portalAppIdId) } as any;
+    const result = await new AppIdManager(db, {} as any).ensureAppId(client, 'account', 'TEAM', 'com.demo', 'Demo', exact.bundleId);
+    expect(result).toBe(exact);
   });
 });

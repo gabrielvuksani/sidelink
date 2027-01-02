@@ -1,5 +1,5 @@
 // ─── App ID Manager ──────────────────────────────────────────────────
-// Manages App ID lifecycle: creation, bundle ID generation, cleanup.
+// Finds or creates App IDs at Apple, and chooses bundle identifiers.
 
 import { v4 as uuid } from 'uuid';
 import crypto from 'node:crypto';
@@ -8,7 +8,9 @@ import { LOG_CODES } from '../../shared/constants';
 import type { AppleDeveloperServicesClient } from '../apple';
 import type { Database } from '../state/database';
 import type { LogService } from './log-service';
-import { ProvisioningError, AppIdLimitError, WeeklyAppIdLimitError } from '../utils/errors';
+import { ProvisioningError, WeeklyAppIdLimitError, didAppleRefuse, isAppleRefusal, wasNeverAsked } from '../utils/errors';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 export class AppIdManager {
   constructor(
@@ -16,86 +18,81 @@ export class AppIdManager {
     private logs: LogService,
   ) {}
 
+  /** `bundleId` is the identifier the app gets, `originalBundleId` the one it came with. */
   async ensureAppId(
     client: AppleDeveloperServicesClient,
     accountId: string,
     teamId: string,
     originalBundleId: string,
     appName: string,
-    maxActiveIds: number,
-    maxNewAppIdsPerWeek?: number,
-    explicitBundleId?: string,
+    bundleId: string,
   ): Promise<AppIdRecord> {
-    // Check if we already have an App ID for this original bundle
-    const existing = this.db.getAppIdByOriginalBundleId(accountId, teamId, originalBundleId);
-    if (existing) return existing;
+    const save = (portalAppIdId: string, madeAt?: string) => this.db.saveAppId({
+      id: uuid(), accountId, teamId, portalAppIdId, bundleId, name: appName, originalBundleId,
+      createdAt: new Date().toISOString(),
+    }, madeAt);
+    const findAtApple = async () => (await client.listAppIds(teamId)).find(app => app.identifier === bundleId && app.appIdId);
 
-    // Check how many active App IDs we have
-    const currentAppIds = this.db.listAppIds(accountId, teamId);
-    if (currentAppIds.length >= maxActiveIds) {
-      throw new AppIdLimitError(maxActiveIds);
-    }
+    // Apple's list decides. Apple may have dropped or replaced a registration
+    // saved here, or have one this computer never saw.
+    const atApple = await findAtApple();
+    if (atApple) return save(atApple.appIdId);
 
-    // Free accounts are limited to creating 10 new App IDs in any rolling 7-day window.
-    if (Number.isFinite(maxNewAppIdsPerWeek ?? Infinity)) {
-      const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-      const createdRecently = this.db.countAppIdsCreatedSince(accountId, teamId, sevenDaysAgo);
-      if (createdRecently >= (maxNewAppIdsPerWeek as number)) {
-        throw new WeeklyAppIdLimitError(maxNewAppIdsPerWeek as number);
-      }
-    }
+    // Without an answer to an earlier try it can be there already, and then Apple
+    // calls it taken. It is still the one SideLink asked for.
+    const askedEarlier = this.db.isAppIdAsked(accountId, teamId, bundleId, new Date(Date.now() - DAY_MS).toISOString());
+    const saved = this.db.listAppIds(accountId, teamId).find(app => app.bundleId === bundleId);
 
-    // Use explicit bundle ID if provided, otherwise generate one
-    const sidelinkBundleId = explicitBundleId ?? this.generateBundleId(originalBundleId, teamId);
+    // How many are allowed is up to Apple. SideLink only counts what it made.
+    const before = this.db.noteAppIdAsked(accountId, teamId, bundleId);
+    const askedAt = new Date().toISOString();
 
-    // Create App ID on Apple portal — if it already exists from a prior
-    // failed run, look it up via listAppIds and adopt it.
     // Apple requires names to contain only alphanumeric characters and spaces.
     const sanitizedName = `SL ${appName}`.replace(/[^a-zA-Z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 50);
-    let portalAppId: { appIdId: string; identifier: string; name: string };
+    let failure: unknown;
     try {
-      portalAppId = await client.createAppId(
-        teamId,
-        sidelinkBundleId,
-        sanitizedName,
-      );
-    } catch (err: any) {
-      const isAlreadyExists =
-        err?.message?.includes('9400') ||
-        err?.message?.includes('is not available');
-
-      if (!isAlreadyExists) throw err;
-
-      this.logs.warn(
-        LOG_CODES.APP_ID_CREATED,
-        `App ID ${sidelinkBundleId} already exists on portal — adopting`,
-      );
-
-      const portalIds = await client.listAppIds(teamId);
-      const match = portalIds.find(a => a.identifier === sidelinkBundleId);
-      if (!match) {
-        throw new ProvisioningError(
-          'APP_ID_CONFLICT',
-          `Apple says App ID '${sidelinkBundleId}' exists but it was not found in listAppIds. `
-          + 'It may belong to another team or be in an invalid state.',
-        );
-      }
-      portalAppId = match;
+      return save((await client.createAppId(teamId, bundleId, sanitizedName)).appIdId, askedAt);
+    } catch (error) {
+      failure = error;
+    }
+    const isTaken = isAppleRefusal(failure, 'appIdTaken');
+    const hasMadeNothing = wasNeverAsked(failure) || didAppleRefuse(failure);
+    // Also when it is taken: then it was there already, and only an earlier request can have made it.
+    if (hasMadeNothing && before) this.db.putBackAppIdAsked(accountId, teamId, bundleId, before);
+    if (hasMadeNothing && !isTaken) {
+      if (!askedEarlier) this.db.dropAppIdAsked(accountId, teamId, bundleId);
+      throw isAppleRefusal(failure, 'appIdLimit') ? new WeeklyAppIdLimitError() : failure;
     }
 
-    const appId: AppIdRecord = {
-      id: uuid(),
-      accountId,
-      teamId,
-      portalAppIdId: portalAppId.appIdId,
-      bundleId: sidelinkBundleId,
-      name: appName,
-      originalBundleId,
-      createdAt: new Date().toISOString(),
-    };
-
-    this.db.saveAppId(appId);
-    return appId;
+    // Another job made it a moment ago, or Apple made it and the answer was lost. That
+    // nobody knows what is on the list is not the same as not being on it.
+    let isListRead = true;
+    const forgetThisTry = () => { if (isTaken && !askedEarlier) this.db.dropAppIdAsked(accountId, teamId, bundleId); };
+    const made = await findAtApple().catch(error => {
+      isListRead = false;
+      if (!wasNeverAsked(error)) return undefined;
+      forgetThisTry();
+      throw error;
+    });
+    if (made) {
+      this.logs.warn(LOG_CODES.APP_ID_CREATED, `App ID ${bundleId} already exists at Apple. SideLink uses it`);
+      // The list had none a moment ago, so this request made it, unless Apple said that it was there.
+      return save(made.appIdId, isTaken ? undefined : askedAt);
+    }
+    forgetThisTry();
+    // Apple's list is late, and says itself that the App ID is still there.
+    if (isTaken && saved) return saved;
+    if (isTaken && !askedEarlier && isListRead) {
+      throw new ProvisioningError(
+        'APP_ID_CONFLICT',
+        `Apple says the App ID ${bundleId} is taken, but does not list it for this Apple Account. `
+        + 'It may belong to another team.',
+      );
+    }
+    throw new ProvisioningError(
+      'APP_ID_NOT_LISTED',
+      'Apple does not show yet whether it made the App ID for this app. Try again in a few minutes. SideLink then uses the same one.',
+    );
   }
 
   /**
@@ -116,8 +113,8 @@ export class AppIdManager {
   }
 
   /**
-   * Generate a randomized bundle ID that cannot be correlated to the original.
-   * This helps avoid Apple's PPQ verification checks.
+   * A random bundle ID for this app. The one it came with belongs to its developer, and Apple registers
+   * each one for a single team. It is saved with the app, so a renewal uses the same one again.
    * Format: com.<teamId-prefix>.sl<random-hex>
    */
   generateRandomizedBundleId(teamId: string): string {
@@ -143,26 +140,5 @@ export class AppIdManager {
       return this.generateRandomizedBundleId(teamId);
     }
     return this.generateBundleId(originalBundleId, teamId);
-  }
-
-  /**
-   * Remove an App ID (frees up a slot for free accounts).
-   */
-  async removeAppId(
-    client: AppleDeveloperServicesClient,
-    appIdId: string,
-  ): Promise<void> {
-    const appId = this.db.prepare<[string], { id: string; team_id: string; portal_app_id_id: string }>(
-      'SELECT id, team_id, portal_app_id_id FROM app_ids WHERE id = ?',
-    ).get(appIdId);
-    if (!appId) return;
-
-    try {
-      await client.deleteAppId(appId.team_id, appId.portal_app_id_id);
-    } catch {
-      // Portal deletion may fail; clean up locally anyway
-    }
-
-    this.db.deleteAppId(appIdId);
   }
 }

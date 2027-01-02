@@ -2,82 +2,109 @@
 // POST /api/apple/signin   — start Apple ID auth
 // POST /api/apple/2fa      — submit 2FA code
 // POST /api/apple/2fa/sms  — request SMS 2FA
+// POST /api/apple/2fa/resend — send a new code
+// GET  /api/apple/accounts/:id/code-request — the open request for a code, or null
+// GET  /api/apple/code-requests/:id — whether that code can still be entered
 // GET  /api/apple/accounts — list accounts
 // DELETE /api/apple/accounts/:id — remove account
 
-import { Router } from 'express';
+import { Router, type NextFunction, type Response } from 'express';
 import type { AppContext } from '../context';
-import { Apple2FARequiredError } from '../utils/errors';
+import { AppError, Apple2FARequiredError, describeError } from '../utils/errors';
 import { appleAuthRateLimit } from '../utils/security';
 import { validators } from '../utils/validators';
+import type { AppleCodeState } from '../../shared/types';
 import {
   deleteAppleAppId,
+  describeCodeRequest,
   listAppleAppIdUsage,
   listAppleCertificates,
   listSafeAppleAccounts,
+  replaceCertificate,
   syncAndListAppleAppIds,
   toSafeAppleAccount,
 } from '../services/shared-backend';
 
 export function appleRoutes(ctx: AppContext): Router {
   const router = Router();
+  const appleIdOf = (accountId: string) => ctx.appleAccounts.get(accountId)?.appleId ?? '';
+  /**
+   * After a refusal the page also needs to know whether a code can still be entered, and whether Apple has
+   * locked the account. When there is a `lock`, its owner has to say that this one is over, also when nobody
+   * knows whether Apple locked it.
+   */
+  const refuse = (appleId: string, res: Response, next: NextFunction) => (err: unknown) => {
+    if (!(err instanceof AppError)) return next(err);
+    const request = ctx.appleAccounts.getCodeRequest(appleId);
+    const lock = ctx.appleAccounts.lockOf(appleId);
+    res.status(err.statusCode).json({ ok: false, error: describeError(err), data: request && describeCodeRequest(appleId, request), isLocked: lock?.isCertain === true, lock: lock?.number ?? null });
+  };
 
   // Sign in with Apple ID
   router.post('/signin', appleAuthRateLimit, validators.appleSignIn, async (req, res, next) => {
     try {
-      const { appleId, password } = req.body;
+      const { appleId, password, unlocked } = req.body;
       if (!appleId || !password) {
-        return res.status(400).json({ ok: false, error: 'Apple ID and password required' });
+        return res.status(400).json({ ok: false, error: 'Enter your Apple Account and its password' });
       }
-      const account = await ctx.appleAccounts.signIn(appleId, password);
+      const account = await ctx.appleAccounts.signIn(appleId, password, unlocked);
       res.json({ ok: true, data: toSafeAppleAccount(account) });
     } catch (err) {
       if (err instanceof Apple2FARequiredError) {
-        return res.status(200).json({
-          ok: true,
-          data: {
-            requires2FA: true,
-            authType: err.authType,
-            trustedPhoneNumbers: err.trustedPhoneNumbers,
-          },
-        });
+        return res.status(200).json({ ok: true, data: describeCodeRequest(req.body.appleId, err) });
       }
-      next(err);
+      refuse(req.body.appleId, res, next)(err);
     }
   });
 
   // Submit 2FA code
   router.post('/2fa', appleAuthRateLimit, validators.apple2FA, async (req, res, next) => {
     try {
-      const { appleId, password, code, method, phoneId } = req.body;
+      const { appleId, password, code } = req.body;
       if (!appleId || !code) {
-        return res.status(400).json({ ok: false, error: 'Apple ID and code required' });
+        return res.status(400).json({ ok: false, error: 'Enter the code from Apple' });
       }
-      const account = await ctx.appleAccounts.submit2FA({
-        appleId,
-        password,
-        code,
-        method: method ?? 'totp',
-        phoneId: typeof phoneId === 'number' ? phoneId : undefined,
-      });
+      const account = await ctx.appleAccounts.submit2FA({ appleId, password, code });
       res.json({ ok: true, data: toSafeAppleAccount(account) });
     } catch (err) {
-      next(err);
+      refuse(req.body.appleId, res, next)(err);
     }
   });
 
   // Request SMS 2FA
   router.post('/2fa/sms', appleAuthRateLimit, validators.appleSMS, async (req, res, next) => {
     try {
-      const { appleId, phoneId } = req.body;
+      const { appleId, phoneId, requestId } = req.body;
       if (!appleId || phoneId === undefined) {
-        return res.status(400).json({ ok: false, error: 'Apple ID and phone number ID required' });
+        return res.status(400).json({ ok: false, error: 'Choose a phone number' });
       }
-      await ctx.appleAccounts.requestSMS(appleId, phoneId);
-      res.json({ ok: true });
+      res.json({ ok: true, data: describeCodeRequest(appleId, await ctx.appleAccounts.requestSMS(appleId, phoneId, requestId)) });
     } catch (err) {
-      next(err);
+      refuse(req.body.appleId, res, next)(err);
     }
+  });
+
+  // Send a new code, the same way as the last one
+  router.post('/2fa/resend', appleAuthRateLimit, validators.appleResend, async (req, res, next) => {
+    const { appleId, requestId } = req.body;
+    try {
+      res.json({ ok: true, data: describeCodeRequest(appleId, await ctx.appleAccounts.resendCode(appleId, requestId)) });
+    } catch (err) {
+      refuse(appleId, res, next)(err);
+    }
+  });
+
+  // The code this account waits for, also when a job asked for it
+  router.get('/accounts/:id/code-request', (req, res) => {
+    const appleId = appleIdOf(req.params.id);
+    const request = ctx.appleAccounts.getCodeRequest(appleId);
+    res.json({ ok: true, data: request && describeCodeRequest(appleId, request) });
+  });
+
+  // For the screen that has this code. The account may not be saved yet, so it goes by the request.
+  router.get('/code-requests/:id', (req, res) => {
+    const { appleId, request, isSignedIn } = ctx.appleAccounts.stateOfCode(req.params.id);
+    res.json({ ok: true, data: { request: request && describeCodeRequest(appleId, request), isSignedIn } satisfies AppleCodeState });
   });
 
   // List accounts
@@ -88,7 +115,7 @@ export function appleRoutes(ctx: AppContext): Router {
   // Get single account
   router.get('/accounts/:id', (req, res) => {
     const account = ctx.appleAccounts.get(req.params.id);
-    if (!account) return res.status(404).json({ ok: false, error: 'Account not found' });
+    if (!account) return res.status(404).json({ ok: false, error: 'This Apple Account is no longer in SideLink' });
     res.json({ ok: true, data: toSafeAppleAccount(account) });
   });
 
@@ -99,16 +126,9 @@ export function appleRoutes(ctx: AppContext): Router {
       res.json({ ok: true, data: toSafeAppleAccount(account) });
     } catch (err) {
       if (err instanceof Apple2FARequiredError) {
-        return res.status(200).json({
-          ok: true,
-          data: {
-            requires2FA: true,
-            authType: err.authType,
-            trustedPhoneNumbers: err.trustedPhoneNumbers,
-          },
-        });
+        return res.status(200).json({ ok: true, data: describeCodeRequest(appleIdOf(req.params.id), err) });
       }
-      next(err);
+      refuse(appleIdOf(req.params.id), res, next)(err);
     }
   });
 
@@ -119,7 +139,7 @@ export function appleRoutes(ctx: AppContext): Router {
       const account = await ctx.appleAccounts.complete2FAForAccount(req.params.id, code);
       res.json({ ok: true, data: toSafeAppleAccount(account) });
     } catch (err) {
-      next(err);
+      refuse(appleIdOf(req.params.id), res, next)(err);
     }
   });
 
@@ -131,8 +151,8 @@ export function appleRoutes(ctx: AppContext): Router {
 
   router.get('/app-ids', async (req, res, next) => {
     try {
-      const sync = req.query.sync === 'true';
-      res.json({ ok: true, data: await syncAndListAppleAppIds(ctx, sync) });
+      const { appIds, problem } = await syncAndListAppleAppIds(ctx, { sync: req.query.sync === 'true', signIn: req.query.signIn === 'true' });
+      res.json({ ok: true, data: appIds, ...(problem ? { problem: describeError(problem) } : {}) });
     } catch (err) {
       next(err);
     }
@@ -146,7 +166,7 @@ export function appleRoutes(ctx: AppContext): Router {
     try {
       const deleted = await deleteAppleAppId(ctx, req.params.id);
       if (!deleted) {
-        return res.status(404).json({ ok: false, error: 'App ID not found' });
+        return res.status(404).json({ ok: false, error: 'This App ID is no longer in SideLink' });
       }
       res.json({ ok: true });
     } catch (err) {
@@ -162,37 +182,15 @@ export function appleRoutes(ctx: AppContext): Router {
     try {
       const account = ctx.appleAccounts.get(req.params.id);
       if (!account) {
-        return res.status(404).json({ ok: false, error: 'Account not found' });
+        return res.status(404).json({ ok: false, error: 'This Apple Account is no longer in SideLink' });
       }
       if (account.status !== 'active') {
-        return res.status(400).json({ ok: false, error: 'Account must be active to rotate certificates' });
+        return res.status(400).json({ ok: false, error: 'Sign in to this Apple Account first, then replace the certificate' });
       }
 
-      const client = await ctx.appleAccounts.getDevClient(account.id);
+      const { certificate: newCert, revokedCount } = await replaceCertificate(ctx, account, typeof req.body?.certificateId === 'string' ? req.body.certificateId : undefined);
 
-      // Revoke existing certificates
-      const existingCerts = ctx.db.listCertificates(account.id);
-      for (const cert of existingCerts) {
-        if (!cert.revokedAt) {
-          try {
-            await client.revokeCertificate(account.teamId, cert.serialNumber);
-          } catch {
-            // Best-effort revocation on portal
-          }
-          ctx.db.saveCertificate({ ...cert, revokedAt: new Date().toISOString() });
-        }
-      }
-
-      // Create a fresh certificate (ensureCertificate handles CSR + portal submission)
-      const { CertificateManager } = await import('../apple/certificate-manager');
-      const certManager = new CertificateManager(ctx.db, client, ctx.logs);
-      const newCert = await certManager.ensureCertificate(account.id, account.teamId, account.accountType);
-
-      ctx.logs.info('CERT_ROTATED', `Certificate rotated for ${account.appleId}`, {
-        accountId: account.id,
-        newCertId: newCert.id,
-        revokedCount: existingCerts.filter((c) => !c.revokedAt).length,
-      });
+      ctx.logs.info('CERT_ROTATED', `Certificate replaced: ${account.appleId}`, { accountId: account.id, newCertId: newCert.id, revokedCount });
 
       res.json({
         ok: true,
@@ -204,7 +202,7 @@ export function appleRoutes(ctx: AppContext): Router {
             expiresAt: newCert.expiresAt,
             createdAt: newCert.createdAt,
           },
-          revokedCount: existingCerts.filter((c) => !c.revokedAt).length,
+          revokedCount,
         },
       });
     } catch (err) {

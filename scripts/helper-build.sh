@@ -79,7 +79,7 @@ if [[ -z "${SIDELINK_TEAM_ID:-}" ]]; then
     else
       echo "[sidelink-helper] Warning: SIDELINK_TEAM_ID not set."
       echo "[sidelink-helper] Set it with: export SIDELINK_TEAM_ID=<your 10-char Team ID>"
-      echo "[sidelink-helper] Free Apple ID team ID is visible in Xcode Settings > Accounts."
+      echo "[sidelink-helper] Free Apple Account team ID is visible in Xcode Settings > Accounts."
     fi
   fi
 fi

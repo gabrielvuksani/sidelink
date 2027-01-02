@@ -84,6 +84,26 @@ describe('IpaService.processUpload diagnostics', () => {
     expect(result.bundleShortVersion).toBe('1.2.3');
   });
 
+  it('reads the actual stored plist bytes without allocating a forged ZIP size', async () => {
+    const plist = '<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.Bounded</string></dict></plist>';
+    const zip = new AdmZip();
+    zip.addFile('Payload/Bounded.app/Info.plist', Buffer.from(plist));
+    zip.getEntries()[0].header.method = 0; // Stored entries have no compression.
+    const archive = zip.toBuffer();
+    const directoryOffset = archive.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    expect(directoryOffset).toBeGreaterThan(0);
+    // Keep this regression safe even with the vulnerable dependency: one MiB,
+    // never the multi-gigabyte size used by the upstream advisory's payload.
+    archive.writeUInt32LE(1024 * 1024, directoryOffset + 24);
+    const zipPath = path.join(tmpDir, 'forged-size.ipa');
+    await fs.writeFile(zipPath, archive);
+
+    const svc = new IpaService(makeStubDb(), tmpDir);
+    const result = await svc.processUpload(zipPath, 'forged-size.ipa');
+    expect(result.bundleId).toBe('com.example.Bounded');
+    expect(new AdmZip(archive).getEntries()[0].getData()).toEqual(Buffer.from(plist));
+  });
+
   it('matches Info.plist path case-insensitively (tolerant of casing variations)', async () => {
     const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

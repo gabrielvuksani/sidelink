@@ -9,6 +9,12 @@ npm test
 npm run build
 ```
 
+The Python helper scripts have their own tests. `npm install` creates the environment they need:
+
+```bash
+.venv/bin/python -m unittest discover -s tests/python
+```
+
 ## Branch Strategy
 
 - `main` is the release branch
@@ -39,7 +45,9 @@ To enable it:
 1. Open repository Settings.
 2. Go to Pages.
 3. Set `Build and deployment > Source` to `GitHub Actions`.
-4. Push to `main` and verify the `Docs` workflow succeeds.
+4. Start the `Docs` workflow on `main` and verify that it succeeds.
+
+It does not start by itself. Run it after a release, so the site describes the SideLink people can download.
 
 Local docs validation commands:
 

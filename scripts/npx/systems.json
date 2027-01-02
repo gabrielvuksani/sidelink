@@ -1,0 +1,9 @@
+{
+  "nodeVersion": "22.24.0",
+  "systems": {
+    "darwin-arm64": { "node": "darwin-arm64.tar.gz", "sha256": "3c50870c74752340f1413be9b5005f1b1d71dbbe8e1a890a9425568614a75b5b" },
+    "darwin-x64": { "node": "darwin-x64.tar.gz", "sha256": "c31d8e8e0312aa534472f9bbc08745cc00df11ec32038a29a52c34a486478741" },
+    "linux-x64": { "node": "linux-x64.tar.gz", "sha256": "041b90ba23e6cdf953295aa9eb437e4eba1e161eb492d52b63c1860ae428a463", "glibc": "2.39" },
+    "win32-x64": { "node": "win-x64.zip", "sha256": "4263b6f719b291ceec663d4416100e745429f3981e76eb97d362409e635e3366" }
+  }
+}

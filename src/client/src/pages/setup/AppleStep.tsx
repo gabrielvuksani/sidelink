@@ -1,7 +1,11 @@
 import { useState, useEffect } from 'react';
-import { api, type Apple2FAChallenge } from '../../lib/api';
-import { getErrorMessage } from '../../lib/errors';
-import { useToast } from '../../components/Toast';
+import { api } from '../../lib/api';
+import { useAppleSignIn } from '../../hooks/useAppleSignIn';
+import { useFocusBack } from '../../hooks/useFocusBack';
+import { SIGNING_IN } from '../../lib/apple-sign-in';
+import { AppleCodeField } from '../../components/AppleCodeField';
+import { AppleUnlockedCheck } from '../../components/AppleUnlockedCheck';
+import { FieldError, FormError, FormStatus } from '../../components/ErrorBox';
 import { Field, InlineNotice, StepActions } from './shared';
 
 type HelperDoctorSnapshot = {
@@ -9,28 +13,28 @@ type HelperDoctorSnapshot = {
   appleAuthError?: string | null;
 };
 
-export function AppleStep({ onNext, onBack }: { onNext: () => void; onBack: () => void }) {
-  const [phase, setPhase] = useState<'form' | '2fa' | 'success'>('form');
+/** There is no way back from here: the login is made, and it cannot be made twice. */
+export function AppleStep({ onNext }: { onNext: () => void }) {
+  const [isDone, setDone] = useState(false);
   const [appleId, setAppleId] = useState('');
   const [password, setPassword] = useState('');
-  const [code, setCode] = useState('');
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [twoFAInfo, setTwoFAInfo] = useState<Apple2FAChallenge | null>(null);
+  const [emailProblem, setEmailProblem] = useState('');
+  const [signIn, { step, challenge, code, error: refused, isBusy, isSending }] = useAppleSignIn();
+  const error = emailProblem || refused;
   const [doctor, setDoctor] = useState<HelperDoctorSnapshot | null>(null);
-  const [doctorLoading, setDoctorLoading] = useState(true);
   const [addedAccounts, setAddedAccounts] = useState<string[]>([]);
   const [appleIdTouched, setAppleIdTouched] = useState(false);
-  const { toast } = useToast();
+  const lock = signIn.lockOn(appleId);
+  useFocusBack(error ? 'wiz-apple-pwd' : 'wiz-apple-id', !isDone && step === 'form' && !isBusy);
+  useFocusBack('wiz-apple-done', isDone);
 
   const isValidEmail = (email: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
-  const appleIdError = appleIdTouched && appleId.length > 0 && !isValidEmail(appleId) ? 'Enter a valid email address' : '';
+  const appleIdError = appleIdTouched && appleId.length > 0 && !isValidEmail(appleId) ? 'Enter an email address like name@example.com' : '';
 
   useEffect(() => {
     let cancelled = false;
 
     const loadDoctor = async () => {
-      setDoctorLoading(true);
       try {
         const res = await api.helperDoctor();
         if (!cancelled) {
@@ -39,10 +43,6 @@ export function AppleStep({ onNext, onBack }: { onNext: () => void; onBack: () =
       } catch {
         if (!cancelled) {
           setDoctor(null);
-        }
-      } finally {
-        if (!cancelled) {
-          setDoctorLoading(false);
         }
       }
     };
@@ -55,67 +55,38 @@ export function AppleStep({ onNext, onBack }: { onNext: () => void; onBack: () =
 
   const packagedRuntimeBlocked = doctor?.appleAuthReady === false;
 
-  const signIn = async () => {
-    if (!isValidEmail(appleId)) { setError('Please enter a valid email address'); return; }
-    setError('');
-    setLoading(true);
-    try {
-      const res = await api.appleSignIn(appleId, password);
-      if (res.data && 'requires2FA' in res.data && res.data.requires2FA) {
-        setTwoFAInfo(res.data as Apple2FAChallenge);
-        setPhase('2fa');
-      } else {
-        toast('success', 'Apple ID connected');
-        setAddedAccounts(prev => [...prev, appleId]);
-        setPhase('success');
-      }
-    } catch (e: unknown) {
-      const body = (e as { data?: Apple2FAChallenge })?.data ?? (e as Apple2FAChallenge);
-      if (body?.requires2FA) {
-        setTwoFAInfo(body);
-        setPhase('2fa');
-      } else {
-        setError(getErrorMessage(e, 'Sign in failed'));
-      }
-    } finally {
-      setLoading(false);
-    }
-  };
+  // It is not needed on the page any more.
+  useEffect(() => { if (step === 'code') setPassword(''); }, [step]);
 
-  const submit2FA = async () => {
-    setError('');
-    setLoading(true);
-    try {
-      await api.submitApple2FA({ appleId, password, code });
-      toast('success', 'Apple ID verified');
-      setAddedAccounts(prev => [...prev, appleId]);
-      setPhase('success');
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, '2FA failed'));
-    } finally {
-      setLoading(false);
-    }
+  const noteAdded = (account: string) => {
+    setAddedAccounts((before) => [...before.filter((id) => id !== account), account]);
+    setDone(true);
   };
+  const finish = async (account: string, signingIn: Promise<boolean>) => { if (await signingIn) noteAdded(account); };
+  const submit = () => {
+    const isEmail = isValidEmail(appleId);
+    setEmailProblem(isEmail ? '' : 'Enter the email address of your Apple Account');
+    if (isEmail) void finish(appleId, signIn.start(appleId, password));
+  };
+  const submitCode = () => { void finish(challenge?.appleId ?? appleId, signIn.sendCode()); };
 
   const addAnother = () => {
     setAppleId('');
+    setAppleIdTouched(false);
     setPassword('');
-    setCode('');
-    setError('');
-    setTwoFAInfo(null);
-    setPhase('form');
+    setDone(false);
   };
 
-  if (phase === 'success') {
+  if (isDone) {
     return (
       <div>
-        <div className="mb-4">
-          <InlineNotice title={addedAccounts.length === 1 ? 'Signing Identity Connected' : `${addedAccounts.length} Signing Identities Connected`} tone="success">
+        <div id="wiz-apple-done" tabIndex={-1} className="mb-4">
+          <InlineNotice title={addedAccounts.length === 1 ? 'Signed in' : `Signed in with ${addedAccounts.length} Apple Accounts`} tone="success">
             <div className="space-y-1">
               {addedAccounts.map((id) => (
-                <p key={id} className="font-medium text-emerald-50">{id}</p>
+                <p key={id} className="font-medium text-emerald-50 [overflow-wrap:anywhere]">{id}</p>
               ))}
-              <p>{addedAccounts.length === 1 ? 'This Apple ID is' : 'These Apple IDs are'} now available to the signing pipeline.</p>
+              <p>SideLink can sign apps with {addedAccounts.length === 1 ? 'it' : 'them'} now.</p>
             </div>
           </InlineNotice>
         </div>
@@ -123,59 +94,54 @@ export function AppleStep({ onNext, onBack }: { onNext: () => void; onBack: () =
           <svg aria-hidden="true" className="w-10 h-10 text-emerald-400 mx-auto mb-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
             <path strokeLinecap="round" strokeLinejoin="round" d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
           </svg>
-          <p className="text-emerald-400 font-medium">{addedAccounts.length === 1 ? 'Apple ID Connected' : `${addedAccounts.length} Apple IDs Connected`}</p>
-          <p className="text-emerald-400/60 text-xs mt-1">Provisioning and install requests can now use {addedAccounts.length === 1 ? 'this identity' : 'these identities'}.</p>
+          <p className="text-emerald-400 font-medium">{addedAccounts.length === 1 ? 'Apple Account added' : `${addedAccounts.length} Apple Accounts added`}</p>
+          <p className="text-emerald-400/60 text-xs mt-1">You can add more now or later.</p>
         </div>
         <button
           onClick={addAnother}
           className="sl-btn-ghost w-full mb-4 flex items-center justify-center gap-2"
         >
           <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" /></svg>
-          Add Another Apple ID
+          Add another Apple Account
         </button>
-        <StepActions onBack={onBack} onNext={onNext} />
+        <StepActions onNext={onNext} />
       </div>
     );
   }
 
   return (
     <div>
-      <InlineNotice title="Runtime Expectation" tone="default">
-        Apple sign-in depends on the packaged Python helper runtime. If this step is slow or fails consistently in the desktop build, treat that as a packaging/runtime defect, not just a bad password.
+      <InlineNotice title="If this does not work" tone="default">
+        If signing in is slow or keeps failing, the fault can be in SideLink and not in your password.
       </InlineNotice>
 
       {packagedRuntimeBlocked && (
         <div className="mt-4">
-          <InlineNotice title="Packaged Runtime Blocker" tone="warning">
-            {doctor?.appleAuthError ?? 'The packaged Apple auth runtime is not healthy, so sign-in is expected to fail until that runtime issue is fixed.'}
+          <InlineNotice title="SideLink cannot sign in to Apple now" tone="warning">
+            {doctor?.appleAuthError ?? 'The part of SideLink that signs in to Apple does not work, so signing in would fail.'}
           </InlineNotice>
         </div>
       )}
 
-      {!packagedRuntimeBlocked && !doctorLoading && (
-        <div className="mt-4">
-          <InlineNotice title="Packaged Runtime" tone="success">
-            The local Apple auth helper runtime passed its readiness checks.
-          </InlineNotice>
-        </div>
-      )}
-
-      {phase === 'form' ? (
-        <div className="mt-5 space-y-4">
-          <Field htmlFor="wiz-apple-id" label="Apple ID" hint="Signing account">
+      {step === 'form' ? (
+        <form id="wiz-apple-form" noValidate onSubmit={(event) => { event.preventDefault(); submit(); }} className="mt-5 space-y-4">
+          <Field htmlFor="wiz-apple-id" label="Apple Account" hint="Your Apple email">
             <input
               id="wiz-apple-id"
               type="email"
               autoComplete="email"
-              aria-label="Apple ID email"
+              aria-label="Apple Account email"
               placeholder="name@example.com"
               pattern="[^\s@]+@[^\s@]+\.[^\s@]+"
               value={appleId}
+              readOnly={isBusy}
               onChange={e => setAppleId(e.target.value)}
               onBlur={() => setAppleIdTouched(true)}
+              aria-invalid={appleIdError ? true : undefined}
+              aria-describedby={appleIdError ? 'wiz-apple-id-error' : error ? 'wiz-apple-error' : undefined}
               className="sl-input w-full"
             />
-            {appleIdError && <p className="mt-1.5 text-[12px] text-red-400">{appleIdError}</p>}
+            <FieldError id="wiz-apple-id-error" message={appleIdError} />
           </Field>
           <Field htmlFor="wiz-apple-pwd" label="Password">
             <input
@@ -184,66 +150,45 @@ export function AppleStep({ onNext, onBack }: { onNext: () => void; onBack: () =
               autoComplete="off"
               placeholder="Password"
               value={password}
+              readOnly={isBusy}
               onChange={e => setPassword(e.target.value)}
+              aria-describedby={error ? 'wiz-apple-error' : undefined}
               className="sl-input w-full"
             />
           </Field>
+          <AppleUnlockedCheck lock={lock} onTick={signIn.tickLock} />
           <p className="text-xs text-[var(--sl-muted)] opacity-60">
-            Your credentials are encrypted at rest and only used for signing.
+            SideLink saves your password encrypted, and uses it only to sign in to Apple.
           </p>
-        </div>
+        </form>
       ) : (
-        <div className="mt-5 space-y-4">
-          <p className="text-xs text-[var(--sl-muted)]">
-            Enter the 6-digit code from your trusted Apple device. If Apple exposes an SMS fallback for this account, you can trigger it below.
-          </p>
-          <input
-            type="text"
-            inputMode="numeric"
-            maxLength={6}
-            placeholder="000000"
-            value={code}
-            onChange={e => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-            className="sl-input w-full text-center tracking-[0.5em] font-mono"
+        <div className="mt-5">
+          <AppleCodeField
+            challenge={challenge}
+            onChallenge={signIn.receiveChallenge}
+            onSignedIn={() => { signIn.leave(); noteAdded(challenge?.appleId ?? appleId); }}
+            isSending={isSending}
+            onSending={signIn.noteSending}
+            code={code}
+            onCode={signIn.typeCode}
+            onSubmit={submitCode}
+            error={error}
+            disabled={isBusy}
             autoFocus
           />
-          {twoFAInfo?.trustedPhoneNumbers && twoFAInfo.trustedPhoneNumbers.length > 0 && (
-            <div className="pt-2 border-t border-[var(--sl-border)]">
-              <p className="text-xs text-[var(--sl-muted)] mb-1">Or receive via SMS:</p>
-              {twoFAInfo.trustedPhoneNumbers.map(p => (
-                <button
-                  key={p.id}
-                  onClick={async () => {
-                    try {
-                      await api.requestAppleSMS(appleId, p.id);
-                      toast('info', 'SMS code sent');
-                    } catch (e: unknown) { setError(getErrorMessage(e, 'Failed to send SMS')); }
-                  }}
-                  className="text-xs text-indigo-400 hover:text-indigo-300 mr-3 transition-colors"
-                >
-                  SMS to {p.numberWithDialCode}
-                </button>
-              ))}
-            </div>
-          )}
-          {(!twoFAInfo?.trustedPhoneNumbers || twoFAInfo.trustedPhoneNumbers.length === 0) && (
-            <p className="text-xs text-[var(--sl-muted)] opacity-80">
-              Apple is only offering trusted-device verification for this session.
-            </p>
-          )}
         </div>
       )}
 
-      {error && (
-        <div className="mt-4"><InlineNotice title="Apple Sign-In Error" tone="danger">{error}</InlineNotice></div>
-      )}
+      <FormStatus message={step === 'form' && isBusy ? SIGNING_IN : ''} className="mt-4" />
+      {step === 'form' && <FormError id="wiz-apple-error" title="Signing in did not work" message={error} className="mt-4" />}
 
       <StepActions
-        onBack={phase === '2fa' ? () => setPhase('form') : onBack}
-        onNext={phase === '2fa' ? submit2FA : signIn}
-        nextLabel={phase === '2fa' ? 'Verify' : 'Sign In'}
-        nextDisabled={phase === '2fa' ? code.length !== 6 : !appleId || !password || !isValidEmail(appleId) || packagedRuntimeBlocked}
-        loading={loading}
+        onBack={step === 'code' ? () => signIn.leave() : undefined}
+        onNext={step === 'code' ? submitCode : submit}
+        form={step === 'code' ? undefined : 'wiz-apple-form'}
+        nextLabel={step === 'code' ? 'Submit code' : isBusy ? 'Signing in...' : 'Sign in'}
+        nextDisabled={step === 'code' ? code.length !== 6 || isSending : !appleId || !password || !isValidEmail(appleId) || packagedRuntimeBlocked || lock?.isTicked === false}
+        loading={isBusy}
         showSkip
         onSkip={onNext}
       />

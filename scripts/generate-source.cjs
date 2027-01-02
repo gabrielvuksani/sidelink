@@ -35,6 +35,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const AdmZip = require('adm-zip');
 const bplistParser = require('bplist-parser');
+// The computer and the iPhone app go by the same order. It is written in TypeScript, and tsx reads that.
+const { compareAppVersions } = require('tsx/cjs/api').require('../src/shared/app-version.ts', __filename);
 
 // ── Paths ───────────────────────────────────────────────────────────
 const ROOT = path.resolve(__dirname, '..');
@@ -56,37 +58,8 @@ function toIsoDate(input) {
   return parsed.toISOString().split('T')[0];
 }
 
-function compareVersionParts(left, right) {
-  const leftParts = String(left)
-    .split(/[^0-9A-Za-z]+/)
-    .filter(Boolean);
-  const rightParts = String(right)
-    .split(/[^0-9A-Za-z]+/)
-    .filter(Boolean);
-  const len = Math.max(leftParts.length, rightParts.length);
-
-  for (let index = 0; index < len; index += 1) {
-    const leftPart = leftParts[index] ?? '0';
-    const rightPart = rightParts[index] ?? '0';
-    const leftNum = Number(leftPart);
-    const rightNum = Number(rightPart);
-    const leftIsNum = Number.isFinite(leftNum) && /^\d+$/.test(leftPart);
-    const rightIsNum = Number.isFinite(rightNum) && /^\d+$/.test(rightPart);
-
-    if (leftIsNum && rightIsNum) {
-      if (leftNum !== rightNum) return leftNum - rightNum;
-      continue;
-    }
-
-    const cmp = leftPart.localeCompare(rightPart, undefined, { numeric: true, sensitivity: 'base' });
-    if (cmp !== 0) return cmp;
-  }
-
-  return 0;
-}
-
 function compareVersionEntries(left, right) {
-  const versionCmp = compareVersionParts(right.version, left.version);
+  const versionCmp = compareAppVersions(right.version, left.version);
   if (versionCmp !== 0) return versionCmp;
 
   const dateCmp = String(right.date || '').localeCompare(String(left.date || ''));
@@ -108,11 +81,17 @@ const SOURCE_SHELL = {
   sourceURL: `${RAW_BASE}/docs/source/source.json`,
 };
 
-// ── Hardcoded SideLink helper entry ─────────────────────────────────
-function buildHelperEntry(size) {
+// ── Built-in SideLink helper entry ──────────────────────────────────
+// helper/ holds the iPhone app of the newest release, because that is what the address below gives people.
+// Both change right after a release, and not before.
+function buildHelperEntry(meta) {
+  if (meta.bundleId !== 'com.sidelink.ioshelper') {
+    throw new Error(`Built-in helper has unexpected bundle identifier: ${meta.bundleId}`);
+  }
+
   return {
     name: 'SideLink',
-    bundleIdentifier: 'com.sidelink.ioshelper',
+    bundleIdentifier: meta.bundleId,
     developerName: 'SideLink',
     subtitle: 'Manage sideloaded apps from your iPhone',
     localizedDescription:
@@ -121,16 +100,16 @@ function buildHelperEntry(size) {
     tintColor: '#1f9fbf',
     versions: [
       {
-        version: '0.1.0',
-        date: '2026-03-06',
+        version: meta.version,
+        date: '2026-04-21',
         localizedDescription:
           'Introduces a redesigned iPhone experience with a home feed, dedicated search, installed-app import tools, re-auth visibility, and upgraded onboarding.',
         downloadURL: `${DOWNLOAD_BASE}/SidelinkHelper.ipa`,
-        size,
+        size: meta.size,
       },
     ],
     appPermissions: {
-      entitlements: ['com.apple.security.application-groups'],
+      entitlements: [],
       privacy: [
         'LocalNetwork: Discover and pair with the SideLink desktop helper on your network',
         'Notifications: Receive background refresh status updates',
@@ -148,6 +127,29 @@ function parsePlist(buf) {
   }
   const plist = require('plist');
   return plist.parse(buf.toString('utf8'));
+}
+
+// ── What a listing may not leave out ───────────────────────────────
+/** The part of a picture's address that lies in this repository, or null when it is somewhere else. */
+function repoPicture(iconURL) {
+  return iconURL.startsWith(`${RAW_BASE}/`) ? decodeURIComponent(iconURL.slice(RAW_BASE.length + 1)) : null;
+}
+
+const letters = (text) => text.toLowerCase().replace(/[^a-z]/g, '');
+
+/** "Photo Library: …" names NSPhotoLibraryUsageDescription, and "Calendars: …" NSCalendarsFullAccessUsageDescription. */
+function assertComplete(app, permissions) {
+  const picture = repoPicture(app.iconURL);
+  if (picture) {
+    const file = path.join(ROOT, picture);
+    if (!fs.existsSync(file)) throw new Error(`${app.name}: the picture ${picture} is missing`);
+    if (fs.readFileSync(file).subarray(12, 16).toString('latin1') === 'CgBI') {
+      throw new Error(`${app.name}: ${picture} is in Apple's own PNG format, which browsers cannot show. Save it as a normal PNG`);
+    }
+  }
+  const named = (app.appPermissions?.privacy ?? []).map((line) => letters(line.split(':')[0])).filter(Boolean);
+  const missing = permissions.filter((key) => !named.some((name) => letters(key.slice('NS'.length)).startsWith(name)));
+  if (missing.length > 0) throw new Error(`${app.name}: the app asks for ${missing.join(', ')}, and appPermissions.privacy does not name it`);
 }
 
 // ── Extract metadata from an IPA ────────────────────────────────────
@@ -172,7 +174,12 @@ function extractIpaMetadata(ipaPath) {
     throw new Error(`Missing CFBundleIdentifier in ${path.basename(ipaPath)}`);
   }
 
-  return { bundleId, name: name || bundleId.split('.').pop() || 'App', version, size };
+  const permissions = entries
+    .filter((e) => /^Payload\/[^/]+\.app\/(PlugIns\/[^/]+\.appex\/)?Info\.plist$/.test(e.entryName))
+    .flatMap((e) => Object.keys(parsePlist(e.getData())))
+    .filter((key) => /^NS.+UsageDescription$/.test(key));
+
+  return { bundleId, name: name || bundleId.split('.').pop() || 'App', version, size, permissions: [...new Set(permissions)] };
 }
 
 // ── Build an app entry from metadata + overrides ────────────────────
@@ -273,13 +280,16 @@ function generateSourceFeed() {
   const apps = [];
   const featuredApps = new Set();
   const appsByBundle = new Map();
+  const permissionsByUrl = new Map();
 
   // 1. Built-in SideLink helper (always included, always first)
   if (fs.existsSync(HELPER_IPA)) {
-    const size = fs.statSync(HELPER_IPA).size;
-    apps.push(buildHelperEntry(size));
+    const meta = extractIpaMetadata(HELPER_IPA);
+    const helper = buildHelperEntry(meta);
+    assertComplete(helper, meta.permissions);
+    apps.push(helper);
     featuredApps.add('com.sidelink.ioshelper');
-    console.log('  ✓ SideLink helper (built-in)');
+    console.log(`  ✓ SideLink helper (built-in) v${meta.version}`);
   } else {
     console.warn('  ⚠ helper/SidelinkHelper.ipa not found — skipping built-in entry');
   }
@@ -305,9 +315,9 @@ function generateSourceFeed() {
       }
 
       upsertAppEntry(appsByBundle, meta, file, overrides, fileStat, featuredApps);
+      permissionsByUrl.set(`${DOWNLOAD_BASE}/${file}`, meta.permissions);
     } catch (err) {
-      console.error(`  ✗ ${file}: ${err.message}`);
-      process.exit(1);
+      throw new Error(`${file}: ${err.message}`);
     }
   }
 
@@ -318,6 +328,8 @@ function generateSourceFeed() {
     }))
     .sort((left, right) => left.name.localeCompare(right.name, undefined, { sensitivity: 'base' }));
 
+  // What stands in the listing comes from the newest version.
+  for (const app of bundledApps) assertComplete(app, permissionsByUrl.get(app.versions[0].downloadURL));
   apps.push(...bundledApps);
 
   // 3. Assemble the full source manifest
@@ -348,6 +360,17 @@ function generateSourceFeed() {
   return source;
 }
 
+/** False when it stopped. Nothing is written then. */
+function tryToGenerate() {
+  try {
+    generateSourceFeed();
+    return true;
+  } catch (err) {
+    console.error(`  ✗ ${err.message}`);
+    return false;
+  }
+}
+
 function watchSourceFeed() {
   let pending = null;
 
@@ -356,12 +379,12 @@ function watchSourceFeed() {
     pending = setTimeout(() => {
       pending = null;
       console.log(`\n👀 Change detected (${reason}). Regenerating source feed…\n`);
-      generateSourceFeed();
+      tryToGenerate();
       console.log('');
     }, 200);
   };
 
-  generateSourceFeed();
+  tryToGenerate();
   console.log('👀 Watching docs/source/apps for IPA and metadata changes…\n');
 
   fs.watch(APPS_DIR, (eventType, filename) => {
@@ -384,7 +407,8 @@ const watchMode = process.argv.includes('--watch');
 console.log(`\n${watchMode ? '👀 Watching source feed…' : '🔄 Generating source feed…'}\n`);
 if (watchMode) {
   watchSourceFeed();
-} else {
-  generateSourceFeed();
+} else if (tryToGenerate()) {
   console.log('');
+} else {
+  process.exitCode = 1;
 }

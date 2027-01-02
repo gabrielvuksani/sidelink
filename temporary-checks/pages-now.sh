@@ -1,0 +1,1 @@
+npm exec --yes --package=npm@11.17.0 -- npm ci --ignore-scripts && npm run docs:build && npx tsc --noEmit && npx tsc --noEmit -p src/client/tsconfig.json && python3 -m pip install -q --break-system-packages selenium && python3 temporary-checks/pages.py

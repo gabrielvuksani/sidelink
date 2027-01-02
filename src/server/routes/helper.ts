@@ -6,21 +6,27 @@
 // POST /api/helper/refresh  — trigger a re-sign for an installed app
 // GET  /api/helper/doctor   — diagnostic info about helper prerequisites
 
-import { Router } from 'express';
+import { Router, type NextFunction, type RequestHandler, type Response } from 'express';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import multer from 'multer';
 import type { AppContext } from '../context';
-import { getHelperPairingState, verifyHelperToken } from '../services/helper-pairing-service';
+import {
+  getHelperPairingState,
+  getVerifiedHelperTokenDigest,
+  isCurrentHelperTokenDigest,
+  onHelperTokenRotation,
+} from '../services/helper-pairing-service';
 import { onPipelineJobLog, onPipelineUpdate, submitJobTwoFA, cancelJob } from '../pipeline';
+import { describeAccountRemoval } from '../../shared/account-removal';
 import { UI_LIMITS } from '../../shared/constants';
-import { Apple2FARequiredError } from '../utils/errors';
+import { AppError, Apple2FARequiredError } from '../utils/errors';
 import { validators } from '../utils/validators';
 import {
   deactivateInstalledApp,
+  forgetInstalledApp,
   deleteAppleAppId,
-  getHealth,
   getHelperConfigPayload,
   getHelperStatusPayload,
   listSafeAppleAccounts,
@@ -28,7 +34,11 @@ import {
   listAppleCertificates,
   listDeviceAppInventory,
   listTrustedSources,
+  APP_ID_NOT_DELETED,
   reactivateInstalledApp,
+  withDeviceNames,
+  getInstallRepairInfo,
+  repairInstalledApp,
   serializeHelperDevice,
   syncAndListAppleAppIds,
   startValidatedInstall,
@@ -38,13 +48,96 @@ import {
 import { notifyInstalledAppsChanged, onInstalledAppsChanged } from '../services/installed-app-events';
 import { downloadToFileWithLimit } from '../utils/fetch';
 import { isLocalNetworkHost } from '../utils/network';
+import { readIdempotencyKey } from '../utils/idempotency';
 import { activeSSEResponses } from './system';
+import { listOperationalJobs } from '../utils/dashboard-jobs';
+import { JOB_VERSION_MISMATCH, matchesExpectedJobVersion } from '../utils/job-version';
+import { readDailyOperationsSnapshot } from '../services/daily-operations-service';
+import {
+  createConcurrentConnectionLimiter,
+  HELPER_RATE_LIMITS,
+  createHelperAppleRateLimit,
+} from '../utils/security';
+import { sendBoundedRequestRejection, withBoundedParserDrain } from '../utils/request-body';
+import { createLimitAwareDiskStorage } from '../utils/multipart-storage';
+import { allowUpload } from '../utils/web-server';
+import { appIdProblemText, projectHelperError } from '../services/helper-error-projector';
+import {
+  projectHelperJob,
+  projectHelperJobLog,
+  projectHelperJobs,
+  projectHelperJobUpdate,
+} from '../services/helper-job-projector';
+import {
+  HELPER_SSE_CHANNEL,
+  projectHelperAuthorityRevokedSignal,
+  projectHelperInvalidationSignal,
+  projectHelperReadySignal,
+  type HelperSSEEventType,
+  type HelperSSEPayloadMap,
+} from '../services/helper-sse-projector';
+import {
+  projectHelperApple2FAChallenge,
+  projectHelperAutoRefreshStates,
+  projectHelperInstalledApp,
+  projectHelperInstalledApps,
+  projectHelperIpa,
+  projectHelperIpas,
+  projectHelperLogs,
+  projectHelperRefreshReceipt,
+  projectHelperWaitingRenewal,
+} from '../services/helper-rest-projector';
+import { projectHelperSource, projectHelperSources } from '../services/helper-source-projector';
+
+export const HELPER_MULTIPART_LIMITS = Object.freeze({
+  fieldNameSize: 100,
+  fieldSize: 16 * 1024,
+  fields: 0,
+  fileSize: UI_LIMITS.maxIpaFileSizeBytes,
+  files: 1,
+  // Busboy 1.6 hardcodes the effective multipart header ceiling at 2,000.
+  headerPairs: 2000,
+  parts: 2,
+});
+
+export const HELPER_MULTIPART_MAX_DECLARED_BYTES =
+  HELPER_MULTIPART_LIMITS.fileSize
+  + HELPER_MULTIPART_LIMITS.fields * HELPER_MULTIPART_LIMITS.fieldSize
+  + HELPER_MULTIPART_LIMITS.parts * 16 * 1024
+  + 16 * 1024;
+
+export function helperTokenAuth(
+  ctx: AppContext,
+  invalidTokenRateLimit?: RequestHandler,
+): RequestHandler {
+  return (req, res, next) => {
+    const tokenHeader = req.headers['x-sidelink-helper-token'];
+    const token = typeof tokenHeader === 'string' ? tokenHeader : undefined;
+    const tokenDigest = getVerifiedHelperTokenDigest(ctx, token);
+    if (!tokenDigest) {
+      const reject = () => {
+        void sendBoundedRequestRejection(req, res, 401, {
+          ok: false,
+          error: 'Pair again with your computer.',
+        });
+      };
+      return invalidTokenRateLimit
+        ? invalidTokenRateLimit(req, res, reject)
+        : reject();
+    }
+    res.locals.helperTokenDigest = tokenDigest;
+    next();
+  };
+}
 
 export function helperRoutes(ctx: AppContext): Router {
   const router = Router();
+  const helperSSEConnections = createConcurrentConnectionLimiter(
+    HELPER_RATE_LIMITS.sseConnectionsPerToken,
+  );
   const upload = multer({
-    dest: ctx.uploadDir,
-    limits: { fileSize: UI_LIMITS.maxIpaFileSizeBytes },
+    storage: createLimitAwareDiskStorage(ctx.unfinishedDir),
+    limits: HELPER_MULTIPART_LIMITS,
     fileFilter: (_req, file, cb) => {
       if (path.extname(file.originalname).toLowerCase() === '.ipa') {
         cb(null, true);
@@ -53,19 +146,28 @@ export function helperRoutes(ctx: AppContext): Router {
       }
     },
   });
-
-  // ── Auth middleware for helper token ────────────────────────────
-  // The stored value is a SHA-256 hash; we re-hash the inbound token
-  // and compare hashes via timingSafeEqual.
-  router.use((req, res, next) => {
-    const token = req.headers['x-sidelink-helper-token'] as string | undefined;
-    if (!verifyHelperToken(ctx, token)) {
-      return res.status(401).json({ ok: false, error: 'Invalid or missing helper token' });
-    }
-    next();
-  });
+  const parseIpaUpload = withBoundedParserDrain(upload.single('ipa'));
+  const enforceMultipartDeclaredLimit: RequestHandler = (req, res, next) => {
+    const rawLength = req.headers['content-length'];
+    if (typeof rawLength !== 'string' || !/^\d+$/.test(rawLength)) return next();
+    const length = Number(rawLength);
+    if (Number.isSafeInteger(length) && length <= HELPER_MULTIPART_MAX_DECLARED_BYTES) return next();
+    void sendBoundedRequestRejection(req, res, 413, {
+      ok: false,
+      code: 'PAYLOAD_TOO_LARGE',
+      error: 'This is too large to send.',
+    });
+  };
 
   // ── GET /status ─────────────────────────────────────────────────
+  router.get('/today', async (_req, res, next) => {
+    try {
+      res.json({ ok: true, data: await readDailyOperationsSnapshot(ctx) });
+    } catch (error) {
+      next(error);
+    }
+  });
+
   router.get('/status', async (req, res) => {
     const deviceId = req.query.deviceId as string | undefined;
     res.json(await getHelperStatusPayload(ctx, deviceId));
@@ -76,18 +178,18 @@ export function helperRoutes(ctx: AppContext): Router {
   });
 
   router.get('/sources', (_req, res) => {
-    res.json({ ok: true, data: ctx.sources.listWithManifest() });
+    res.json({ ok: true, data: projectHelperSources(ctx.sources.listWithManifest()) });
   });
 
   router.post('/sources', async (req, res, next) => {
     const url = String(req.body?.url ?? '').trim();
     if (!url) {
-      return res.status(400).json({ ok: false, error: 'url is required' });
+      return res.status(400).json({ ok: false, error: 'Enter an address' });
     }
 
     try {
       const source = await ctx.sources.add(url);
-      res.status(201).json({ ok: true, data: source });
+      res.status(201).json({ ok: true, data: projectHelperSource(source) });
     } catch (error) {
       next(error);
     }
@@ -96,7 +198,7 @@ export function helperRoutes(ctx: AppContext): Router {
   router.post('/sources/:id/refresh', async (req, res, next) => {
     try {
       const source = await ctx.sources.refresh(req.params.id);
-      res.json({ ok: true, data: source });
+      res.json({ ok: true, data: projectHelperSource(source) });
     } catch (error) {
       next(error);
     }
@@ -112,14 +214,28 @@ export function helperRoutes(ctx: AppContext): Router {
   });
 
   router.get('/auto-refresh-states', (_req, res) => {
-    res.json({ ok: true, data: ctx.scheduler.getAutoRefreshStates() });
+    res.json({ ok: true, data: projectHelperAutoRefreshStates(ctx.scheduler.getAutoRefreshStates(), ctx.scheduler.getSnapshot().enabled) });
+  });
+
+  // The computer saves the one setting. It counts for the computer and every paired phone.
+  router.post('/automatic-renewal', validators.automaticRenewal, (req, res) => {
+    const { enabled } = ctx.scheduler.updateConfig({ enabled: req.body.enabled });
+    res.json({ ok: true, data: { enabled } });
   });
 
   router.get('/accounts', (_req, res) => {
     res.json({ ok: true, data: listSafeAppleAccounts(ctx) });
   });
 
-  router.post('/apple/signin', validators.appleSignIn, async (req, res, next) => {
+  /** After a refusal the phone also needs to know whether the request is still open. Null means only a new sign-in helps. */
+  const refuseCode = (appleId: string, res: Response, next: NextFunction) => (err: unknown) => {
+    if (!(err instanceof AppError)) return next(err);
+    const request = ctx.appleAccounts.getCodeRequest(appleId);
+    res.status(err.statusCode).json({ ...projectHelperError(err, err.statusCode), data: request && projectHelperApple2FAChallenge(request) });
+  };
+
+  const appleLimit = createHelperAppleRateLimit();
+  router.post('/apple/signin', appleLimit, validators.appleSignIn, async (req, res, next) => {
     try {
       const { appleId, password } = req.body;
       const account = await ctx.appleAccounts.signIn(appleId, password);
@@ -128,44 +244,53 @@ export function helperRoutes(ctx: AppContext): Router {
       if (err instanceof Apple2FARequiredError) {
         return res.status(200).json({
           ok: true,
-          data: {
-            requires2FA: true,
-            authType: err.authType,
-            trustedPhoneNumbers: err.trustedPhoneNumbers,
-          },
+          data: projectHelperApple2FAChallenge(err),
         });
       }
       next(err);
     }
   });
 
-  router.post('/apple/2fa', validators.apple2FA, async (req, res, next) => {
+  router.post('/apple/2fa', appleLimit, validators.apple2FA, async (req, res, next) => {
     try {
-      const { appleId, password, code, method, phoneId } = req.body;
-      const account = await ctx.appleAccounts.submit2FA({
-        appleId,
-        password,
-        code,
-        method: method ?? 'totp',
-        phoneId: typeof phoneId === 'number' ? phoneId : undefined,
-      });
+      const { appleId, password, code } = req.body;
+      const account = await ctx.appleAccounts.submit2FA({ appleId, password, code });
       res.json({ ok: true, data: toSafeAppleAccount(account) });
     } catch (err) {
-      next(err);
+      refuseCode(req.body.appleId, res, next)(err);
     }
   });
 
-  router.post('/apple/2fa/sms', validators.appleSMS, async (req, res, next) => {
+  router.post('/apple/2fa/sms', appleLimit, validators.appleSMS, async (req, res, next) => {
     try {
-      const { appleId, phoneId } = req.body;
-      await ctx.appleAccounts.requestSMS(appleId, phoneId);
-      res.json({ ok: true });
+      const { appleId, phoneId, requestId } = req.body;
+      res.json({ ok: true, data: projectHelperApple2FAChallenge(await ctx.appleAccounts.requestSMS(appleId, phoneId, requestId)) });
     } catch (err) {
-      next(err);
+      refuseCode(req.body.appleId, res, next)(err);
     }
   });
 
-  router.post('/apple/accounts/:id/reauth', async (req, res, next) => {
+  router.post('/apple/2fa/resend', appleLimit, validators.appleResend, async (req, res, next) => {
+    try {
+      res.json({ ok: true, data: projectHelperApple2FAChallenge(await ctx.appleAccounts.resendCode(req.body.appleId, req.body.requestId)) });
+    } catch (err) {
+      refuseCode(req.body.appleId, res, next)(err);
+    }
+  });
+
+  // The code this account waits for, or null when it is over. It asks Apple for nothing.
+  router.get('/apple/accounts/:id/code-request', (req, res) => {
+    const request = ctx.appleAccounts.getCodeRequest(ctx.appleAccounts.get(req.params.id)?.appleId ?? '');
+    res.json({ ok: true, data: request && projectHelperApple2FAChallenge(request) });
+  });
+
+  // Whether the code on the phone's screen can still be entered, also for an account that is not saved yet.
+  router.get('/apple/code-requests/:id', (req, res) => {
+    const { request, isSignedIn } = ctx.appleAccounts.stateOfCode(req.params.id);
+    res.json({ ok: true, data: { request: request && projectHelperApple2FAChallenge(request), isSignedIn } });
+  });
+
+  router.post('/apple/accounts/:id/reauth', appleLimit, async (req, res, next) => {
     try {
       const account = await ctx.appleAccounts.reauthenticate(req.params.id);
       res.json({ ok: true, data: toSafeAppleAccount(account) });
@@ -173,24 +298,26 @@ export function helperRoutes(ctx: AppContext): Router {
       if (err instanceof Apple2FARequiredError) {
         return res.status(200).json({
           ok: true,
-          data: {
-            requires2FA: true,
-            authType: err.authType,
-            trustedPhoneNumbers: err.trustedPhoneNumbers,
-          },
+          data: projectHelperApple2FAChallenge(err),
         });
       }
       next(err);
     }
   });
 
-  router.post('/apple/accounts/:id/reauth/2fa', validators.apple2FACode, async (req, res, next) => {
+  router.post('/apple/accounts/:id/reauth/2fa', appleLimit, validators.apple2FACode, async (req, res, next) => {
     try {
       const account = await ctx.appleAccounts.complete2FAForAccount(req.params.id, String(req.body.code));
       res.json({ ok: true, data: toSafeAppleAccount(account) });
     } catch (err) {
-      next(err);
+      refuseCode(ctx.appleAccounts.get(req.params.id)?.appleId ?? '', res, next)(err);
     }
+  });
+
+  // What the phone says before it asks for the removal below.
+  router.get('/apple/accounts/:id/removal', (req, res) => {
+    const account = ctx.appleAccounts.get(req.params.id);
+    res.json({ ok: true, data: account ? describeAccountRemoval(account, withDeviceNames(ctx, ctx.db.listInstalledApps())) : null });
   });
 
   router.delete('/apple/accounts/:id', (req, res) => {
@@ -198,32 +325,45 @@ export function helperRoutes(ctx: AppContext): Router {
     res.json({ ok: true });
   });
 
-  router.get('/devices', (_req, res) => {
-    res.json({ ok: true, data: ctx.devices.list().map(serializeHelperDevice) });
+  router.get('/devices', async (_req, res, next) => {
+    try {
+      res.json({ ok: true, data: (await ctx.devices.known()).map(serializeHelperDevice) });
+    } catch (err) {
+      next(err);
+    }
   });
 
   router.get('/ipas', (_req, res) => {
-    res.json({ ok: true, data: ctx.ipas.list() });
+    res.json({ ok: true, data: projectHelperIpas(ctx.ipas.list()) });
   });
 
   router.get('/jobs', (_req, res) => {
-    res.json({ ok: true, data: ctx.db.listJobs() });
+    res.json({ ok: true, data: projectHelperJobs(ctx, listOperationalJobs(ctx.db)) });
+  });
+
+  // A phone that lost an answer asks by the key it sent. It has no task here when the request never came.
+  router.get('/jobs/by-key/:key', (req, res) => {
+    const job = ctx.db.getJobByIdempotencyKey(req.params.key);
+    res.json({ ok: true, data: job ? projectHelperJob(ctx, job) : null });
   });
 
   router.get('/jobs/:id', (req, res) => {
     const job = ctx.db.getJob(req.params.id);
     if (!job) {
-      return res.status(404).json({ ok: false, error: 'Install job not found' });
+      return res.status(404).json({ ok: false, error: 'This task is no longer in SideLink' });
     }
-    res.json({ ok: true, data: job });
+    res.json({ ok: true, data: projectHelperJob(ctx, job) });
   });
 
   router.get('/jobs/:id/logs', (req, res) => {
     const job = ctx.db.getJob(req.params.id);
     if (!job) {
-      return res.status(404).json({ ok: false, error: 'Install job not found' });
+      return res.status(404).json({ ok: false, error: 'This task is no longer in SideLink' });
     }
-    res.json({ ok: true, data: ctx.db.listJobLogs(job.id) });
+    res.json({
+      ok: true,
+      data: ctx.db.listJobLogs(job.id).map((entry) => projectHelperJobLog(job, entry)),
+    });
   });
 
   router.get('/apps', (req, res) => {
@@ -231,71 +371,99 @@ export function helperRoutes(ctx: AppContext): Router {
     const apps = deviceUdid
       ? ctx.db.listInstalledAppsForDevice(deviceUdid)
       : ctx.db.listInstalledApps();
-    res.json({ ok: true, data: apps });
+    res.json({ ok: true, data: projectHelperInstalledApps(apps) });
   });
 
   router.post('/apps/:id/deactivate', async (req, res, next) => {
     try {
       const app = await deactivateInstalledApp(ctx, req.params.id);
       if (!app) {
-        return res.status(404).json({ ok: false, error: 'Installed app not found' });
+        return res.status(404).json({ ok: false, error: 'This app is no longer in Apps on your computer' });
       }
-      res.json({ ok: true, data: app });
+      res.json({ ok: true, data: projectHelperInstalledApp(app) });
     } catch (err) {
       next(err);
     }
+  });
+
+  router.get('/apps/:id/repair', async (req, res, next) => {
+    try { res.json({ ok: true, data: await getInstallRepairInfo(ctx, req.params.id) }); }
+    catch (error) { next(error); }
+  });
+
+  router.post('/apps/:id/repair', async (req, res, next) => {
+    try {
+      const job = await repairInstalledApp(ctx, req.params.id, req.body, readIdempotencyKey(req.headers));
+      res.status(202).json({ ok: true, data: projectHelperJob(ctx, job) });
+    } catch (error) { next(error); }
   });
 
   router.post('/apps/:id/reactivate', async (req, res, next) => {
     try {
-      const result = await reactivateInstalledApp(ctx, req.params.id);
+      const result = await reactivateInstalledApp(
+        ctx,
+        req.params.id,
+        readIdempotencyKey(req.headers),
+      );
       if (result.kind === 'missing') {
-        return res.status(404).json({ ok: false, error: 'Installed app not found' });
+        return res.status(404).json({ ok: false, error: 'This app is no longer in Apps on your computer' });
       }
-      if (result.kind === 'missing-ipa') {
-        return res.status(409).json({ ok: false, error: 'Original IPA is no longer available for reactivation' });
-      }
-      res.json({ ok: true, data: result.job });
+      res.status(202).json({ ok: true, data: projectHelperJob(ctx, result.job) });
     } catch (err) {
       next(err);
     }
   });
 
-  router.delete('/apps/:id', (req, res) => {
-    const existing = ctx.db.listInstalledApps().find((app) => app.id === req.params.id);
-    if (!existing) {
-      return res.status(404).json({ ok: false, error: 'Installed app not found' });
+  router.delete('/apps/:id', async (req, res, next) => {
+    try {
+      if (!await forgetInstalledApp(ctx, req.params.id)) {
+        return res.status(404).json({ ok: false, error: 'This app is no longer in Apps on your computer' });
+      }
+      res.json({ ok: true });
+    } catch (error) {
+      next(error);
     }
-    ctx.db.deleteInstalledApp(req.params.id);
-    notifyInstalledAppsChanged(ctx.db.listInstalledApps());
-    res.json({ ok: true });
   });
 
-  router.post('/jobs/:id/cancel', (req, res) => {
-    const cancelled = cancelJob(ctx.db, req.params.id);
-    if (!cancelled) {
-      return res.status(409).json({ ok: false, error: 'Job cannot be cancelled' });
-    }
-    res.json({ ok: true });
-  });
-
-  router.post('/jobs/:id/2fa', (req, res) => {
-    const code = String(req.body?.code ?? '').trim();
-    if (!/^\d{6}$/.test(code)) {
-      return res.status(400).json({ ok: false, error: '2FA code must be 6 digits' });
-    }
-
+  router.post('/jobs/:id/commands/cancel', validators.jobCommand, (req, res) => {
     const job = ctx.db.getJob(req.params.id);
     if (!job) {
-      return res.status(404).json({ ok: false, error: 'Install job not found' });
+      return res.status(404).json({ ok: false, code: 'JOB_NOT_FOUND', error: 'This task is no longer in SideLink' });
+    }
+    if (!matchesExpectedJobVersion(job, req.body)) {
+      return res.status(409).json({
+        ok: false,
+        code: JOB_VERSION_MISMATCH,
+        error: 'This changed in the meantime, so nothing was done. Refresh and try again.',
+      });
+    }
+    const cancelled = cancelJob(ctx.db, req.params.id);
+    if (!cancelled) {
+      return res.status(409).json({ ok: false, code: 'JOB_NOT_COMMANDABLE', error: 'It is too late to cancel this. An install the device has started runs to its end.' });
+    }
+    res.json({ ok: true });
+  });
+
+  router.post('/jobs/:id/commands/2fa', appleLimit, validators.jobTwoFA, (req, res) => {
+    const { code, expectedRevision, expectedUpdatedAt } = req.body;
+    const job = ctx.db.getJob(req.params.id);
+    if (!job) {
+      return res.status(404).json({ ok: false, code: 'JOB_NOT_FOUND', error: 'This task is no longer in SideLink' });
+    }
+    if (!matchesExpectedJobVersion(job, { expectedRevision, expectedUpdatedAt })) {
+      return res.status(409).json({
+        ok: false,
+        code: JOB_VERSION_MISMATCH,
+        error: 'This changed in the meantime, so nothing was done. Refresh and try again.',
+      });
     }
     if (job.status !== 'waiting_2fa') {
-      return res.status(409).json({ ok: false, error: 'Job is not waiting for 2FA' });
+      return res.status(409).json({ ok: false, code: 'JOB_NOT_COMMANDABLE', error: 'This task does not wait for a code' });
     }
 
     const delivered = submitJobTwoFA(job.id, code);
     if (!delivered) {
-      return res.status(409).json({ ok: false, error: 'Job is no longer waiting for 2FA' });
+      return res.status(409).json({ ok: false, code: 'JOB_NOT_COMMANDABLE', error: 'This task no longer waits for a code' });
     }
 
     res.json({ ok: true });
@@ -304,47 +472,48 @@ export function helperRoutes(ctx: AppContext): Router {
   router.post('/ipas/import-url', async (req, res, next) => {
     const rawUrl = String(req.body?.url ?? '').trim();
     if (!rawUrl) {
-      return res.status(400).json({ ok: false, error: 'url is required' });
+      return res.status(400).json({ ok: false, error: 'Enter an address' });
     }
 
     let parsed: URL;
     try {
       parsed = new URL(rawUrl);
     } catch {
-      return res.status(400).json({ ok: false, error: 'Invalid URL' });
+      return res.status(400).json({ ok: false, error: 'This is not a web address' });
     }
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-      return res.status(400).json({ ok: false, error: 'Only http/https URLs are supported' });
+      return res.status(400).json({ ok: false, error: 'The address has to begin with https:// or http://' });
     }
     if (parsed.protocol === 'http:' && !isLocalNetworkHost(parsed.hostname)) {
-      return res.status(400).json({ ok: false, error: 'HTTP IPA imports are only allowed for local-network hosts' });
+      return res.status(400).json({ ok: false, error: 'An address with http:// works only on your home network. Use https://' });
     }
 
-    const filePath = path.join(ctx.uploadDir, `helper-import-${Date.now()}.ipa`);
+    const filePath = path.join(ctx.unfinishedDir, `helper-import-${crypto.randomUUID()}.ipa`);
 
     try {
       await downloadToFileWithLimit(parsed.href, filePath, {
-        contextLabel: 'IPA download',
+        contextLabel: 'This address',
         timeoutMs: 120_000,
+        publicOnly: ctx.sources.mustBePublic(parsed),
         maxBytes: UI_LIMITS.maxIpaFileSizeBytes,
         errorStatusCode: 400,
       });
       const imported = await ctx.ipas.processUpload(filePath, path.basename(parsed.pathname || 'Imported.ipa'));
-      res.json({ ok: true, data: imported });
+      res.json({ ok: true, data: projectHelperIpa(imported) });
     } catch (err) {
       await fs.unlink(filePath).catch(() => {});
       next(err);
     }
   });
 
-  router.post('/ipas/upload', upload.single('ipa'), async (req, res, next) => {
+  router.post('/ipas/upload', enforceMultipartDeclaredLimit, allowUpload, parseIpaUpload, async (req, res, next) => {
     try {
       if (!req.file) {
-        return res.status(400).json({ ok: false, error: 'No IPA file uploaded' });
+        return res.status(400).json({ ok: false, error: 'Choose an app file (.ipa)' });
       }
 
       const imported = await ctx.ipas.processUpload(req.file.path, req.file.originalname);
-      res.json({ ok: true, data: imported });
+      res.json({ ok: true, data: projectHelperIpa(imported) });
     } catch (err) {
       if (req.file?.path) {
         await fs.unlink(req.file.path).catch(() => {});
@@ -355,6 +524,7 @@ export function helperRoutes(ctx: AppContext): Router {
 
   router.post('/install', validators.startInstall, async (req, res, next) => {
     try {
+      const idempotencyKey = readIdempotencyKey(req.headers);
       const result = await startValidatedInstall(ctx, {
         ipaId: String(req.body?.ipaId ?? ''),
         accountId: String(req.body?.accountId ?? ''),
@@ -364,22 +534,23 @@ export function helperRoutes(ctx: AppContext): Router {
         customDisplayName: typeof req.body?.customDisplayName === 'string' && req.body.customDisplayName.trim()
           ? req.body.customDisplayName.trim()
           : undefined,
+        idempotencyKey,
       });
 
       if (result.kind === 'missing-ipa') {
-        return res.status(404).json({ ok: false, error: 'IPA not found' });
+        return res.status(404).json({ ok: false, error: 'This app file is no longer in Library' });
       }
       if (result.kind === 'missing-account') {
-        return res.status(404).json({ ok: false, error: 'Apple account not found' });
+        return res.status(404).json({ ok: false, error: 'This Apple Account is no longer in SideLink' });
       }
       if (result.kind === 'inactive-account') {
-        return res.status(400).json({ ok: false, error: 'Apple account is not authenticated' });
+        return res.status(400).json({ ok: false, error: 'Sign in to this Apple Account first' });
       }
       if (result.kind === 'missing-device') {
-        return res.status(404).json({ ok: false, error: 'Device not found' });
+        return res.status(404).json({ ok: false, error: 'Your computer does not see this device now' });
       }
 
-      res.json({ ok: true, data: result.job });
+      res.status(202).json({ ok: true, data: projectHelperJob(ctx, result.job) });
     } catch (err) {
       next(err);
     }
@@ -388,43 +559,31 @@ export function helperRoutes(ctx: AppContext): Router {
   // ── POST /refresh ───────────────────────────────────────────────
   router.post('/refresh', async (req, res, next) => {
     try {
-      const { installId } = req.body ?? {};
+      const idempotencyKey = readIdempotencyKey(req.headers);
+      const { installId, inBackground } = req.body ?? {};
       if (!installId || typeof installId !== 'string') {
-        return res.status(400).json({ ok: false, error: 'installId is required' });
+        return res.status(400).json({ ok: false, error: 'Choose an app' });
+      }
+      if (inBackground === true) {
+        const answer = await ctx.scheduler.renewByItself(installId, idempotencyKey);
+        if ('job' in answer) return res.status(202).json({ ok: true, data: projectHelperRefreshReceipt(ctx, answer) });
+        // The setting may have gone off since the phone looked.
+        if (!ctx.scheduler.getSnapshot().enabled) {
+          return res.status(409).json({ ok: false, code: 'AUTOMATIC_RENEWAL_OFF', error: 'Automatic renewal is off, so nothing was done.' });
+        }
+        return res.status(202).json({ ok: true, data: projectHelperWaitingRenewal(answer.state) });
       }
 
-      // Look up the installed app
       const apps = ctx.db.listInstalledApps();
       const app = apps.find((a) => a.id === installId);
-      if (!app) {
-        return res.status(404).json({ ok: false, error: 'Installed app not found' });
+      if (!app && !idempotencyKey) {
+        return res.status(404).json({ ok: false, error: 'This app is no longer in Apps on your computer' });
       }
 
-      // Trigger re-sign via the scheduler
-      try {
-        await ctx.scheduler.triggerRefresh(installId);
-      } catch {
-        return res.status(409).json({ ok: false, error: 'Refresh already in progress or unavailable' });
-      }
-
-      res.json({
+      const receipt = await ctx.scheduler.triggerRefresh(installId, idempotencyKey);
+      res.status(202).json({
         ok: true,
-        install: {
-          id: app.id,
-          deviceId: app.deviceUdid,
-          kind: 'primary',
-          label: app.appName || app.originalBundleId,
-          bundleId: app.bundleId,
-          health: getHealth(app.expiresAt),
-          expiresAt: app.expiresAt,
-          refreshCount: (app.refreshCount ?? 0) + 1,
-          autoRefresh: {
-            nextAttemptAt: '',
-            retryCount: 0,
-            lastFailureReason: null,
-            lastSuccessAt: new Date().toISOString(),
-          },
-        },
+        data: projectHelperRefreshReceipt(ctx, receipt),
       });
     } catch (err) {
       next(err);
@@ -432,7 +591,18 @@ export function helperRoutes(ctx: AppContext): Router {
   });
 
   router.post('/refresh-all', async (_req, res) => {
-    res.json({ ok: true, data: await triggerRefreshAllActiveApps(ctx) });
+    const result = await triggerRefreshAllActiveApps(ctx);
+    res.status(202).json({
+      ok: true,
+      data: {
+        triggered: result.triggered,
+        alreadyRunning: result.alreadyRunning,
+        skipped: result.skipped,
+        needsReview: result.needsReview,
+        errors: result.errors.map(() => 'The renewal did not start'),
+        receipts: result.receipts.map((receipt) => projectHelperRefreshReceipt(ctx, receipt)),
+      },
+    });
   });
 
   router.get('/logs', (req, res) => {
@@ -440,13 +610,21 @@ export function helperRoutes(ctx: AppContext): Router {
     const limit = Number.isNaN(rawLimit) ? 200 : Math.min(Math.max(rawLimit, 1), 1000);
     const level = typeof req.query.level === 'string' ? req.query.level : undefined;
     const logs = ctx.db.listLogs(limit, level);
-    res.json({ ok: true, data: logs });
+    res.json({ ok: true, data: projectHelperLogs(logs) });
+  });
+
+  // Reject sync-via-HEAD explicitly while preserving Express's matched
+  // case/trailing-slash variants. Pre-parser admission already classified it.
+  router.head('/app-ids', (req, res, next) => {
+    if (req.query.sync !== 'true') return next();
+    res.setHeader('Allow', 'GET');
+    return res.status(405).end();
   });
 
   router.get('/app-ids', async (req, res, next) => {
     try {
-      const sync = req.query.sync === 'true';
-      res.json({ ok: true, data: await syncAndListAppleAppIds(ctx, sync) });
+      const { appIds, problem } = await syncAndListAppleAppIds(ctx, { sync: req.query.sync === 'true', signIn: req.query.signIn === 'true' });
+      res.json({ ok: true, data: appIds, ...(problem ? { problem: appIdProblemText(problem) } : {}) });
     } catch (err) {
       next(err);
     }
@@ -460,11 +638,12 @@ export function helperRoutes(ctx: AppContext): Router {
     try {
       const deleted = await deleteAppleAppId(ctx, req.params.id);
       if (!deleted) {
-        return res.status(404).json({ ok: false, error: 'App ID not found' });
+        return res.status(404).json({ ok: false, error: 'This App ID is no longer in SideLink' });
       }
       res.json({ ok: true });
     } catch (err) {
-      next(err);
+      if (!(err instanceof AppError) || err.code !== 'APP_ID_NOT_DELETED') return next(err);
+      res.status(err.statusCode).json({ ok: false, code: err.code, error: `${APP_ID_NOT_DELETED} ${appIdProblemText(err.cause)}` });
     }
   });
 
@@ -484,7 +663,7 @@ export function helperRoutes(ctx: AppContext): Router {
     try {
       const inventory = await listDeviceAppInventory(ctx, req.params.udid);
       if (!inventory) {
-        return res.status(404).json({ ok: false, error: 'Device not found' });
+        return res.status(404).json({ ok: false, error: 'Your computer does not see this device now' });
       }
       res.json({ ok: true, data: inventory });
     } catch (err) {
@@ -509,72 +688,135 @@ export function helperRoutes(ctx: AppContext): Router {
   });
 
   router.get('/events', (req, res) => {
+    const tokenDigest = res.locals.helperTokenDigest;
+    if (typeof tokenDigest !== 'string' || !isCurrentHelperTokenDigest(ctx, tokenDigest)) {
+      return res.status(401).json({ ok: false, error: 'Pair again with your computer.' });
+    }
+
+    const releaseConnection = helperSSEConnections.tryAcquire(tokenDigest);
+    res.setHeader(
+      'X-Sidelink-SSE-Connection-Limit',
+      String(HELPER_RATE_LIMITS.sseConnectionsPerToken),
+    );
+    if (!releaseConnection) {
+      res.setHeader('X-RateLimit-Limit', String(HELPER_RATE_LIMITS.sseConnectionsPerToken));
+      res.setHeader('X-RateLimit-Remaining', '0');
+      res.setHeader('Retry-After', '1');
+      return res.status(429).json({
+        ok: false,
+        code: 'RATE_LIMITED',
+        error: 'SideLink is open too often on this iPhone. Close it and open it again.',
+      });
+    }
+
+    let closed = false;
+    let keepalive: NodeJS.Timeout | null = null;
+    const unsubscribers: Array<() => void> = [];
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      for (const unsubscribe of unsubscribers.splice(0)) unsubscribe();
+      if (keepalive) clearInterval(keepalive);
+      keepalive = null;
+      activeSSEResponses.delete(res);
+      releaseConnection();
+      if (res.locals.sidelinkSSECleanup === cleanup) {
+        delete res.locals.sidelinkSSECleanup;
+      }
+    };
+    res.locals.sidelinkSSECleanup = cleanup;
+    req.once('aborted', cleanup);
+    req.once('close', cleanup);
+    req.once('error', cleanup);
+    res.once('close', cleanup);
+    res.once('error', cleanup);
+    res.once('finish', cleanup);
+
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders();
 
+    res.locals.sidelinkSSEChannel = HELPER_SSE_CHANNEL;
     activeSSEResponses.add(res);
 
-    const send = (type: string, data: unknown) => {
+    const closeRevokedStream = () => {
+      if (closed) return;
+      try {
+        if (!res.writableEnded) {
+          const signal = projectHelperAuthorityRevokedSignal();
+          res.write(`event: authority-revoked\ndata: ${JSON.stringify(signal)}\n\n`);
+        }
+      } finally {
+        cleanup();
+        if (!res.writableEnded) res.end();
+      }
+    };
+
+    const send = <Type extends HelperSSEEventType>(
+      type: Type,
+      data: HelperSSEPayloadMap[Type],
+    ) => {
+      if (closed) return;
+      // Revalidate at the write boundary as a backstop for every event even if
+      // a future token-changing path forgets to publish a rotation notice.
+      if (!isCurrentHelperTokenDigest(ctx, tokenDigest)) {
+        closeRevokedStream();
+        return;
+      }
       res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
     };
 
-    send('ready', {
-      now: new Date().toISOString(),
-      mode: process.env.SIDELINK_MODE ?? 'demo',
-    });
+    unsubscribers.push(onHelperTokenRotation(ctx, () => {
+      if (!isCurrentHelperTokenDigest(ctx, tokenDigest)) closeRevokedStream();
+    }));
 
-    const unsubPipeline = onPipelineUpdate((job) => {
-      send('job-update', job);
-      send('scheduler-update', ctx.scheduler.getSnapshot());
-    });
+    send('ready', projectHelperReadySignal());
 
-    const unsubPipelineLogs = onPipelineJobLog((entry) => {
-      send('job-log', entry);
-    });
+    unsubscribers.push(onPipelineUpdate((job) => {
+      send('job-update', projectHelperJobUpdate(job));
+    }));
 
-    const unsubDevices = ctx.devices.onChange((devices) => {
-      send('device-update', devices);
-      send('scheduler-update', ctx.scheduler.getSnapshot());
-    });
+    unsubscribers.push(onPipelineJobLog((entry) => {
+      const job = ctx.db.getJob(entry.jobId);
+      if (job) send('job-log', projectHelperJobLog(job, entry));
+    }));
 
-    const unsubScheduler = ctx.scheduler.onChange((snapshot) => {
-      send('scheduler-update', snapshot);
-    });
+    unsubscribers.push(ctx.devices.onChange(() => {
+      send('device-update', projectHelperInvalidationSignal());
+      send('scheduler-update', projectHelperInvalidationSignal());
+    }));
 
-    const unsubInstalledApps = onInstalledAppsChanged((apps) => {
-      send('app-update', apps);
-    });
+    unsubscribers.push(ctx.scheduler.onChange(() => {
+      send('scheduler-update', projectHelperInvalidationSignal());
+    }));
 
-    const unsubAccounts = ctx.appleAccounts.onChange(() => {
-      send('account-update', listSafeAppleAccounts(ctx));
-    });
+    unsubscribers.push(onInstalledAppsChanged(() => {
+      send('app-update', projectHelperInvalidationSignal());
+    }));
 
-    send('app-update', ctx.db.listInstalledApps());
-    send('account-update', listSafeAppleAccounts(ctx));
-    send('scheduler-update', ctx.scheduler.getSnapshot());
+    unsubscribers.push(ctx.appleAccounts.onChange(() => {
+      send('account-update', projectHelperInvalidationSignal());
+    }));
+
+    send('app-update', projectHelperInvalidationSignal());
+    send('account-update', projectHelperInvalidationSignal());
+    send('scheduler-update', projectHelperInvalidationSignal());
 
     // `.unref()` so SSE clients don't pin the event loop open when the
     // server is shutting down — otherwise tsx watch sees a live handle
     // and force-kills before our graceful-shutdown can run.
-    const keepalive = setInterval(() => {
+    keepalive = setInterval(() => {
+      if (!isCurrentHelperTokenDigest(ctx, tokenDigest)) {
+        closeRevokedStream();
+        return;
+      }
       res.write(':keepalive\n\n');
     }, 30_000);
     keepalive.unref();
 
-    req.on('close', () => {
-      unsubPipeline();
-      unsubPipelineLogs();
-      unsubDevices();
-      unsubScheduler();
-      unsubInstalledApps();
-      unsubAccounts();
-      clearInterval(keepalive);
-      activeSSEResponses.delete(res);
-    });
   });
 
   return router;
 }
-

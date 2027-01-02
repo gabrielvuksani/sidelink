@@ -3,8 +3,12 @@
 // keyboard shortcuts and menu structure.
 
 import { app, Menu, BrowserWindow, shell } from 'electron';
-import { IPC } from './ipc-channels';
 import { checkForUpdates } from './auto-updater';
+import {
+  getNavigationById,
+  getShortcutNavigation,
+  type NavigationDestinationId,
+} from '../shared/navigation';
 
 const isMac = process.platform === 'darwin';
 let showWindowAction: (() => void) | null = null;
@@ -13,6 +17,7 @@ let navigateAction: ((action: string) => void) | null = null;
 type MenuActions = {
   showWindow?: () => void;
   navigate?: (action: string) => void;
+  openDataFolder: () => void;
 };
 
 function getMainWindow(): BrowserWindow | null {
@@ -23,16 +28,11 @@ function getMainWindow(): BrowserWindow | null {
 }
 
 function sendRoute(action: string): void {
-  if (navigateAction) {
-    navigateAction(action);
-    return;
-  }
-  const win = getMainWindow();
-  if (!win) return;
-  if (win.isMinimized()) win.restore();
-  win.show();
-  win.focus();
-  win.webContents.send(IPC.DEEP_LINK, { action, params: {} });
+  navigateAction?.(action);
+}
+
+function sendDestination(id: NavigationDestinationId): void {
+  sendRoute(getNavigationById(id).action);
 }
 
 /**
@@ -62,7 +62,7 @@ export function createAppMenu(actions?: MenuActions): void {
         {
           label: 'Settings…',
           accelerator: 'CmdOrCtrl+,',
-          click: () => sendRoute('settings'),
+          click: () => sendDestination('settings'),
         },
         { type: 'separator' },
         { role: 'services' },
@@ -81,23 +81,20 @@ export function createAppMenu(actions?: MenuActions): void {
     label: 'File',
     submenu: [
       {
-        label: 'Dashboard',
-        accelerator: 'CmdOrCtrl+1',
-        click: () => sendRoute('dashboard'),
+        label: getNavigationById('today').label,
+        click: () => sendDestination('today'),
       },
       {
-        label: 'Install',
-        accelerator: 'CmdOrCtrl+5',
-        click: () => sendRoute('install'),
+        label: getNavigationById('activity').label,
+        click: () => sendDestination('activity'),
       },
       {
-        label: 'Devices',
-        accelerator: 'CmdOrCtrl+3',
-        click: () => sendRoute('devices'),
+        label: getNavigationById('devices').label,
+        click: () => sendDestination('devices'),
       },
       { type: 'separator' },
       {
-        label: isMac ? 'Hide to Tray' : 'Minimize to Tray',
+        label: 'Hide Window',
         accelerator: isMac ? 'Cmd+M' : 'Ctrl+M',
         click: () => {
           const win = getMainWindow();
@@ -110,17 +107,12 @@ export function createAppMenu(actions?: MenuActions): void {
   });
 
   template.push({
-    label: 'Navigate',
-    submenu: [
-      { label: 'Overview', accelerator: 'CmdOrCtrl+1', click: () => sendRoute('dashboard') },
-      { label: 'Apple ID', accelerator: 'CmdOrCtrl+2', click: () => sendRoute('apple') },
-      { label: 'Devices', accelerator: 'CmdOrCtrl+3', click: () => sendRoute('devices') },
-      { label: 'IPAs', accelerator: 'CmdOrCtrl+4', click: () => sendRoute('apps') },
-      { label: 'Install', accelerator: 'CmdOrCtrl+5', click: () => sendRoute('install') },
-      { label: 'Installed', accelerator: 'CmdOrCtrl+6', click: () => sendRoute('installed') },
-      { label: 'Logs', accelerator: 'CmdOrCtrl+7', click: () => sendRoute('logs') },
-      { label: 'Settings', accelerator: 'CmdOrCtrl+8', click: () => sendRoute('settings') },
-    ],
+    label: 'Go',
+    submenu: getShortcutNavigation().map((destination) => ({
+      label: destination.label,
+      accelerator: `CmdOrCtrl+${destination.shortcut}`,
+      click: () => sendRoute(destination.action),
+    })),
   });
 
   // ── Edit Menu ─────────────────────────────────────────────────────
@@ -152,7 +144,7 @@ export function createAppMenu(actions?: MenuActions): void {
     label: 'View',
     submenu: [
       {
-        label: 'Reload Dashboard Data',
+        label: 'Load Everything Again',
         accelerator: 'CmdOrCtrl+R',
         click: () => {
           const win = getMainWindow();
@@ -160,8 +152,6 @@ export function createAppMenu(actions?: MenuActions): void {
         },
       },
       { type: 'separator' },
-      { role: 'reload' },
-      { role: 'forceReload' },
       { role: 'toggleDevTools' },
       { type: 'separator' },
       { role: 'resetZoom' },
@@ -207,17 +197,17 @@ export function createAppMenu(actions?: MenuActions): void {
     role: 'help',
     submenu: [
       {
-        label: 'SideLink Documentation',
+        label: 'SideLink Help',
         click: () => shell.openExternal('https://github.com/gabrielvuksani/sidelink'),
       },
       {
-        label: 'Report an Issue',
+        label: 'Report a Problem',
         click: () => shell.openExternal('https://github.com/gabrielvuksani/sidelink/issues'),
       },
       { type: 'separator' },
       {
-        label: 'Open Data Directory',
-        click: () => shell.openPath(app.getPath('userData')),
+        label: 'Open Data Folder',
+        click: () => actions?.openDataFolder(),
       },
     ],
   });

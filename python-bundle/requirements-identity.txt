@@ -1,0 +1,5 @@
+# What goes into sidelink-identity, the program that makes the machine identity.
+# Unicorn is under GPL-2.0. Add nothing under Apache-2.0 or GPL-3.0 here: GPL-2.0
+# allows neither in the same program. It makes no connections either, because that
+# needs OpenSSL. SideLink makes them, and fetches Apple's library.
+unicorn==2.1.4

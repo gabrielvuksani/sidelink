@@ -1,0 +1,65 @@
+{
+  "about": "Which app version is newer, and which one a source offers. The computer, the iPhone app and scripts/generate-source.cjs are all tested with these.",
+  "order": [
+    ["1.0.0-alpha", "1.0.0-alpha.1"],
+    ["1.0.0-alpha.1", "1.0.0-alpha.beta"],
+    ["1.0.0-alpha.beta", "1.0.0-beta"],
+    ["1.0.0-beta", "1.0.0-beta.2"],
+    ["1.0.0-beta.2", "1.0.0-beta.11"],
+    ["1.0.0-beta.11", "1.0.0-rc.1"],
+    ["1.0.0-rc.1", "1.0.0"],
+    ["1.0.0-1", "1.0.0"],
+    ["1.0.0-1+7", "1.0.0"],
+    ["1.2.0-beta.1", "1.2.0"],
+    ["1.1.9", "1.2.0-beta.1"],
+    ["1.9.0", "1.10.0"],
+    ["v1.9", "1.10"],
+    ["1.2.3", "1.2.3.1"],
+    ["2025.04", "2025.5"],
+    ["20.12.4-3.0.4", "20.12.4-3.0.5"],
+    ["1.0b3", "1.0b10"],
+    ["1.0b3", "1.1"],
+    ["beta 2", "1.0"]
+  ],
+  "same": [
+    ["1.2", "1.2.0"],
+    ["1.2.0+5", "1.2.0+9"],
+    ["V1.2", "1.2"],
+    [" 1.2 ", "1.2"],
+    ["2025.04", "2025.4"],
+    ["1.0b3", "1.0"],
+    ["", ""]
+  ],
+  "offered": [
+    {
+      "what": "the first of its versions, with the file of that one",
+      "app": { "versions": [{ "version": "2.0", "downloadURL": "https://example.com/2.ipa" }, { "version": "1.0", "downloadURL": "https://example.com/1.ipa" }] },
+      "version": "2.0",
+      "downloadURL": "https://example.com/2.ipa"
+    },
+    {
+      "what": "not the fields from before when they say something else",
+      "app": { "version": "1.0", "downloadURL": "https://example.com/1.ipa", "versions": [{ "version": "2.0", "downloadURL": "https://example.com/2.ipa" }] },
+      "version": "2.0",
+      "downloadURL": "https://example.com/2.ipa"
+    },
+    {
+      "what": "the fields from before when there is no list",
+      "app": { "version": "1.0", "downloadURL": "https://example.com/1.ipa" },
+      "version": "1.0",
+      "downloadURL": "https://example.com/1.ipa"
+    },
+    {
+      "what": "the fields from before when the list is empty",
+      "app": { "version": "1.0", "downloadURL": "https://example.com/1.ipa", "versions": [] },
+      "version": "1.0",
+      "downloadURL": "https://example.com/1.ipa"
+    },
+    {
+      "what": "a file without a version, and not the version of another file",
+      "app": { "downloadURL": "https://example.com/1.ipa", "versions": [{ "version": "2.0", "downloadURL": "" }] },
+      "version": null,
+      "downloadURL": "https://example.com/1.ipa"
+    }
+  ]
+}

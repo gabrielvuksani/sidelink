@@ -1,0 +1,23 @@
+// What reg.exe says about a list with our name, without it, without the list, and when it may not look. Only on a computer of GitHub.
+const { spawnSync } = require('node:child_process');
+if (!process.env.GITHUB_ACTIONS) throw new Error('only on GitHub');
+const RUN = String.raw`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`;
+const line = String.raw`conhost.exe --headless "C:\Users\é 你 x\programs\SideLink.cmd"`;
+const reg = (...words) => { const { status, stdout, stderr } = spawnSync('reg', words, { encoding: 'utf8', windowsHide: true }); console.log(JSON.stringify({ words: words.slice(0, 4).join(' '), status, stdout, stderr })); };
+reg('query', RUN);
+reg('query', RUN, '/f', line, '/d', '/e');
+reg('add', RUN, '/v', 'SideLink', '/t', 'REG_SZ', '/d', 'another', '/f');
+reg('add', RUN, '/v', 'SideLink of mine', '/t', 'REG_SZ', '/d', line, '/f');
+reg('query', RUN);
+reg('query', RUN, '/f', line, '/d', '/e');
+reg('query', RUN, '/v', 'SideLink', '/f', line, '/d', '/e');
+reg('add', RUN, '/v', 'SideLink', '/t', 'REG_SZ', '/d', line, '/f');
+reg('query', RUN, '/f', line, '/d', '/e');
+reg('delete', RUN, '/f');
+reg('query', RUN);
+reg('query', RUN, '/f', line, '/d', '/e');
+reg('query', RUN.slice(0, -4));
+spawnSync('powershell', ['-NoProfile', '-Command', `New-Item 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' | Out-Null; $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\\Microsoft\\Windows\\CurrentVersion\\Run', 'ReadWriteSubTree', 'ChangePermissions'); $a = $k.GetAccessControl(); $a.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule([Security.Principal.WindowsIdentity]::GetCurrent().Name, 'QueryValues', 'Deny'))); $k.SetAccessControl($a)`], { stdio: 'inherit' });
+reg('query', RUN);
+reg('query', RUN, '/f', line, '/d', '/e');
+reg('query', RUN, '/v', 'SideLink');

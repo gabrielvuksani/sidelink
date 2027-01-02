@@ -36,12 +36,8 @@ export class DecryptContextError extends Error {
     ].filter(Boolean).join(' ');
     const inner = cause instanceof Error ? cause.message : String(cause);
     super(
-      `Failed to decrypt ${location}: ${inner}. ` +
-      'This typically means the OS keychain returned a different master key ' +
-      'than the one used to encrypt this record. Check the master-key fingerprint ' +
-      'at <dataDir>/.master-key.fp; the server refuses to start on fingerprint ' +
-      'mismatch, so seeing this error at runtime usually indicates a stale row ' +
-      'that survived a prior manual key change.',
+      `SideLink could not unlock ${location}: ${inner}. ` +
+      'It was probably locked with another key than the one your computer has now.',
     );
     this.name = 'DecryptContextError';
     this.kind = context.kind;

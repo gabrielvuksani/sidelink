@@ -6,19 +6,14 @@
 // when available, with fallback to system `python3 -m pymobiledevice3`
 // for development.
 
+import { installError } from './install-error';
 import { runCommand } from '../utils/command';
-import { getPythonBinaryPath, hasBundledPython, findPmd3Executable } from '../utils/paths';
+import { getPythonBinaryPath, hasBundledPython, findPmd3Executable, phoneRecordsEnv } from '../utils/paths';
 import type { DeviceInfo, DeviceConnectionState, DeviceTransport } from '../../shared/types';
 import { DeviceError } from '../utils/errors';
+import { parseInstalledProfileList, type InstalledDeviceProfile } from '../services/device-profile-evidence';
 
 const TIMEOUT = 30_000;
-
-// Module-level logger — defaults to console, override via setDeviceLogger()
-interface DeviceLogger {
-  warn(msg: string): void;
-}
-let deviceLog: DeviceLogger = { warn: (msg) => console.warn(`[DEVICE] ${msg}`) };
-export function setDeviceLogger(l: DeviceLogger): void { deviceLog = l; }
 
 // ─── Pairing State Cache ────────────────────────────────────────────
 // Caches validatePairing results to avoid spawning a subprocess for
@@ -28,17 +23,15 @@ const PAIRING_CACHE_TTL_MS = 60_000; // 1 minute
 
 function getCachedPairingState(udid: string): boolean | undefined {
   const entry = pairingCache.get(udid);
-  if (!entry) return undefined;
-  if (Date.now() > entry.expiresAt) {
-    pairingCache.delete(udid);
-    return undefined;
-  }
-  return entry.paired;
+  return entry && Date.now() <= entry.expiresAt ? entry.paired : undefined;
 }
 
 function setCachedPairingState(udid: string, paired: boolean): void {
   pairingCache.set(udid, { paired, expiresAt: Date.now() + PAIRING_CACHE_TTL_MS });
 }
+
+/** What pymobiledevice3 says about a phone that answers and does not trust this computer. */
+const NOT_PAIRED = /not paired|refused to trust|dialog approval|password protected/i;
 
 // ─── PMD3 Invocation Helper ─────────────────────────────────────────
 
@@ -88,6 +81,47 @@ function pmd3Args(...subcommandAndArgs: string[]): { cmd: string; args: string[]
   };
 }
 
+// ─── Routes ─────────────────────────────────────────────────────────
+
+/** How to reach a phone: over USB or usbmux, macOS's own tunnel, or a Wi-Fi address. */
+export type DeviceRoute = { udid: string } & (
+  | { kind: 'usbmux' }
+  | { kind: 'native' }
+  | { kind: 'rsd'; host: string; port: number }
+);
+
+async function routeArgs(route: DeviceRoute): Promise<string[]> {
+  if (route.kind === 'rsd') {
+    // pymobiledevice3 ignores --udid next to --rsd, so check whose address it is.
+    await verifyRsdDevice(route.host, route.port, route.udid);
+    return ['--rsd', route.host, String(route.port)];
+  }
+  return [...(route.kind === 'native' ? ['--native'] : []), '--udid', route.udid];
+}
+
+async function runPmd3(command: string[], timeoutMs = TIMEOUT) {
+  const { cmd, args } = pmd3Args(...command);
+  const result = await runCommand(cmd, { args, timeoutMs, env: phoneRecordsEnv() });
+  // On Windows its log has colours, whatever it was told.
+  const stderr = result.stderr.replace(/\x1b\[[0-9;]*m/g, '');
+  // pymobiledevice3 can log an error and still exit with status zero.
+  return { ...result, stderr, failed: result.exitCode !== 0 || result.timedOut || /\bERROR\b/.test(stderr) };
+}
+
+/** The last error in its log, without the clock and the warnings before it. */
+function lastError(stderr: string): string {
+  return stderr.split(/\bERROR\b/).pop()!.trim().slice(-200);
+}
+
+async function runOnDevice(route: DeviceRoute, command: string[], timeoutMs = TIMEOUT) {
+  return runPmd3([...command, ...await routeArgs(route)], timeoutMs);
+}
+
+/** It logs these words once the phone has finished installing or removing an app. */
+function isConfirmed(result: { failed: boolean; stdout: string; stderr: string }): boolean {
+  return !result.failed && /Installation succeed\./.test(result.stderr + result.stdout);
+}
+
 // ─── Availability Check ─────────────────────────────────────────────
 
 /**
@@ -95,84 +129,93 @@ function pmd3Args(...subcommandAndArgs: string[]): { cmd: string; args: string[]
  */
 export async function ensurePmd3Available(): Promise<void> {
   const { cmd, args } = pmd3Args('--help');
-  const result = await runCommand(cmd, { args, timeoutMs: 10_000 });
+  const result = await runCommand(cmd, { args, timeoutMs: 10_000, env: phoneRecordsEnv() });
   if (result.exitCode !== 0 && !result.stdout.includes('pymobiledevice3')) {
     throw new DeviceError(
       'PMD3_NOT_FOUND',
-      'pymobiledevice3 is not installed. Install it with: pip3 install pymobiledevice3',
-      'Run: pip3 install pymobiledevice3',
+      'SideLink needs pymobiledevice3 to talk to your devices, and it is not installed',
     );
   }
 }
 
 // ─── Device Discovery ───────────────────────────────────────────────
 
-/**
- * List all connected devices (USB via usbmuxd).
- */
-export async function listUsbDevices(): Promise<DeviceInfo[]> {
-  const { cmd, args } = pmd3Args('usbmux', 'list', '--usb');
-  const result = await runCommand(cmd, { args, timeoutMs: TIMEOUT });
+/** What one look found. A way without an answer says nothing about the phones it leads to. */
+export interface DeviceLook {
+  devices: DeviceInfo[];
+  /** usbmux has the phones on a cable and the older Wi-Fi route, macOS has its own tunnels. */
+  unanswered: Array<{ way: 'usbmux' | 'native'; reason: string }>;
+}
 
-  if (result.exitCode !== 0) {
-    if (result.stderr.includes('No connected devices') || result.stdout.trim() === '') {
+/** Looks for phones on a cable and over Wi-Fi. */
+export async function listAllDevices(): Promise<DeviceLook> {
+  const unanswered: DeviceLook['unanswered'] = [];
+  const ask = async (way: 'usbmux' | 'native', look: () => Promise<DeviceInfo[]>): Promise<DeviceInfo[]> => {
+    try {
+      return await look();
+    } catch (error) {
+      unanswered.push({ way, reason: error instanceof Error ? error.message : String(error) });
       return [];
     }
-    deviceLog.warn(`usbmux list --usb failed: ${result.stderr.slice(0, 200)}`);
-    return [];
-  }
-
-  return parseDeviceList(result.stdout, 'usb');
-}
-
-/**
- * Browse for Wi-Fi devices (iOS 17+ RemotePairing via Bonjour).
- */
-export async function browseWifiDevices(): Promise<DeviceInfo[]> {
-  const { cmd, args } = pmd3Args('usbmux', 'list', '--network');
-  const result = await runCommand(cmd, { args, timeoutMs: 10_000 });
-
-  if (result.exitCode !== 0 || result.stdout.trim() === '') {
-    return [];
-  }
-
-  return parseDeviceList(result.stdout, 'wifi');
-}
-
-/**
- * Get all connected devices (USB + Wi-Fi combined).
- */
-export async function listAllDevices(): Promise<DeviceInfo[]> {
-  const results = await Promise.allSettled([
-    listUsbDevices(),
-    browseWifiDevices(),
+  };
+  const [devices, tunnels] = await Promise.all([
+    ask('usbmux', listUsbmuxDevices),
+    process.platform === 'darwin' ? ask('native', browseNativeDevices) : [],
   ]);
 
-  const usbDevices = results[0].status === 'fulfilled'
-    ? results[0].value
-    : (deviceLog.warn(`USB device discovery failed: ${String((results[0] as PromiseRejectedResult).reason).slice(0, 200)}`), []);
-  const wifiDevices = results[1].status === 'fulfilled'
-    ? results[1].value
-    : (deviceLog.warn(`Wi-Fi device discovery failed: ${String((results[1] as PromiseRejectedResult).reason).slice(0, 200)}`), []);
-
-  // Deduplicate by UDID (USB takes precedence)
-  const seen = new Set<string>();
-  const devices: DeviceInfo[] = [];
-
-  for (const d of usbDevices) {
-    if (!seen.has(d.udid)) {
-      seen.add(d.udid);
-      devices.push(d);
-    }
+  const known = new Map(devices.map(device => [device.udid, device]));
+  for (const tunnel of tunnels) {
+    const listed = known.get(tunnel.udid);
+    if (!listed) devices.push(tunnel);
+    // usbmux can list the same phone on its older Wi-Fi route. It knows the
+    // name and version, but the tunnel is the way that works.
+    else if (listed.transport === 'wifi') Object.assign(listed, { nativeTunnel: true, paired: true, connection: 'online' });
   }
-  for (const d of wifiDevices) {
-    if (!seen.has(d.udid)) {
-      seen.add(d.udid);
-      devices.push(d);
-    }
-  }
+  return { devices, unanswered };
+}
 
-  return devices;
+/** What a list has to look like. Anything else is no answer, and not an empty list. */
+function readList(result: { failed: boolean; stdout: string; stderr: string; timedOut: boolean }): any[] {
+  if (result.failed) throw new Error(result.timedOut ? 'It took too long' : lastError(result.stderr) || 'It stopped without saying why');
+  const list: unknown = JSON.parse(result.stdout);
+  if (!Array.isArray(list)) throw new Error('It sent no list');
+  return list;
+}
+
+/**
+ * The phones usbmux knows, on a cable or over Wi-Fi. The answer is an array of
+ * objects with keys like ConnectionType, DeviceName, Identifier, ProductType
+ * and ProductVersion.
+ */
+async function listUsbmuxDevices(): Promise<DeviceInfo[]> {
+  const result = await runPmd3(['usbmux', 'list']);
+  // Linux starts usbmuxd with the first phone on a cable, and ends it with the last.
+  if (process.platform === 'linux' && /connect to usbmuxd/.test(result.stderr)) return [];
+  const entries = readList(result).filter(entry => entry && ['USB', 'Network'].includes(entry.ConnectionType));
+  // A phone on a cable can be there over Wi-Fi as well. The cable is the better way.
+  const byUdid = new Map<string, any>();
+  for (const entry of entries.sort((left, right) => Number(right.ConnectionType === 'USB') - Number(left.ConnectionType === 'USB'))) {
+    const udid = entry.Identifier || entry.UniqueDeviceID || entry.SerialNumber;
+    if (udid && !byUdid.has(udid)) byUdid.set(udid, entry);
+  }
+  return Promise.all([...byUdid].map(([udid, entry]) => describeDevice(udid, entry)));
+}
+
+/** The phones macOS reaches through its own authenticated tunnels. */
+async function browseNativeDevices(): Promise<DeviceInfo[]> {
+  const entries = readList(await runPmd3(['remote', 'browse', '--native', '--timeout', '1'], 10_000));
+  return entries.filter(entry => entry && typeof entry.udid === 'string' && entry.udid
+    && entry.authState?.rawCase === 'authenticated'
+    && ['available', 'connected'].includes(entry.connectionState?.rawCase))
+    // The daemon response includes pairing secrets. Only project display fields.
+    .map(entry => ({
+      udid: entry.udid,
+      name: typeof entry.name === 'string' ? entry.name : 'Unnamed device',
+      model: typeof entry.model === 'string' ? entry.model : 'Unknown',
+      productType: typeof entry.model === 'string' ? entry.model : 'Unknown',
+      iosVersion: 'Unknown', connection: 'online', transport: 'wifi',
+      wifiAddress: null, paired: true, nativeTunnel: true,
+    }));
 }
 
 // ─── Device Info ────────────────────────────────────────────────────
@@ -181,13 +224,12 @@ export async function listAllDevices(): Promise<DeviceInfo[]> {
  * Get detailed information about a specific device.
  */
 export async function getDeviceInfo(udid: string): Promise<Record<string, string>> {
-  const { cmd, args } = pmd3Args('lockdown', 'info', '--udid', udid);
-  const result = await runCommand(cmd, { args, timeoutMs: TIMEOUT });
+  const result = await runPmd3(['lockdown', 'info', '--udid', udid]);
 
-  if (result.exitCode !== 0) {
+  if (result.failed) {
     throw new DeviceError(
       'DEVICE_INFO_FAILED',
-      `Failed to get info for device ${udid}: ${result.stderr.trim()}`,
+      `SideLink could not read what device ${udid} is: ${lastError(result.stderr)}`,
     );
   }
 
@@ -212,33 +254,22 @@ export async function getDeviceInfo(udid: string): Promise<Record<string, string
   }
 }
 
-/**
- * Get a specific lockdown value.
- */
-export async function getDeviceValue(udid: string, key: string): Promise<string | null> {
-  // No -k flag in pymobiledevice3 v7+ — fetch full info and extract key
-  const info = await getDeviceInfo(udid);
-  return info[key] || null;
-}
-
 // ─── Device Pairing ─────────────────────────────────────────────────
 
 /**
  * Pair with a device (equivalent to "Trust This Computer").
  */
 export async function pairDevice(udid: string): Promise<void> {
-  const { cmd, args } = pmd3Args('lockdown', 'pair', '--udid', udid);
-  const result = await runCommand(cmd, { args, timeoutMs: 60_000 });
+  const result = await runPmd3(['lockdown', 'pair', '--udid', udid], 60_000);
 
-  if (result.exitCode !== 0) {
+  if (result.failed) {
     throw new DeviceError(
       'DEVICE_PAIR_FAILED',
-      `Failed to pair device ${udid}: ${result.stderr.trim()}`,
-      'Unlock the device and tap "Trust" when prompted.',
+      `The device was not paired: ${lastError(result.stderr)}`,
+      'Unlock it, tap Trust when it asks, and try again.',
     );
   }
-  // Invalidate cache so next check re-validates
-  pairingCache.delete(udid);
+  setCachedPairingState(udid, true);
 }
 
 /**
@@ -248,124 +279,95 @@ export async function pairDevice(udid: string): Promise<void> {
 export async function validatePairing(udid: string): Promise<boolean> {
   const cached = getCachedPairingState(udid);
   if (cached !== undefined) return cached;
+  const before = pairingCache.get(udid);
 
   // validate-pair doesn't exist in pymobiledevice3 v7+.
   // Use `lockdown info` as a proxy — if it succeeds and returns JSON, the device is paired.
-  const { cmd, args } = pmd3Args('lockdown', 'info', '--udid', udid);
-  const result = await runCommand(cmd, { args, timeoutMs: TIMEOUT });
-  const paired = result.exitCode === 0 && result.stdout.trim().length > 0;
+  const result = await runPmd3(['lockdown', 'info', '--udid', udid]);
+  const paired = !result.failed && result.stdout.trim().length > 0;
+  // It was paired while this was asked, or it did not answer. Then what was known counts.
+  const now = pairingCache.get(udid);
+  if (now !== before || (!paired && !NOT_PAIRED.test(result.stderr))) return now?.paired ?? false;
   setCachedPairingState(udid, paired);
   return paired;
 }
 
 // ─── App Installation ───────────────────────────────────────────────
 
-// ─── Install Error Parsing ──────────────────────────────────────────
-
-/** Known iOS installation error codes and human-friendly messages */
-const INSTALL_ERROR_HINTS: Record<string, string> = {
-  '0xe8008001': 'Code signature verification failed. This commonly happens with complex apps (multiple extensions or frameworks) on free developer accounts.',
-  '0xe8008005': 'The app\'s entitlements are invalid or not allowed by the provisioning profile.',
-  '0xe8008015': 'No valid provisioning profile was found for this app.',
-  '0xe8008016': 'The app\'s entitlements do not match the provisioning profile.',
-  '0xe8008017': 'The code signature is invalid or corrupted.',
-  '0xe800801c': 'This device is not included in the provisioning profile.',
-};
-
-const INSTALL_ERROR_TYPES: Record<string, string> = {
-  'ApplicationVerificationFailed': 'The device could not verify the app\'s code signature. Complex apps with extensions may not work with free accounts.',
-  'MismatchedApplicationIdentifierEntitlement': 'The app\'s bundle identifier does not match the provisioning profile.',
-  'PackageInspectionFailed': 'The IPA package appears to be damaged or invalid.',
-  'DeviceOSVersionTooLow': 'The device\'s iOS version is too old for this app.',
-};
-
 /**
- * Parse pymobiledevice3 install output and return a clean error message.
- * Strips Rich box-drawing tracebacks and maps known error codes.
+ * Install an IPA on a device.
  */
-function parseInstallError(output: string): string {
-  // Strip ANSI escape codes and Rich box-drawing characters
-  const cleaned = output
-    .replace(/\x1b\[[0-9;]*m/g, '')
-    .replace(/[╭╮╰╯│─┼┤├┬┴]+/g, ' ');
-
-  // Look for AppInstallError anywhere in the output
-  const match = cleaned.match(/AppInstallError:\s*(.+)/s);
-  if (match) {
-    const errorBody = match[1].replace(/\s+/g, ' ').trim();
-
-    // Check for hex error code (e.g. 0xe8008001)
-    const codeMatch = errorBody.match(/(0x[0-9a-fA-F]+)/i);
-    if (codeMatch) {
-      const hint = INSTALL_ERROR_HINTS[codeMatch[1].toLowerCase()];
-      if (hint) return hint;
-    }
-
-    // Check for known error type name (e.g. ApplicationVerificationFailed)
-    const typeMatch = errorBody.match(/^(\w+):/);
-    if (typeMatch) {
-      const hint = INSTALL_ERROR_TYPES[typeMatch[1]];
-      if (hint) return hint;
-    }
-
-    // Return the cleaned error body, capped
-    return errorBody.slice(0, 300);
-  }
-
-  // Fallback: return last non-empty line
-  const lastLine = output.trim().split('\n').filter(l => l.trim()).pop()?.trim();
-  return lastLine?.slice(0, 200) ?? 'Installation failed for an unknown reason.';
-}
-
-// ─── App Installation ───────────────────────────────────────────────
-
-/**
- * Install an IPA on a device via USB.
- */
-export async function installApp(udid: string, ipaPath: string): Promise<void> {
-  const { cmd, args } = pmd3Args('apps', 'install', ipaPath, '--udid', udid);
-  const result = await runCommand(cmd, { args, timeoutMs: 180_000 });
-
-  if (result.exitCode !== 0) {
-    const rawOutput = result.stderr.trim() || result.stdout.trim();
-    throw new DeviceError(
-      'APP_INSTALL_FAILED',
-      parseInstallError(rawOutput),
-    );
+export async function installApp(route: DeviceRoute, ipaPath: string): Promise<void> {
+  const result = await runOnDevice(route, ['apps', 'install', ipaPath], route.kind === 'usbmux' ? 180_000 : 300_000);
+  if (!isConfirmed(result)) {
+    throw installError(result.stderr.trim() || result.stdout.trim());
   }
 }
 
 /**
- * Install an IPA on a device via Wi-Fi tunnel.
+ * Read back the exact installed bundle after a renewal. Versions are compared
+ * only when the app declares them; an undefined expectation is not checked.
  */
-export async function installAppWifi(
-  host: string,
-  port: number,
-  ipaPath: string,
-): Promise<void> {
-  const { cmd, args } = pmd3Args('apps', 'install', ipaPath, '--rsd', host, String(port));
-  const result = await runCommand(cmd, { args, timeoutMs: 300_000 });
-
-  if (result.exitCode !== 0) {
-    const rawOutput = result.stderr.trim() || result.stdout.trim();
-    throw new DeviceError(
-      'APP_INSTALL_WIFI_FAILED',
-      parseInstallError(rawOutput),
-    );
+export async function verifyInstalledApp(
+  route: DeviceRoute, bundleId: string, version: string | undefined, buildVersion?: string,
+): Promise<{ bundleId: string; bundleVersion: string; bundleShortVersion: string; profileValidated: true }> {
+  const result = await runOnDevice(route, ['apps', 'query', bundleId]);
+  if (result.failed) {
+    throw new DeviceError('APP_VERIFY_FAILED', 'SideLink could not check the app on the device');
   }
+  let app: Record<string, unknown> | undefined;
+  try {
+    app = JSON.parse(result.stdout)?.[bundleId];
+  } catch {
+    throw new DeviceError('APP_VERIFY_FAILED', 'SideLink could not read what the device says about the app');
+  }
+  if (app?.CFBundleIdentifier !== bundleId
+    || (version !== undefined && app.CFBundleShortVersionString !== version)
+    || (buildVersion !== undefined && app.CFBundleVersion !== buildVersion)
+    || app.ProfileValidated !== true) {
+    throw new DeviceError('APP_VERIFY_FAILED', 'The app on the device is not the one SideLink installed');
+  }
+  return {
+    bundleId,
+    bundleVersion: String(app.CFBundleVersion ?? ''),
+    bundleShortVersion: String(app.CFBundleShortVersionString ?? ''),
+    profileValidated: true,
+  };
+}
+
+/** List provisioning profiles installed on the device (misagent). */
+export async function listInstalledProfiles(route: DeviceRoute): Promise<InstalledDeviceProfile[]> {
+  const result = await runOnDevice(route, ['provision', 'list']);
+  if (result.failed) {
+    throw new DeviceError('PROFILE_READ_FAILED', 'SideLink could not read the profiles on the device');
+  }
+  try {
+    return parseInstalledProfileList(JSON.parse(result.stdout));
+  } catch {
+    throw new DeviceError('PROFILE_READ_FAILED', 'SideLink could not read what the device says about its profiles');
+  }
+}
+
+async function verifyRsdDevice(host: string, port: number, expectedUdid: string): Promise<void> {
+  const result = await runPmd3(['remote', 'rsd-info', '--rsd', host, String(port)]);
+  if (result.failed) {
+    throw new DeviceError('DEVICE_IDENTITY_MISMATCH', 'SideLink could not check which device answers over Wi-Fi');
+  }
+  try {
+    if (JSON.parse(result.stdout)?.Properties?.UniqueDeviceID === expectedUdid) return;
+  } catch { /* Invalid metadata is not device identity evidence. */ }
+  throw new DeviceError('DEVICE_IDENTITY_MISMATCH', 'Another device answered over Wi-Fi');
 }
 
 /**
  * Uninstall an app from a device.
  */
-export async function uninstallApp(udid: string, bundleId: string): Promise<void> {
-  const { cmd, args } = pmd3Args('apps', 'uninstall', bundleId, '--udid', udid);
-  const result = await runCommand(cmd, { args, timeoutMs: TIMEOUT });
-
-  if (result.exitCode !== 0) {
+export async function uninstallApp(route: DeviceRoute, bundleId: string): Promise<void> {
+  const result = await runOnDevice(route, ['apps', 'uninstall', bundleId]);
+  if (!isConfirmed(result)) {
     throw new DeviceError(
       'APP_UNINSTALL_FAILED',
-      `Failed to uninstall ${bundleId} from ${udid}: ${result.stderr.trim()}`,
+      `${bundleId} could not be taken off the device: ${installError(result.stderr.trim() || result.stdout.trim()).message}`,
     );
   }
 }
@@ -373,46 +375,16 @@ export async function uninstallApp(udid: string, bundleId: string): Promise<void
 /**
  * List installed apps on a device.
  */
-export async function listInstalledApps(udid: string): Promise<string[]> {
-  const { cmd, args } = pmd3Args('apps', 'list', '--udid', udid);
-  const result = await runCommand(cmd, { args, timeoutMs: TIMEOUT });
-
-  if (result.exitCode !== 0) return [];
-
-  // Try JSON parse first, fall back to line-by-line
+export async function listInstalledApps(route: DeviceRoute): Promise<string[]> {
+  const result = await runOnDevice(route, ['apps', 'list']);
+  let apps: unknown = null;
   try {
-    const parsed = JSON.parse(result.stdout);
-    if (Array.isArray(parsed)) return parsed.map(String);
-    if (typeof parsed === 'object') return Object.keys(parsed);
-  } catch {
-    // Fallback: parse output for bundle IDs
-    const bundleIds: string[] = [];
-    for (const line of result.stdout.split('\n')) {
-      const trimmed = line.trim();
-      if (trimmed && trimmed.includes('.')) {
-        bundleIds.push(trimmed);
-      }
-    }
-    return bundleIds;
+    if (!result.failed) apps = JSON.parse(result.stdout);
+  } catch { /* No list is no answer, and not a phone without apps. */ }
+  if (!apps || typeof apps !== 'object') {
+    throw new DeviceError('DEVICE_APPS_UNREADABLE', 'SideLink could not read which apps are on the device', 'Unlock it and try again.');
   }
-  return [];
-}
-
-// ─── Profile Management ─────────────────────────────────────────────
-
-/**
- * Install a provisioning profile on a device.
- */
-export async function installProfile(udid: string, profilePath: string): Promise<void> {
-  const { cmd, args } = pmd3Args('profile', 'install', profilePath, '--udid', udid);
-  const result = await runCommand(cmd, { args, timeoutMs: TIMEOUT });
-
-  if (result.exitCode !== 0) {
-    throw new DeviceError(
-      'PROFILE_INSTALL_FAILED',
-      `Failed to install provisioning profile: ${result.stderr.trim()}`,
-    );
-  }
+  return Array.isArray(apps) ? apps.map(String) : Object.keys(apps);
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────
@@ -448,62 +420,29 @@ async function fetchDeviceMetrics(udid: string): Promise<{
 }
 
 /**
- * Parse JSON output from `usbmux list` into DeviceInfo[].
- * The output is an array of objects with keys like:
- *   ConnectionType, DeviceName, Identifier, ProductType, ProductVersion, etc.
+ * usbmux list already gives us some info. Using it directly avoids an extra
+ * lockdown call for every device.
  */
-async function parseDeviceList(stdout: string, transport: DeviceTransport): Promise<DeviceInfo[]> {
-  const trimmed = stdout.trim();
-  if (!trimmed) return [];
-
-  try {
-    const parsed = JSON.parse(trimmed);
-    if (!Array.isArray(parsed)) return [];
-
-    return await Promise.all(
-      parsed.map(async (entry: any): Promise<DeviceInfo | null> => {
-        const udid = entry.Identifier || entry.UniqueDeviceID || entry.SerialNumber || '';
-        if (!udid) return null;
-
-        // usbmux list already gives us some info — use it directly
-        // to avoid an extra lockdown call for every device.
-        const name = entry.DeviceName || 'Unknown Device';
-        const productType = entry.ProductType || 'Unknown';
-        const iosVersion = entry.ProductVersion || 'Unknown';
-        const wifiAddress = transport === 'wifi' ? extractWifiAddress(entry) : null;
-
-        // Quick pairing check
-        const paired = await validatePairing(udid).catch((err) => {
-          deviceLog.warn(`Pairing validation failed for ${udid}: ${String(err).slice(0, 200)}`);
-          return false;
-        });
-
-        // Fetch battery/storage for paired devices (best-effort)
-        const metrics = paired
-          ? await fetchDeviceMetrics(udid)
-          : { batteryLevel: null, diskTotalBytes: null, diskAvailableBytes: null };
-
-        const device: DeviceInfo = {
-          udid,
-          name,
-          model: productType,
-          productType,
-          iosVersion,
-          connection: paired ? 'online' : 'unpaired',
-          transport,
-          wifiAddress,
-          paired,
-          batteryLevel: metrics.batteryLevel,
-          diskTotalBytes: metrics.diskTotalBytes,
-          diskAvailableBytes: metrics.diskAvailableBytes,
-        };
-        return device;
-      }),
-    ).then(results => results.filter((d): d is DeviceInfo => d !== null));
-  } catch (e) {
-    deviceLog.warn(`Failed to parse usbmux list JSON: ${String(e).slice(0, 200)}`);
-    return [];
-  }
+async function describeDevice(udid: string, entry: any): Promise<DeviceInfo> {
+  const transport: DeviceTransport = entry.ConnectionType === 'USB' ? 'usb' : 'wifi';
+  const productType = entry.ProductType || 'Unknown';
+  const paired = await validatePairing(udid);
+  // Fetch battery/storage for paired devices (best-effort)
+  const metrics = paired
+    ? await fetchDeviceMetrics(udid)
+    : { batteryLevel: null, diskTotalBytes: null, diskAvailableBytes: null };
+  return {
+    udid,
+    name: entry.DeviceName || 'Unnamed device',
+    model: productType,
+    productType,
+    iosVersion: entry.ProductVersion || 'Unknown',
+    connection: paired ? 'online' : 'unpaired',
+    transport,
+    wifiAddress: transport === 'wifi' ? extractWifiAddress(entry) : null,
+    paired,
+    ...metrics,
+  };
 }
 
 function extractWifiAddress(entry: Record<string, unknown>): string | null {
@@ -550,4 +489,3 @@ function pickFirstPort(entry: Record<string, unknown>, keys: string[]): number |
   }
   return null;
 }
-

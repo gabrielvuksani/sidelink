@@ -1,13 +1,14 @@
 // ─── SSE Hook ────────────────────────────────────────────────────────
 // Subscribe to server-sent events with auto-reconnect + connection state.
 
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { UI_LIMITS } from '../../../shared/constants';
+import { SSE_EVENT_TYPES } from '../../../shared/types';
+import { api, notifyAuthStateReset } from '../lib/api';
 
 type SSEHandler = (data: unknown) => void;
 export type SSEState = 'connected' | 'connecting' | 'disconnected';
 
-const EVENT_TYPES = ['job-update', 'job-log', 'device-update', 'app-update', 'log', 'scheduler-update'] as const;
 const MAX_BACKOFF = UI_LIMITS.sseMaxBackoffMs;
 
 type Subscriber = {
@@ -48,6 +49,12 @@ function scheduleReconnect() {
   }, sharedRetryDelay);
 }
 
+/** The server ends the stream when this session is over, for example signed out in another tab. */
+async function leaveWhenSignedOut() {
+  const status = await api.authStatus().catch(() => null);
+  if (subscribers.size > 0 && status?.data?.authenticated === false) notifyAuthStateReset('session-expired');
+}
+
 function connectSharedStream() {
   if (sharedEventSource || subscribers.size === 0) return;
 
@@ -59,7 +66,7 @@ function connectSharedStream() {
     broadcastConnectionState('connected');
   };
 
-  for (const type of EVENT_TYPES) {
+  for (const type of SSE_EVENT_TYPES) {
     sharedEventSource.addEventListener(type, (e: MessageEvent) => {
       let data: unknown;
       try {
@@ -77,6 +84,7 @@ function connectSharedStream() {
     sharedEventSource?.close();
     sharedEventSource = null;
     scheduleReconnect();
+    void leaveWhenSignedOut();
   };
 }
 

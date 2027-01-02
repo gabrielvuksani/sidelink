@@ -10,16 +10,17 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import crypto from 'node:crypto';
 import type { AppContext } from '../context';
-import { UI_LIMITS } from '../../shared/constants';
+import { IPA_TOO_LARGE_MESSAGE, UI_LIMITS } from '../../shared/constants';
 import { uploadRateLimit } from '../utils/security';
 import { downloadToFileWithLimit } from '../utils/fetch';
 import { isLocalNetworkHost } from '../utils/network';
+import { allowUpload } from '../utils/web-server';
 
 export function ipaRoutes(ctx: AppContext): Router {
   const router = Router();
 
   const upload = multer({
-    dest: ctx.uploadDir,
+    dest: ctx.unfinishedDir,
     limits: { fileSize: UI_LIMITS.maxIpaFileSizeBytes },
     fileFilter: (_req, file, cb) => {
       if (path.extname(file.originalname).toLowerCase() === '.ipa') {
@@ -31,10 +32,10 @@ export function ipaRoutes(ctx: AppContext): Router {
   });
 
   // Upload IPA
-  router.post('/upload', uploadRateLimit, upload.single('ipa'), async (req, res, next) => {
+  router.post('/upload', uploadRateLimit, allowUpload, upload.single('ipa'), async (req, res, next) => {
     try {
       if (!req.file) {
-        return res.status(400).json({ ok: false, error: 'No IPA file uploaded' });
+        return res.status(400).json({ ok: false, error: 'Choose an app file (.ipa)' });
       }
       const ipa = await ctx.ipas.processUpload(req.file.path, req.file.originalname);
       res.json({ ok: true, data: ipa });
@@ -56,7 +57,7 @@ export function ipaRoutes(ctx: AppContext): Router {
   // Get IPA
   router.get('/:id', (req, res) => {
     const ipa = ctx.ipas.get(req.params.id);
-    if (!ipa) return res.status(404).json({ ok: false, error: 'IPA not found' });
+    if (!ipa) return res.status(404).json({ ok: false, error: 'This app file is no longer in Library' });
     res.json({ ok: true, data: ipa });
   });
 
@@ -74,28 +75,29 @@ export function ipaRoutes(ctx: AppContext): Router {
   router.post('/import-url', uploadRateLimit, async (req, res, next) => {
     const rawUrl = String(req.body?.url ?? '').trim();
     if (!rawUrl) {
-      return res.status(400).json({ ok: false, error: 'url is required' });
+      return res.status(400).json({ ok: false, error: 'Enter an address' });
     }
 
     let parsed: URL;
     try {
       parsed = new URL(rawUrl);
     } catch {
-      return res.status(400).json({ ok: false, error: 'Invalid URL' });
+      return res.status(400).json({ ok: false, error: 'This is not a web address' });
     }
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-      return res.status(400).json({ ok: false, error: 'Only http/https URLs are supported' });
+      return res.status(400).json({ ok: false, error: 'The address has to begin with https:// or http://' });
     }
     if (parsed.protocol === 'http:' && !isLocalNetworkHost(parsed.hostname)) {
-      return res.status(400).json({ ok: false, error: 'HTTP IPA imports are only allowed for local-network hosts' });
+      return res.status(400).json({ ok: false, error: 'An address with http:// works only on your home network. Use https://' });
     }
 
-    const tempPath = path.join(ctx.uploadDir, `import-${crypto.randomUUID()}.ipa`);
+    const tempPath = path.join(ctx.unfinishedDir, `import-${crypto.randomUUID()}.ipa`);
 
     try {
       await downloadToFileWithLimit(parsed.href, tempPath, {
-        contextLabel: 'IPA download',
+        contextLabel: 'This address',
         timeoutMs: 120_000,
+        publicOnly: ctx.sources.mustBePublic(parsed),
         maxBytes: UI_LIMITS.maxIpaFileSizeBytes,
         errorStatusCode: 400,
       });
@@ -111,10 +113,14 @@ export function ipaRoutes(ctx: AppContext): Router {
     }
   });
 
+  // For files opened from Finder. A page could name any file on this computer.
   router.post('/import-path', uploadRateLimit, async (req, res, next) => {
+    if (req.userId !== '__internal__') {
+      return res.status(403).json({ ok: false, error: 'Only the SideLink desktop app can open a file by its path. Upload the file here instead.' });
+    }
     const rawPath = String(req.body?.path ?? '').trim();
     if (!rawPath) {
-      return res.status(400).json({ ok: false, error: 'path is required' });
+      return res.status(400).json({ ok: false, error: 'Choose a file' });
     }
 
     const resolvedPath = path.resolve(rawPath);
@@ -124,21 +130,21 @@ export function ipaRoutes(ctx: AppContext): Router {
     const forbidden = ['/etc', '/var', '/usr', '/bin', '/sbin', '/System', '/Library', '/private'];
     const isForbidden = forbidden.some(prefix => resolvedPath.startsWith(prefix) && !resolvedPath.startsWith(path.join(homedir, 'Library')));
     if (isForbidden) {
-      return res.status(403).json({ ok: false, error: 'Access to system directories is not allowed' });
+      return res.status(403).json({ ok: false, error: 'SideLink does not open files from system folders' });
     }
 
-    const tempPath = path.join(ctx.uploadDir, `import-local-${crypto.randomUUID()}.ipa`);
+    const tempPath = path.join(ctx.unfinishedDir, `import-local-${crypto.randomUUID()}.ipa`);
 
     try {
       const stat = await fs.stat(resolvedPath);
       if (!stat.isFile()) {
-        return res.status(400).json({ ok: false, error: 'Selected path is not a file' });
+        return res.status(400).json({ ok: false, error: 'This is not a file' });
       }
       if (path.extname(resolvedPath).toLowerCase() !== '.ipa') {
-        return res.status(400).json({ ok: false, error: 'Only .ipa files are supported' });
+        return res.status(400).json({ ok: false, error: 'Choose an .ipa file' });
       }
       if (stat.size > UI_LIMITS.maxIpaFileSizeBytes) {
-        return res.status(413).json({ ok: false, error: 'Selected IPA exceeds the 4 GB limit' });
+        return res.status(413).json({ ok: false, error: IPA_TOO_LARGE_MESSAGE });
       }
 
       await fs.copyFile(resolvedPath, tempPath);

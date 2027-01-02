@@ -5,6 +5,7 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import { app, type BrowserWindow, type Rectangle, screen } from 'electron';
+import { writeWhole } from '../shared/folder';
 
 interface WindowState {
   x?: number;
@@ -80,7 +81,8 @@ export function saveWindowState(win: BrowserWindow): void {
   };
 
   try {
-    fs.writeFileSync(getStatePath(), JSON.stringify(state, null, 2));
+    // Never half of it: this file shows that the folder is SideLink's (npx/lib/folder.js).
+    writeWhole(getStatePath(), JSON.stringify(state, null, 2));
   } catch {
     // Non-critical, ignore write errors
   }
@@ -105,4 +107,5 @@ export function trackWindowState(win: BrowserWindow): void {
     clearTimeout(saveTimeout);
     saveWindowState(win);
   });
+  win.on('closed', () => clearTimeout(saveTimeout));
 }

@@ -3,6 +3,7 @@
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
+const { assertSupportedNodeVersion } = require('./check-node-version.cjs');
 
 const rootDir = path.resolve(__dirname, '..');
 const npmCmd = 'npm';
@@ -67,7 +68,7 @@ const checkElectronNative = () => {
 
   return {
     ok: (result.status ?? 1) === 0,
-    output: [result.stdout, result.stderr].filter(Boolean).join('\n').trim()
+    output: [result.stdout, result.stderr, result.error?.message].filter(Boolean).join('\n').trim()
   };
 };
 
@@ -83,25 +84,16 @@ const ensureDesktopDeps = () => {
   run(npmCmd, ['run', 'desktop:deps']);
 };
 
-const hardRebuildBetterSqlite3 = () => {
-  // eslint-disable-next-line no-console
-  console.log('[desktop:preflight] No Electron prebuild available. Rebuilding from source (requires C++ compiler)...');
-
-  try {
-    run(npmCmd, ['rebuild', 'better-sqlite3', '--build-from-source']);
-    return true;
-  } catch (error) {
-    // eslint-disable-next-line no-console
-    console.warn(
-      `[desktop:preflight] Source rebuild fallback failed (${error?.message ?? error}). Continuing with Electron-specific dependency rebuild.`
-    );
-    return false;
-  }
-};
-
 const main = () => {
+  assertSupportedNodeVersion();
   if (!electronBin || !fs.existsSync(electronBin)) {
-    throw new Error('Electron binary not found. Run `npm install` first.');
+    throw new Error('Electron binary not found. Run `npm ci` first.');
+  }
+
+  const first = checkElectronNative();
+  if (first.ok) {
+    console.log('[desktop:preflight] Native dependency check passed.');
+    return;
   }
 
   // Try bundled prebuild first (no compiler needed)
@@ -114,23 +106,14 @@ const main = () => {
     }
   }
 
-  // Prebuild didn't work — try electron-builder install-app-deps
-  ensureDesktopDeps();
-
-  const first = checkElectronNative();
-  if (first.ok) {
-    // eslint-disable-next-line no-console
-    console.log('[desktop:preflight] Native dependency check passed.');
-    return;
-  }
-
-  hardRebuildBetterSqlite3();
+  // electron-builder targets Electron's ABI. A host `npm rebuild` here
+  // would produce the Node ABI again and cannot repair this mismatch.
   ensureDesktopDeps();
 
   const second = checkElectronNative();
   if (!second.ok) {
     throw new Error(
-      `Native module mismatch persists after rebuild.\n${second.output || '(no diagnostic output)'}\nRun \`npm run desktop:deps\`, then \`npm run desktop:dev\`. If it still fails, install Xcode Command Line Tools (xcode-select --install) and retry.`
+      `Native module mismatch persists after the Electron rebuild.\n${second.output || '(no diagnostic output)'}\nRun \`npm run desktop:deps\`, then \`npm run desktop:dev\`. A platform C++ toolchain may be required when a matching prebuild is unavailable.`
     );
   }
 

@@ -1,17 +1,18 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { api } from '../lib/api';
 import { useSSE } from '../hooks/useSSE';
-import { usePageRefresh } from '../hooks/usePageRefresh';
+import { useCopy } from '../hooks/useCopy';
 import { useToast } from '../components/Toast';
 import { useConfirm } from '../components/ConfirmModal';
 import { PageHeader, SearchInput, relativeTime } from '../components/Shared';
+import { LoadedList } from '../components/LoadedList';
+import { countText, useLoad, type Loaded } from '../lib/loads';
+import { addLogLine, logLines } from '../lib/lists';
 import { CopyIcon, DownloadIcon } from '../components/Icons';
-import { getUiSnapshot, setUiSnapshot } from '../lib/ui-snapshot-cache';
 import type { LogEntry } from '../../../shared/types';
-import { UI_LIMITS } from '../../../shared/constants';
 
-const LEVELS = ['info', 'warn', 'error', 'debug'] as const;
-const MAX_VISIBLE_LOGS = UI_LIMITS.maxVisibleLogs;
+const LEVELS = { info: 'Info', warn: 'Warnings', error: 'Errors', debug: 'Details' };
+const ONE_LINE = { info: 'Info', warn: 'Warning', error: 'Error', debug: 'Detail' };
 
 /* ── level-based styling ────────────────────────────────── */
 const levelStyle: Record<string, { text: string; bg: string; badge: string }> = {
@@ -39,22 +40,29 @@ const levelStyle: Record<string, { text: string; bg: string; badge: string }> = 
 
 const defaultLevelStyle = { text: 'text-[var(--sl-muted)]', bg: '', badge: 'bg-white/5 text-[var(--sl-muted)]' };
 
+const CANNOT_COPY = 'This browser cannot copy here. Choose Export, or select the text and copy it yourself';
+
 export default function LogsPage() {
-  const warmSnapshot = getUiSnapshot<LogEntry[]>('page:logs', 30_000);
-  const [logs, setLogs] = useState<LogEntry[]>(warmSnapshot?.data ?? []);
-  const [loading, setLoading] = useState(!warmSnapshot);
-  const [filter, setFilter] = useState<string>('');
+  const [filter, setFilter] = useState<keyof typeof logLines>('');
+  const allLines = useLoad(logLines['']);
+  const ofThisKind = useLoad(logLines[filter]);
   const [textSearch, setTextSearch] = useState('');
   const [autoScroll, setAutoScroll] = useState(true);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const { toast } = useToast();
+  const copy = useCopy();
   const confirmDialog = useConfirm();
 
   const filtersActive = !!(filter || textSearch);
 
   /* ── derived data ──────────────────────────────────────── */
-  const filteredLogs = useMemo(() => {
+  // Lines from before the filter was chosen stay until the new ones are here. That there are none of a
+  // kind can only be known when SideLink was asked for that kind.
+  const known: Loaded<LogEntry[]> = ofThisKind.state !== 'loaded' && allLines.state === 'loaded' && allLines.value.some((log) => log.level === filter)
+    ? { ...allLines, value: allLines.value.filter((log) => log.level === filter), problem: ofThisKind.state === 'failed' ? ofThisKind.problem : null }
+    : ofThisKind;
+  const matching = (logs: LogEntry[]) => {
     const q = textSearch.toLowerCase().trim();
     if (!q) return logs;
     return logs.filter((log) =>
@@ -62,85 +70,50 @@ export default function LogsPage() {
       || log.code.toLowerCase().includes(q)
       || log.level.toLowerCase().includes(q),
     );
-  }, [logs, textSearch]);
+  };
+  const shownLines = known.state === 'loaded' ? matching(known.value) : [];
+  const newest = shownLines.at(-1)?.id;
 
-  useEffect(() => { document.title = 'Logs — SideLink'; }, []);
-
-  const reload = useCallback(() => {
-    api.listLogs(filter || undefined)
-      .then((response) => {
-        const nextLogs = (response.data ?? []).slice(-MAX_VISIBLE_LOGS);
-        setLogs(nextLogs);
-        if (!filter) {
-          setUiSnapshot('page:logs', nextLogs);
-        }
-      })
-      .finally(() => setLoading(false));
-  }, [filter]);
-
-  usePageRefresh(reload, {
-    initialForce: !warmSnapshot,
-    minIntervalMs: 30_000,
-    revalidateOnFocus: false,
-    revalidateOnVisibility: false,
-    revalidateOnRouteChange: false,
-  });
-
-  useEffect(() => {
-    void reload();
-  }, [reload]);
+  useEffect(() => { void logLines[filter].read(); }, [filter]);
 
   useSSE({
-    'log': (data) => {
-      const entry = data as LogEntry;
-      if (!filter || entry.level === filter) {
-        setLogs((prev) => {
-          const nextLogs = [...prev.slice(-(MAX_VISIBLE_LOGS - 1)), entry];
-          if (!filter) {
-            setUiSnapshot('page:logs', nextLogs);
-          }
-          return nextLogs;
-        });
-      }
-    },
+    'log': (data) => addLogLine(data as LogEntry),
   });
 
   useEffect(() => {
     if (autoScroll && endRef.current) {
       endRef.current.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [logs, autoScroll]);
+  }, [newest, autoScroll]);
 
   /* ── actions ───────────────────────────────────────────── */
   const clearLogs = async () => {
     const ok = await confirmDialog({
-      title: 'Clear Logs',
-      message: 'Are you sure you want to clear all logs? This cannot be undone.',
-      confirmLabel: 'Clear All',
+      title: 'Clear logs',
+      message: 'This deletes every line in Logs. It cannot be undone.',
+      confirmLabel: 'Clear all',
       danger: true,
     });
     if (!ok) return;
     try {
       await api.clearLogs();
-      setLogs([]);
+      // A new line can have come since, so the page asks what is there.
+      await Promise.all(Object.values(logLines).map((load) => load.isWatched ? load.read() : load.forget()));
       toast('success', 'Logs cleared');
     } catch {
-      toast('error', 'Failed to clear logs');
+      toast('error', 'The logs were not cleared');
     }
   };
 
-  const copyLogEntry = (log: LogEntry) => {
+  const copyLogEntry = async (log: LogEntry) => {
     const line = `[${new Date(log.at).toLocaleString()}] [${log.level}]${log.code ? ` [${log.code}]` : ''} ${log.message}`;
-    navigator.clipboard.writeText(line)
-      .then(() => {
-        setCopiedId(log.id);
-        setTimeout(() => setCopiedId(null), 1500);
-      })
-      .catch(() => toast('error', 'Failed to copy'));
+    if (!await copy(line, null, CANNOT_COPY)) return;
+    setCopiedId(log.id);
+    setTimeout(() => setCopiedId(null), 1500);
   };
 
   const exportLogs = () => {
-    const lines = filteredLogs.map(
+    const lines = shownLines.map(
       (l) => `[${new Date(l.at).toLocaleString()}] [${l.level.toUpperCase()}]${l.code ? ` [${l.code}]` : ''} ${l.message}`,
     );
     const blob = new Blob([lines.join('\n')], { type: 'text/plain' });
@@ -152,16 +125,14 @@ export default function LogsPage() {
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-    toast('success', `Exported ${filteredLogs.length} log entries`);
+    toast('success', `Exported ${shownLines.length} line${shownLines.length === 1 ? '' : 's'}`);
   };
 
   const copyAllLogs = () => {
-    const text = filteredLogs.map(
+    const text = shownLines.map(
       (l) => `[${new Date(l.at).toLocaleTimeString()}] [${l.level}]${l.code ? ` [${l.code}]` : ''} ${l.message}`,
     ).join('\n');
-    navigator.clipboard.writeText(text)
-      .then(() => toast('success', `${filteredLogs.length} log entries copied`))
-      .catch(() => toast('error', 'Failed to copy logs'));
+    void copy(text, `Copied ${shownLines.length} line${shownLines.length === 1 ? '' : 's'}`, CANNOT_COPY);
   };
 
   const clearFilters = () => {
@@ -172,13 +143,13 @@ export default function LogsPage() {
   return (
     <div className="sl-page h-full animate-fadeIn">
       <PageHeader
-        eyebrow="Diagnostics"
-        title="Real-time logs without the throwaway tooling feel"
-        description="Logs stay live, filterable, and auto-scrolling, but the page now fits the same production shell as installs and settings instead of feeling like a debug leftover."
+        eyebrow="Logs"
+        title="What SideLink did"
+        description="New lines appear by themselves. They help to find out why something failed."
         stats={[
-          { label: 'Visible Logs', value: filteredLogs.length, tone: 'sky' },
-          { label: 'Filter', value: filter || 'all', tone: filter ? 'amber' : 'slate' },
-          { label: 'Auto Scroll', value: autoScroll ? 'On' : 'Off', tone: autoScroll ? 'teal' : 'slate' },
+          { label: 'Lines shown', value: countText(known, (logs) => matching(logs).length), tone: 'sky' },
+          { label: 'Filter', value: filter ? LEVELS[filter] : 'All', tone: filter ? 'amber' : 'slate' },
+          { label: 'Auto-scroll', value: autoScroll ? 'On' : 'Off', tone: autoScroll ? 'teal' : 'slate' },
         ]}
       />
 
@@ -189,17 +160,19 @@ export default function LogsPage() {
           <div className="sl-tab-bar">
             <button
               onClick={() => setFilter('')}
+              aria-pressed={filter === ''}
               data-active={filter === ''}
             >
               All
             </button>
-            {LEVELS.map((l) => (
+            {(Object.entries(LEVELS) as [keyof typeof LEVELS, string][]).map(([l, label]) => (
               <button
                 key={l}
                 onClick={() => setFilter(filter === l ? '' : l)}
+                aria-pressed={filter === l}
                 data-active={filter === l}
               >
-                {l}
+                {label}
               </button>
             ))}
           </div>
@@ -231,6 +204,7 @@ export default function LogsPage() {
           {/* auto-scroll toggle button */}
           <button
             onClick={() => setAutoScroll((v) => !v)}
+            aria-pressed={autoScroll}
             className={`sl-btn-ghost sl-btn-xs flex items-center gap-1.5 rounded-lg transition-all ${
               autoScroll
                 ? 'bg-teal-500/10 text-teal-400 border border-teal-500/20'
@@ -246,7 +220,8 @@ export default function LogsPage() {
           {/* export */}
           <button
             onClick={exportLogs}
-            className="sl-btn-ghost sl-btn-xs flex items-center gap-1.5"
+            disabled={shownLines.length === 0}
+            className="sl-btn-ghost sl-btn-xs flex items-center gap-1.5 disabled:opacity-50"
           >
             <DownloadIcon />
             Export
@@ -255,7 +230,8 @@ export default function LogsPage() {
           {/* copy all */}
           <button
             onClick={copyAllLogs}
-            className="sl-btn-ghost sl-btn-xs flex items-center gap-1.5"
+            disabled={shownLines.length === 0}
+            className="sl-btn-ghost sl-btn-xs flex items-center gap-1.5 disabled:opacity-50"
           >
             <CopyIcon />
             Copy
@@ -269,19 +245,19 @@ export default function LogsPage() {
       </div>
 
       {/* ── log output ────────────────────────────────────── */}
-      {loading ? (
+      <LoadedList from={logLines[filter]} now={known} isEmpty={(logs) => matching(logs).length === 0} loading={
         <div className="sl-card flex-1 flex items-center justify-center py-16">
           <div className="h-5 w-5 animate-spin rounded-full border-2 border-[var(--sl-accent)] border-t-transparent" />
         </div>
-      ) : filteredLogs.length === 0 ? (
+      } empty={
         <div className="sl-card flex-1 flex items-center justify-center py-16">
           <p className="text-[var(--sl-muted)] text-[13px]">
-            {textSearch ? `No logs matching "${textSearch}"` : 'No logs yet'}
+            {textSearch ? `No logs matching "${textSearch}"` : filter ? 'No lines of this kind' : 'No logs yet'}
           </p>
         </div>
-      ) : (
-        <div className="sl-console flex-1 overflow-x-auto overflow-y-auto p-3 text-[12px]">
-          {filteredLogs.map((log) => {
+      }>
+        {(logs) => <div className="sl-console flex-1 overflow-x-auto overflow-y-auto p-3 text-[12px]">
+          {matching(logs).map((log) => {
             const style = levelStyle[log.level] ?? defaultLevelStyle;
             return (
               <div
@@ -300,7 +276,7 @@ export default function LogsPage() {
                 <span
                   className={`shrink-0 text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded ${style.badge}`}
                 >
-                  {log.level}
+                  {ONE_LINE[log.level]}
                 </span>
 
                 {/* code tag */}
@@ -316,8 +292,8 @@ export default function LogsPage() {
                 {/* copy single log button */}
                 <button
                   onClick={() => copyLogEntry(log)}
-                  className="shrink-0 opacity-0 group-hover:opacity-60 hover:opacity-100 transition-opacity p-0.5 rounded hover:bg-white/10"
-                  title="Copy log entry"
+                  className="sl-hover-action -my-1 shrink-0 rounded p-1.5 opacity-60 transition-opacity hover:bg-white/10 hover:opacity-100 focus-visible:opacity-100"
+                  title="Copy this line"
                 >
                   {copiedId === log.id ? (
                     <svg className="h-3 w-3 text-teal-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
@@ -331,8 +307,8 @@ export default function LogsPage() {
             );
           })}
           <div ref={endRef} />
-        </div>
-      )}
+        </div>}
+      </LoadedList>
     </div>
   );
 }

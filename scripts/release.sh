@@ -2,19 +2,18 @@
 # ─── Release Script ───────────────────────────────────────────────────
 # Usage:  bash scripts/release.sh v1.2.3 [--dry-run]
 #
-# Bumps package.json version, creates a git commit + tag, and (optionally)
-# pushes. The version argument must be full semver and start with 'v' (e.g., v0.2.0).
+# Bumps the version, creates a git commit + tag, and does not push. The version argument must be full semver and start with 'v' (e.g., v0.2.0).
 #
 # What it does:
 #   1. Validates the version string
-#   2. Updates "version" in package.json
-#   3. Stages package.json
-#   4. Commits as "v<VERSION>"
-#   5. Tags as "v<VERSION>"
-#   6. Prints push instructions (does NOT push automatically)
+#   2. Makes every check. --dry-run makes the same ones and then stops
+#   3. Updates "version" in package.json and package-lock.json and commits that as
+#      "v<VERSION>", unless both have that version already
+#   4. Tags as "v<VERSION>"
+#   5. Prints push instructions (does NOT push automatically)
 set -euo pipefail
 
-if [[ $# -lt 1 ]]; then
+if [[ $# -lt 1 || $# -gt 2 ]]; then
   echo "Usage: bash scripts/release.sh v<VERSION> [--dry-run]"
   echo "Example: bash scripts/release.sh v1.2.0 --dry-run"
   exit 1
@@ -22,6 +21,12 @@ fi
 
 TAG="$1"
 DRY_RUN="${2:-}"
+
+if [[ -n "$DRY_RUN" && "$DRY_RUN" != "--dry-run" ]]; then
+  echo "Error: Unknown option: $DRY_RUN"
+  echo "Usage: bash scripts/release.sh v<VERSION> [--dry-run]"
+  exit 1
+fi
 
 # ── Validate ──────────────────────────────────────────────────────────
 
@@ -37,7 +42,7 @@ VERSION="${TAG#v}"  # strip leading 'v'
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-# Check for clean working tree (allow staged changes only in package.json)
+# Check for clean working tree
 if ! git diff --quiet HEAD 2>/dev/null; then
   echo "Error: Working tree has uncommitted changes. Commit or stash first."
   exit 1
@@ -68,12 +73,14 @@ if git remote get-url origin >/dev/null 2>&1; then
 fi
 
 CURRENT_VERSION="$(node -p "require('./package.json').version")"
+# The lock file has it twice.
+VERSIONS="$(node -p "const lock = require('./package-lock.json'); [...new Set([require('./package.json').version, lock.version, lock.packages[''].version])].join(' ')")"
 
 echo "[release] Current package.json version: $CURRENT_VERSION"
 echo "[release] Target version: $VERSION"
 
-if [[ "$CURRENT_VERSION" == "$VERSION" ]]; then
-  echo "[release] package.json already matches requested version."
+if [[ "$VERSIONS" == "$VERSION" ]]; then
+  echo "[release] package.json and package-lock.json already have this version, so this commit gets the tag."
 fi
 
 if [[ "$DRY_RUN" == "--dry-run" ]]; then
@@ -100,63 +107,57 @@ if [[ -n "$LATEST_TAG" ]]; then
   fi
 fi
 
+if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1; then
+  echo "Error: Tag $TAG already exists locally."
+  exit 1
+fi
+# Anchor the tag match: `grep -q "$TAG"` alone treated v0.7 as a prefix of
+# v0.70.0 and falsely blocked legitimate releases (and allowed an attacker-
+# created `v0.7-malicious` to block real v0.7). The remote-ref path is the
+# canonical reference for published tags.
+if git ls-remote --tags origin "refs/tags/$TAG" | grep -Eq "\srefs/tags/${TAG}\$"; then
+  echo "Error: Tag $TAG already exists on origin. Published release tags are immutable."
+  echo "  Create a new semver tag instead of moving an existing release tag."
+  exit 1
+fi
+
 # ── Bump ──────────────────────────────────────────────────────────────
 
 echo "[release] Preparing release $TAG ..."
 echo "[release] Tip: run npm run verify before tagging, and npm run desktop:smoke if you packaged the mac app locally."
-
-RELEASE_HELPER_DIR="$ROOT_DIR/helper"
-RELEASE_HELPER_IPA="$RELEASE_HELPER_DIR/SidelinkHelper.ipa"
-LOCAL_HELPER_IPA="$ROOT_DIR/tmp/helper/SidelinkHelper.ipa"
-
-if [[ -f "$LOCAL_HELPER_IPA" ]]; then
-  mkdir -p "$RELEASE_HELPER_DIR"
-  cp "$LOCAL_HELPER_IPA" "$RELEASE_HELPER_IPA"
-  echo "[release] Prepared release helper IPA from tmp/helper/SidelinkHelper.ipa"
-elif [[ -f "$RELEASE_HELPER_IPA" ]]; then
-  echo "[release] Using existing tracked helper IPA at helper/SidelinkHelper.ipa"
-else
-  echo "Error: Missing helper IPA for release publishing."
-  echo "  Expected one of:"
-  echo "    - tmp/helper/SidelinkHelper.ipa"
-  echo "    - helper/SidelinkHelper.ipa"
-  echo "  Run npm run helper:export on macOS first, or place the IPA at helper/SidelinkHelper.ipa before tagging."
-  exit 1
-fi
+echo "[release] GitHub Actions will build and attest the published helper from the verified release commit."
 
 # Use node to safely update package.json without mangling formatting
-if [[ "$CURRENT_VERSION" != "$VERSION" ]]; then
-  echo "[release] Bumping package.json version to $VERSION ..."
-  node -e "
-    const fs = require('fs');
-    const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-    pkg.version = '$VERSION';
-    fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
-  "
+if [[ "$VERSIONS" != "$VERSION" ]]; then
+  if [[ "$DRY_RUN" == "--dry-run" ]]; then
+    echo "[release] Would bump package.json and package-lock.json to $VERSION."
+  else
+    echo "[release] Bumping package.json and package-lock.json to $VERSION ..."
+    node -e "
+      const fs = require('fs');
+      for (const file of ['package.json', 'package-lock.json']) {
+        const json = JSON.parse(fs.readFileSync(file, 'utf8'));
+        json.version = '$VERSION';
+        if (json.packages) json.packages[''].version = '$VERSION';
+        fs.writeFileSync(file, JSON.stringify(json, null, 2) + '\n');
+      }
+    "
+  fi
 fi
 
 # ── Commit + Tag ──────────────────────────────────────────────────────
 
 if [[ "$DRY_RUN" == "--dry-run" ]]; then
-  echo "[release] Would run: git add package.json helper/SidelinkHelper.ipa"
-  echo "[release] Would run: git commit -m '$TAG'"
+  if [[ "$VERSIONS" != "$VERSION" ]]; then
+    echo "[release] Would run: git add package.json package-lock.json"
+    echo "[release] Would run: git commit -m '$TAG'"
+  fi
   echo "[release] Would run: git tag -a '$TAG' -m 'Release $TAG'"
 else
-  if git rev-parse "$TAG" >/dev/null 2>&1; then
-    echo "Error: Tag $TAG already exists locally."
-    exit 1
+  if [[ "$VERSIONS" != "$VERSION" ]]; then
+    git add package.json package-lock.json
+    git commit -m "$TAG"
   fi
-  # Anchor the tag match: `grep -q "$TAG"` alone treated v0.7 as a prefix of
-  # v0.70.0 and falsely blocked legitimate releases (and allowed an attacker-
-  # created `v0.7-malicious` to block real v0.7). The remote-ref path is the
-  # canonical reference for published tags.
-  if git ls-remote --tags origin "refs/tags/$TAG" | grep -Eq "\srefs/tags/${TAG}\$"; then
-    echo "Error: Tag $TAG already exists on origin. Published release tags are immutable."
-    echo "  Create a new semver tag instead of moving an existing release tag."
-    exit 1
-  fi
-  git add package.json helper/SidelinkHelper.ipa
-  git commit -m "$TAG"
   git tag -a "$TAG" -m "Release $TAG"
 fi
 
@@ -164,12 +165,13 @@ echo ""
 if [[ "$DRY_RUN" == "--dry-run" ]]; then
   echo "[release] Dry run complete for: $TAG"
 else
-  echo "[release] Created commit and tag: $TAG"
+  echo "[release] Created the tag $TAG on $(git rev-parse --short HEAD)"
 fi
 echo ""
-echo "  To push:  git push origin main --tags"
-echo "  electron-builder will pick up the tag when you"
-echo "  run:  npm run desktop:package"
+echo "  To push:  git push origin main refs/tags/$TAG"
+echo "  Release CI will accept only a full semver tag at the exact origin/main tip."
+echo "  CI builds one unsigned helper + freshness receipt from that commit,"
+echo "  uses it for every desktop package, and signs GitHub/Sigstore provenance."
 echo "  Do not force-move a published release tag."
 echo "  If release automation needs follow-up fixes, commit them to main and ship them in the next version."
 echo ""

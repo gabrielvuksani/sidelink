@@ -1,12 +1,9 @@
 import SwiftUI
-#if canImport(VisionKit)
 import VisionKit
-#endif
 
 struct SettingsTab: View {
     @ObservedObject var model: HelperViewModel
     @ObservedObject var permissions: PermissionCoordinator
-    @AppStorage("backgroundRefreshEnabled") private var backgroundRefreshEnabled = true
     @AppStorage("backgroundRefreshIntervalMinutes") private var backgroundRefreshIntervalMinutes = 30
     @State private var showPairingSheet = false
     @State private var appleSheetMode: AppleAccountSheetMode?
@@ -26,23 +23,15 @@ struct SettingsTab: View {
                         permissionsCard
                         appleAccountsCard
                         managementCard
-                        backgroundRefreshCard
-                        currentSetupCard
+                        automaticRenewalCard
+                        if model.isPaired, model.primarySigningAccount != nil || !model.devices.isEmpty || model.loadState(.devices).problem != nil {
+                            currentSetupCard
+                        }
                         aboutCard
 
-                        if let error = model.errorMessage {
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text("Attention Needed")
-                                    .font(.headline)
-                                Label(error, systemImage: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(Color.slDanger)
-                                    .font(.footnote)
-                            }
-                            .liquidPanel()
-                            .padding(.horizontal, 20)
+                        if model.isPaired {
+                            connectionCard
                         }
-
-                        connectionCard
                     }
                     .padding(.vertical, 20)
                 }
@@ -60,9 +49,14 @@ struct SettingsTab: View {
             }
             .sheet(isPresented: $showPairingSheet) {
                 PairingSheet(model: model)
+                    .keepsProblems(of: model)
             }
             .sheet(item: $appleSheetMode) { mode in
                 AppleAccountSheet(model: model, mode: mode)
+                    .keepsProblems(of: model)
+            }
+            .sheet(item: $model.accountRemoval) { removal in
+                AccountRemovalSheet(removal: removal) { Task { await model.deleteAppleAccount(removal.account.id) } }
             }
             .alert(
                 deleteConfirmation?.title ?? "Confirm",
@@ -84,33 +78,64 @@ struct SettingsTab: View {
 
     private var settingsHero: some View {
         VStack(alignment: .leading, spacing: 18) {
-            SidelinkSectionIntro(eyebrow: "Settings", title: "Control center", subtitle: "Pairing, Apple ID health, helper diagnostics, and refresh behavior all live in one calmer place.")
+            SidelinkSectionIntro(eyebrow: "Settings", title: "Your Setup", subtitle: "Pairing, Apple Accounts, permissions and automatic renewal.")
 
-            HStack(spacing: 12) {
-                SidelinkMetricTile(label: "Accounts", value: "\(model.accounts.count)")
-                SidelinkMetricTile(label: "Devices", value: "\(model.devices.count)", tint: .slAccent2)
-                SidelinkMetricTile(label: "Status", value: model.isPaired ? "Connected" : "Unpaired", tint: model.isPaired ? .slSuccess : .slWarning)
+            // Three tiles in a row when they fit at their natural width; otherwise
+            // counts share a row and the connection tile gets its own, and at
+            // the largest text sizes every tile stacks.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    accountsTile
+                    devicesTile
+                    hostTile
+                }
+
+                VStack(spacing: 12) {
+                    HStack(spacing: 12) {
+                        accountsTile
+                        devicesTile
+                    }
+                    hostTile
+                }
+
+                VStack(spacing: 12) {
+                    accountsTile
+                    devicesTile
+                    hostTile
+                }
             }
         }
         .liquidPanel()
         .padding(.horizontal, 20)
     }
 
+    private var accountsTile: some View {
+        SidelinkMetricTile(label: "Apple Accounts", value: model.loadState(.accounts).number(model.accounts.count))
+    }
+
+    private var devicesTile: some View {
+        SidelinkMetricTile(label: "Devices", value: model.loadState(.devices).number(model.devices.count), tint: .slAccent2)
+    }
+
+    private var hostTile: some View {
+        SidelinkMetricTile(label: "Your computer", value: model.hostConnectionLabel, tint: model.hostReachable ? .slSuccess : .slWarning)
+    }
+
     private var helperCard: some View {
         VStack(alignment: .leading, spacing: 16) {
-            SidelinkSectionIntro(eyebrow: "Helper", title: model.isPaired ? "Connected helper" : "Pair your helper", subtitle: model.isPaired ? "Your iPhone is linked to \(model.serverName.isEmpty ? "SideLink" : model.serverName)." : "Use the desktop code first, or open the QR scanner only when it is the faster route.")
+            SidelinkSectionIntro(eyebrow: "Pairing", title: model.isPaired ? "Paired" : "Pair with Your Computer", subtitle: model.isPaired ? "This device was paired with \(model.serverName.isEmpty ? "SideLink" : model.serverName). Below you see whether it answers." : "Open SideLink on your computer and enter the code it shows, or scan the QR code.")
 
-            HStack(spacing: 12) {
+            SidelinkTileRow {
                 SidelinkStatusTile(
                     label: "Connection",
-                    value: model.sseConnected ? "Live" : (model.isPaired ? "Polling" : "Offline"),
-                    detail: model.serverName.isEmpty ? "Desktop helper" : model.serverName,
-                    tint: model.isPaired ? .slSuccess : .slWarning
+                    value: model.sseConnected ? "Connected" : model.hostConnectionLabel,
+                    detail: model.serverName.isEmpty ? "SideLink" : model.serverName,
+                    tint: model.hostReachable ? .slSuccess : .slWarning
                 )
                 SidelinkStatusTile(
                     label: "Version",
                     value: model.serverVersion.isEmpty ? "Unknown" : "v\(model.serverVersion)",
-                    detail: "Helper runtime",
+                    detail: "On your computer",
                     tint: .slAccent2
                 )
             }
@@ -118,19 +143,19 @@ struct SettingsTab: View {
             Button {
                 showPairingSheet = true
             } label: {
-                Label(model.isPaired ? "Repair With Code" : "Pair With Code", systemImage: "number")
+                Label(model.isPaired ? "Pair Again" : "Pair", systemImage: "number")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.sidelinkQuickAction)
 
             VStack(alignment: .leading, spacing: 10) {
-                Text("Discovered Servers")
+                Text("Computers on Your Network")
                     .font(.headline)
                 if model.discoveredBackends.isEmpty {
                     HStack(spacing: 10) {
                         ProgressView()
                             .controlSize(.small)
-                        Text("Scanning your local network…")
+                        Text("Looking…")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -170,9 +195,9 @@ struct SettingsTab: View {
 
     private var permissionsCard: some View {
         VStack(alignment: .leading, spacing: 16) {
-            SidelinkSectionIntro(eyebrow: "Access", title: "Permission status", subtitle: "Prime notifications and local-network access up front, then verify their state here later without guessing.")
+            SidelinkSectionIntro(eyebrow: "Permissions", title: "What SideLink May Do", subtitle: "You change these in the settings of iOS.")
 
-            HStack(spacing: 12) {
+            SidelinkTileRow {
                 SidelinkStatusTile(label: "Notify", value: permissions.notifications.statusLabel, tint: permissions.notifications.tint)
                 SidelinkStatusTile(label: "Network", value: permissions.localNetwork.statusLabel, tint: permissions.localNetwork.tint)
             }
@@ -195,67 +220,72 @@ struct SettingsTab: View {
 
     private var appleAccountsCard: some View {
         VStack(alignment: .leading, spacing: 16) {
-            SidelinkSectionIntro(eyebrow: "Apple IDs", title: "Primary signing identity", subtitle: model.isPaired ? "SideLink keeps one Apple ID as the default for installs and refreshes so the workflow never feels ambiguous." : "Pair first, then add the Apple IDs you want available for signing.")
+            SidelinkSectionIntro(eyebrow: "Apple Accounts", title: "Your Apple Accounts", subtitle: model.isPaired ? "SideLink signs your apps with them. An installed app keeps the one it was installed with." : "Pair first, then add your Apple Account.")
 
-            if model.pendingAppleAuth != nil || !model.accountsNeedingAttention.isEmpty {
+            if !model.appleCodes.isEmpty || !model.accountsNeedingAttention.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     Label(
-                        model.pendingAppleAuth != nil
-                            ? "Verification code needed for \(model.pendingAppleAuth?.appleId ?? "your Apple ID")"
-                            : "One or more Apple IDs need attention before they can sign apps reliably.",
+                        !model.appleCodes.isEmpty
+                            ? "Apple wants a code for \(model.appleCodes.count == 1 ? model.appleCodes[0].appleId : "\(model.appleCodes.count) Apple Accounts")"
+                            : model.accountToSignIn == nil
+                                ? "\(model.accountsNeedingAttention.contains { $0.status == "locked" } ? "Apple has locked your Apple Account." : "SideLink cannot sign in to your Apple Account yet.") What to do is below."
+                                : "SideLink cannot sign apps with one of your Apple Accounts until you sign in again.",
                         systemImage: "exclamationmark.shield.fill"
                     )
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Color.slWarning)
 
-                    Button {
-                        if let pending = model.pendingAppleAuth, let accountId = pending.accountId {
-                            appleSheetMode = .reauth(accountId: accountId)
-                        } else {
-                            appleSheetMode = .add
+                    // Without an open request the first account that needs its owner starts a new one.
+                    if !model.appleCodes.isEmpty {
+                        ForEach(model.appleCodes) { code in
+                            attentionButton(model.appleCodes.count == 1 ? "Enter the Code" : "Enter the Code for \(code.appleId)") { .enterCode(code, accounts: model.accounts) }
                         }
-                    } label: {
-                        Text("Finish Verification")
-                            .frame(maxWidth: .infinity)
+                    } else if let account = model.accountToSignIn {
+                        attentionButton(account.needs == "code" ? "Enter the Code" : "Sign In Again") { .signIn(to: account) }
                     }
-                    .buttonStyle(.sidelinkQuickAction(tint: .slWarning))
                 }
                 .padding(16)
                 .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
 
-            if model.accounts.isEmpty {
-                Text(model.isPaired ? "Add an Apple ID to sign and refresh apps directly from the helper." : "Pair the helper first, then add an Apple ID here.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            } else {
+            LoadedList(
+                // Without a pairing the line above says already what comes first.
+                state: model.isPaired ? model.loadState(.accounts) : .loaded,
+                isEmpty: model.accounts.isEmpty,
+                isInCard: true,
+                retry: { await model.refreshAll() }
+            ) {
                 VStack(alignment: .leading, spacing: 12) {
-                    if let primary = model.primarySigningAccount ?? model.effectiveSigningAccount {
-                        Label("Primary signing identity", systemImage: "person.crop.circle.badge.checkmark")
+                    if let primary = model.primarySigningAccount {
+                        Label("For New Installs", systemImage: "person.crop.circle.badge.checkmark")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
 
-                        HStack(alignment: .top, spacing: 12) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(Color.slAccent)
+                        SidelinkRow(alignment: .top) {
+                            HStack(alignment: .top, spacing: 12) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(Color.slAccent)
 
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(primary.appleId)
-                                    .font(.subheadline.weight(.semibold))
-                                Text("\(primary.teamName) · \(primary.accountType.capitalized)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Text("New Apple IDs stay secondary until you promote them. Installs and refreshes will keep using this identity by default.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    AddressText(primary.appleId)
+                                        .font(.subheadline.weight(.semibold))
+                                    Text(primary.teamText)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    if model.accounts.contains(where: { $0.id != primary.id && canBeChosen($0) }) {
+                                        Text("To use another one, tap Use for New Installs below.")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
                             }
 
                             Spacer()
 
-                            PillBadge(text: "Primary", color: .slAccent, small: true)
+                            PillBadge(text: "New installs", color: .slAccent, small: true)
                         }
                     } else {
-                        Text("Add and verify an Apple ID so SideLink can lock onto one primary signing identity.")
+                        Text("Choose which Apple Account new installs use.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -265,81 +295,67 @@ struct SettingsTab: View {
 
                 ForEach(model.accounts) { account in
                     VStack(alignment: .leading, spacing: 12) {
-                        HStack(alignment: .top, spacing: 12) {
-                            Image(systemName: account.id == model.primarySigningAccountId ? "checkmark.circle.fill" : "person.crop.circle")
-                                .foregroundStyle(account.id == model.primarySigningAccountId ? Color.slAccent : .secondary)
+                        SidelinkRow(alignment: .top) {
+                            HStack(alignment: .top, spacing: 12) {
+                                Image(systemName: account.id == model.primarySigningAccountId ? "checkmark.circle.fill" : "person.crop.circle")
+                                    .foregroundStyle(account.id == model.primarySigningAccountId ? Color.slAccent : .secondary)
 
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(account.appleId)
-                                    .font(.subheadline.weight(.semibold))
-                                Text("\(account.teamName) · \(account.accountType.capitalized)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    AddressText(account.appleId)
+                                        .font(.subheadline.weight(.semibold))
+                                    Text(account.teamText)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
 
                             Spacer()
 
                             VStack(alignment: .trailing, spacing: 6) {
                                 if account.id == model.primarySigningAccountId {
-                                    PillBadge(text: "Primary", color: .slAccent, small: true)
+                                    PillBadge(text: "New installs", color: .slAccent, small: true)
                                 }
-                                PillBadge(text: appleStatusLabel(for: account), color: appleStatusColor(for: account), small: true)
+                                PillBadge(text: account.statusText, color: appleStatusColor(for: account), small: true)
                             }
                         }
 
                         if let lastAuthAt = account.lastAuthAt, !lastAuthAt.isEmpty {
-                            Label("Last verified \(relativeDate(lastAuthAt))", systemImage: "clock.badge.checkmark")
+                            Label("Last signed in \(relativeDate(lastAuthAt))", systemImage: "clock.badge.checkmark")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else {
-                            Label("This Apple ID has not completed verification in SideLink yet.", systemImage: "clock.badge.exclamationmark")
+                            Label("SideLink has not signed in with this Apple Account yet.", systemImage: "clock.badge.exclamationmark")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
 
-                        HStack(spacing: 10) {
-                            if account.status == "active" && account.id != model.primarySigningAccountId {
-                                Button {
-                                    model.setPrimarySigningAccount(account.id)
-                                } label: {
-                                    Label("Use for Signing", systemImage: "checkmark.circle")
-                                        .frame(maxWidth: .infinity)
-                                }
-                                .buttonStyle(.sidelinkQuickAction(tint: .slAccent2))
-                            }
+                        if let reason = account.whyItWaits {
+                            Text(reason)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
 
-                            Button {
-                                appleSheetMode = .reauth(accountId: account.id)
-                            } label: {
-                                Label(account.status == "active" ? "Re-auth" : "Verify", systemImage: "arrow.clockwise")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.sidelinkQuickAction)
-
-                            Button(role: .destructive) {
-                                deleteConfirmation = DestructiveConfirmation(
-                                    title: "Remove Apple ID",
-                                    message: "Remove \(account.appleId)?",
-                                    buttonLabel: "Remove"
-                                ) {
-                                    Task { await model.deleteAppleAccount(account.id) }
-                                }
-                            } label: {
-                                Label("Remove", systemImage: "trash")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.sidelinkQuickAction(tint: .slDanger))
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 10) { accountActions(account) }
+                            VStack(spacing: 10) { accountActions(account) }
                         }
                     }
                     .padding(16)
                     .background((colorScheme == .dark ? Color.white.opacity(0.06) : Color.white.opacity(0.72)), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                }
+            } empty: {
+                if model.isPaired {
+                    Text("Add an Apple Account so your computer can sign apps with it.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                 }
             }
 
             Button {
                 appleSheetMode = .add
             } label: {
-                Label(model.accounts.isEmpty ? "Add Apple ID" : "Add Another Apple ID", systemImage: "person.badge.plus")
+                Label(model.accounts.isEmpty ? "Add Apple Account" : "Add Another Apple Account", systemImage: "person.badge.plus")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.sidelinkQuickAction(tint: .slAccent2))
@@ -349,9 +365,55 @@ struct SettingsTab: View {
         .padding(.horizontal, 20)
     }
 
+    private func attentionButton(_ title: String, opens mode: @escaping () -> AppleAccountSheetMode) -> some View {
+        Button {
+            appleSheetMode = mode()
+        } label: {
+            Text(title)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.sidelinkQuickAction(tint: .slWarning))
+    }
+
+    private func canBeChosen(_ account: AccountDTO) -> Bool {
+        account.status == "active" && account.id != model.primarySigningAccountId
+    }
+
+    @ViewBuilder
+    private func accountActions(_ account: AccountDTO) -> some View {
+        if canBeChosen(account) {
+            Button {
+                model.setPrimarySigningAccount(account.id)
+            } label: {
+                Label("Use for New Installs", systemImage: "checkmark.circle")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.sidelinkQuickAction(tint: .slAccent2))
+        }
+
+        if account.signInWay != .onComputer {
+            Button {
+                appleSheetMode = .signIn(to: account, pending: model.appleCode(for: account.appleId))
+            } label: {
+                Label(account.needs == "code" ? "Enter the Code" : account.status == "active" ? "Sign In Again" : "Sign In", systemImage: "arrow.clockwise")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.sidelinkQuickAction)
+        }
+
+        Button(role: .destructive) {
+            Task { await model.askToRemove(account) }
+        } label: {
+            Label("Remove", systemImage: "trash")
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.sidelinkQuickAction(tint: .slDanger))
+    }
+
     private var managementCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SidelinkSectionIntro(eyebrow: "Management", title: "Diagnostics and signing details", subtitle: "Jump into logs, App IDs, certificates, and scheduler state from one card.")
+            SidelinkSectionIntro(eyebrow: "More", title: "Look Closer", subtitle: "Logs, App IDs and certificates.")
 
             NavigationLink {
                 LogsView(model: model)
@@ -370,84 +432,46 @@ struct SettingsTab: View {
             } label: {
                 settingsLinkRow("Certificates", systemImage: "checkmark.seal")
             }
-
-            if let interval = model.config?.schedulerCheckIntervalMs {
-                HStack {
-                    Label("Scheduler", systemImage: model.config?.schedulerEnabled == true ? "play.fill" : "pause.fill")
-                    Spacer()
-                    Text("\(interval / 60_000) min")
-                        .foregroundStyle(.secondary)
-                }
-                .font(.subheadline)
-            }
         }
         .liquidPanel()
         .padding(.horizontal, 20)
     }
 
-    private var backgroundRefreshCard: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            SidelinkSectionIntro(eyebrow: "Automation", title: "Background refresh", subtitle: "Keep refreshes alive without making this screen feel like a utility form.")
-
-            Toggle(isOn: $backgroundRefreshEnabled) {
-                Label("Enable Background Refresh", systemImage: "arrow.triangle.2.circlepath")
-            }
-            .onChange(of: backgroundRefreshEnabled) { _, enabled in
-                if enabled {
-                    Task {
-                        await BackgroundRefreshCoordinator.shared.requestNotificationAuthorizationIfNeeded()
-                        BackgroundRefreshCoordinator.shared.setBackgroundRefreshEnabled(true)
-                    }
-                } else {
-                    BackgroundRefreshCoordinator.shared.setBackgroundRefreshEnabled(false)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Interval: \(backgroundRefreshIntervalMinutes) min")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Slider(
-                    value: Binding(
-                        get: { Double(backgroundRefreshIntervalMinutes) },
-                        set: { backgroundRefreshIntervalMinutes = Int($0) }
-                    ),
-                    in: 15...180,
-                    step: 15
-                )
-                .tint(.slAccent)
-            }
-            .onChange(of: backgroundRefreshIntervalMinutes) { _, _ in
-                guard backgroundRefreshEnabled else { return }
-                BackgroundRefreshCoordinator.shared.scheduleAppRefresh()
-            }
-        }
-        .liquidPanel()
-        .padding(.horizontal, 20)
+    private var automaticRenewalCard: some View {
+        AutomaticRenewalCard(model: model, askEveryMinutes: $backgroundRefreshIntervalMinutes)
+            .padding(.horizontal, 20)
     }
 
     private var currentSetupCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SidelinkSectionIntro(eyebrow: "Current Setup", title: "What SideLink will use", subtitle: "Every install defaults to one primary Apple ID and your chosen device until you deliberately change them.")
+            SidelinkSectionIntro(eyebrow: "New installs", title: "What SideLink Will Use", subtitle: "Renewals keep the Apple Account and device they have.")
 
-            if let selected = model.primarySigningAccount ?? model.effectiveSigningAccount {
-                HStack {
-                    Label("Primary Apple ID", systemImage: "person.crop.circle.badge.checkmark")
-                    Spacer()
-                    Text(selected.appleId)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
+            if let selected = model.primarySigningAccount {
+                SidelinkValueRow(title: "Apple Account", systemImage: "person.crop.circle.badge.checkmark", value: selected.appleId)
             }
 
-            if let selected = model.selectedDevice {
-                HStack {
-                    Label("Device", systemImage: "iphone")
-                    Spacer()
-                    Text(selected.name)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+            LoadedList(state: model.loadState(.devices), isEmpty: model.devices.isEmpty, isInCard: true, retry: { await model.refreshAll() }) {
+                if model.devices.count == 1, let selected = model.selectedDevice {
+                    SidelinkValueRow(title: "Device", systemImage: "iphone", value: selected.name)
+                } else {
+                    SidelinkRow(spacing: 8) {
+                        Label("Device", systemImage: "iphone")
+                        Spacer()
+                        Picker("Device for New Installs", selection: $model.selectedDeviceUdid) {
+                            if model.selectedDevice == nil {
+                                // The one that was chosen is away.
+                                Text("Choose a Device").tag(model.selectedDeviceUdid)
+                            }
+                            ForEach(model.devices) { device in
+                                Text(device.name).tag(device.id)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                    }
                 }
+            } empty: {
+                EmptyView()
             }
         }
         .liquidPanel()
@@ -456,11 +480,11 @@ struct SettingsTab: View {
 
     private var aboutCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SidelinkSectionIntro(eyebrow: "About", title: "App details", subtitle: "Versioning and platform information, presented without the default settings-list noise.")
+            SidelinkSectionIntro(eyebrow: "About", title: "This App", subtitle: "Its version, and the one of iOS.")
             aboutRow("App", "SideLink")
             aboutRow("Version", Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0")
             aboutRow("Build", Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1")
-            aboutRow("Platform", UIDevice.current.systemName + " " + UIDevice.current.systemVersion)
+            aboutRow("System", UIDevice.current.systemName + " " + UIDevice.current.systemVersion)
         }
         .liquidPanel()
         .padding(.horizontal, 20)
@@ -468,31 +492,33 @@ struct SettingsTab: View {
 
     private var connectionCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SidelinkSectionIntro(eyebrow: "Connection", title: "Reload or disconnect", subtitle: "Use these only when you actually need to re-sync or intentionally clear the pairing state.")
+            SidelinkSectionIntro(eyebrow: "Connection", title: "Load Again or Disconnect", subtitle: "Disconnecting ends the pairing on this device.")
 
             Button {
                 Task { await model.refreshAll() }
             } label: {
-                Label("Reload Data", systemImage: "arrow.clockwise")
+                Label("Load Everything Again", systemImage: "arrow.clockwise")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.sidelinkQuickAction)
-            .disabled(model.isLoading || !model.isPaired)
+            .disabled(model.isLoading)
 
             Button(role: .destructive) {
                 SidelinkHaptics.impact(.light)
                 deleteConfirmation = DestructiveConfirmation(
-                    title: "Disconnect Helper",
-                    message: "Disconnect from the SideLink server? You will need to pair again.",
+                    title: "Disconnect",
+                    message: "Disconnect this device from \(model.serverName.isEmpty ? "your computer" : model.serverName)? To come back you have to pair again.",
                     buttonLabel: "Disconnect"
                 ) {
                     model.clearPairing()
+                    Task { await model.refreshAll() }
                 }
             } label: {
-                Label("Disconnect Helper", systemImage: "link.badge.plus")
+                Label("Disconnect", systemImage: "link.badge.plus")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.sidelinkQuickAction(tint: .slDanger))
+            .disabled(model.isPairing)
         }
         .liquidPanel()
         .padding(.horizontal, 20)
@@ -523,21 +549,11 @@ struct SettingsTab: View {
         .contentShape(Rectangle())
     }
 
-    private func appleStatusLabel(for account: AccountDTO) -> String {
-        switch account.status {
-        case "active": return "Active"
-        case "requires_2fa": return "Needs Code"
-        case "session_expired": return "Expired"
-        default:
-            return account.status.replacingOccurrences(of: "_", with: " ").capitalized
-        }
-    }
-
     private func appleStatusColor(for account: AccountDTO) -> Color {
         switch account.status {
         case "active": return .slSuccess
         case "requires_2fa": return .slWarning
-        case "session_expired": return .slDanger
+        case "session_expired", "locked": return .slDanger
         default: return .slWarning
         }
     }
@@ -548,23 +564,61 @@ struct SettingsTab: View {
     }
 }
 
-private enum AppleAccountSheetMode: Identifiable {
+enum AppleAccountSheetMode: Identifiable {
     case add
-    case reauth(accountId: String)
+    /// The same form for an account that is there already.
+    case form(AccountDTO)
+    /// `opensCode` is what somebody pressed: to enter a code. Then no password goes out, whatever the list says by the time the sheet is there.
+    case reauth(accountId: String, opensCode: Bool)
+
+    /// A code that was asked for with a typed password goes on in the form. The other way signs in with the saved one.
+    static func signIn(to account: AccountDTO, pending: PendingAppleAuthContext? = nil) -> AppleAccountSheetMode {
+        let isPending = pending?.isFor(account.appleId) == true
+        if isPending && pending?.mode == .signIn || account.signInWay == .form { return .form(account) }
+        return .reauth(accountId: account.id, opensCode: isPending || account.needs == "code")
+    }
+
+    static func enterCode(_ pending: PendingAppleAuthContext, accounts: [AccountDTO]) -> AppleAccountSheetMode {
+        accounts.first { pending.isFor($0.appleId) }.map { .signIn(to: $0, pending: pending) } ?? .add
+    }
+
+    /// The open code of the account this sheet is about. `typed` is the address somebody has just signed in with here.
+    func openCode(_ codes: [PendingAppleAuthContext], accounts: [AccountDTO], typed: String?) -> PendingAppleAuthContext? {
+        if let typed { return codes.first { $0.isFor(typed) } }
+        return codes.first { code in
+            let owner = accounts.first { code.isFor($0.appleId) }?.id
+            switch self {
+            case .add: return owner == nil
+            case .form(let account): return owner == account.id
+            case .reauth(let accountId, _): return owner == accountId
+            }
+        }
+    }
+
+    /// Whose sheet it is. Nobody's yet before somebody has signed in with the form for a new one.
+    func appleId(in accounts: [AccountDTO], typed: String?) -> String? {
+        switch self {
+        case .add: return typed
+        case .form(let account): return typed ?? account.appleId
+        case .reauth(let accountId, _): return accounts.first { $0.id == accountId }?.appleId
+        }
+    }
 
     var id: String {
         switch self {
         case .add:
             return "add"
-        case .reauth(let accountId):
+        case .form(let account):
+            return "form-\(account.id)"
+        case .reauth(let accountId, _):
             return "reauth-\(accountId)"
         }
     }
 }
 
 struct PairingPayloadActions: View {
-    var title: String = "Instant Pairing"
-    var subtitle: String = "Open the pairing card on the desktop app and scan to fill the helper address and code instantly."
+    var title: String = "Scan the QR Code"
+    var subtitle: String = "SideLink on your computer shows it next to the code."
     let onScanned: (String) -> Void
     @State private var showScanner = false
 
@@ -574,17 +628,17 @@ struct PairingPayloadActions: View {
                 .font(.headline)
 
             pairingActionButton(
-                title: "Scan Desktop QR",
+                title: "Scan QR Code",
                 subtitle: subtitle,
                 systemImage: "qrcode.viewfinder",
                 tint: .slAccent,
-                disabled: !PairingQRScannerSheet.isSupported
+                disabled: !DataScannerViewController.isSupported
             ) {
                 showScanner = true
             }
 
-            if !PairingQRScannerSheet.isSupported {
-                Text("QR scanning is unavailable on this device. Use the detected helper or the 6-digit pairing code instead.")
+            if !DataScannerViewController.isSupported {
+                Text("This device cannot scan QR codes. Enter the 6-digit code instead.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -627,42 +681,39 @@ struct PairingPayloadActions: View {
 }
 
 struct PairingQRScannerSheet: View {
-    static var isSupported: Bool {
-#if canImport(VisionKit)
-        if #available(iOS 16.0, *) {
-            return DataScannerViewController.isSupported && DataScannerViewController.isAvailable
-        }
-#endif
-        return false
-    }
-
     let onPayload: (String) -> Void
+    /// Nil while iOS asks.
+    @State private var access: CameraAccess.Answer?
     @Environment(\.dismiss) private var dismiss
+
+    init(onPayload: @escaping (String) -> Void, access: CameraAccess.Answer? = nil) {
+        self.onPayload = onPayload
+        _access = State(initialValue: access)
+    }
 
     var body: some View {
         NavigationStack {
-            Group {
-                if Self.isSupported {
-                    PairingQRScannerRepresentable { payload in
-                        onPayload(payload)
-                    }
-                } else {
-                    VStack(spacing: 12) {
-                        Image(systemName: "qrcode.viewfinder")
-                            .font(.system(size: 36))
-                            .foregroundStyle(.secondary)
-                        Text("Scanner Unavailable")
-                            .font(.headline)
-                        Text("Use the detected helper or the 6-digit pairing code on this device.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(24)
+            VStack(spacing: 12) {
+                switch access {
+                case nil:
+                    ProgressView()
+                case .ready:
+                    PairingQRScannerRepresentable(onPayload: onPayload) { access = .unavailable }
+                case .notAllowed:
+                    instead(title: "SideLink May Not Use the Camera", text: "Enter the 6-digit code instead, or allow the camera in the settings of iOS.")
+                    Button("Open Settings") { PermissionCoordinator.shared.openSystemSettings() }
+                        .buttonStyle(.bordered)
+                case .unavailable:
+                    instead(title: "The Camera Did Not Start", text: "Enter the 6-digit code instead, or try again.")
+                    Button("Try Again") { Task { await ask() } }
+                        .buttonStyle(.bordered)
                 }
             }
-            .navigationTitle("Scan Pairing QR")
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .task {
+                if access == nil { await ask() }
+            }
+            .navigationTitle("Scan QR Code")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -671,14 +722,23 @@ struct PairingQRScannerSheet: View {
             }
         }
     }
+
+    private func ask() async {
+        access = nil
+        access = await CameraAccess().ask()
+    }
+
+    private func instead(title: String, text: String) -> some View {
+        NothingHere(icon: "qrcode.viewfinder", title: title, text: text)
+            .padding(.horizontal, 24)
+    }
 }
 
-#if canImport(VisionKit)
-@available(iOS 16.0, *)
 private struct PairingQRScannerRepresentable: UIViewControllerRepresentable {
     typealias UIViewControllerType = DataScannerViewController
 
     let onPayload: (String) -> Void
+    let onFailure: () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(onPayload: onPayload)
@@ -693,7 +753,12 @@ private struct PairingQRScannerRepresentable: UIViewControllerRepresentable {
             isHighlightingEnabled: true
         )
         controller.delegate = context.coordinator
-        try? controller.startScanning()
+        do {
+            try controller.startScanning()
+        } catch {
+            // Not while SwiftUI builds the view.
+            Task { onFailure() }
+        }
         return controller
     }
 
@@ -734,9 +799,8 @@ private struct PairingQRScannerRepresentable: UIViewControllerRepresentable {
         }
     }
 }
-#endif
 
-private struct PairingSheet: View {
+struct PairingSheet: View {
     @ObservedObject var model: HelperViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var pairingFocusTrigger = 0
@@ -753,47 +817,56 @@ private struct PairingSheet: View {
                     VStack(alignment: .leading, spacing: 18) {
                         VStack(alignment: .leading, spacing: 16) {
                             SidelinkSectionIntro(
-                                eyebrow: "Pair Helper",
-                                title: model.isPaired ? "Repair your connection" : "Connect with the code first",
-                                subtitle: "The desktop pairing code is now the primary path. Keep QR as an optional shortcut when the camera route is faster."
+                                eyebrow: "Pairing",
+                                title: model.isPaired ? "Pair Again" : "Pair with Your Computer",
+                                subtitle: "Open SideLink on your computer. It shows a 6-digit code and a QR code."
                             )
 
-                            HStack(spacing: 12) {
+                            SidelinkTileRow {
                                 SidelinkStatusTile(
                                     label: "Connection",
-                                    value: model.isPaired ? "Paired" : "Waiting",
-                                    detail: model.serverName.isEmpty ? "No desktop linked yet" : model.serverName,
+                                    value: model.isPaired ? "Paired" : "Not paired",
+                                    detail: model.serverName.isEmpty ? "No computer yet" : model.serverName,
                                     tint: model.isPaired ? .slSuccess : .slWarning
                                 )
                                 SidelinkStatusTile(
-                                    label: "Discovery",
-                                    value: model.discoveredBackends.isEmpty ? "Scanning" : "\(model.discoveredBackends.count) found",
-                                    detail: "Nearby desktops",
+                                    label: "Computers",
+                                    value: model.discoveredBackends.isEmpty ? "Looking" : "\(model.discoveredBackends.count) found",
+                                    detail: "On your network",
                                     tint: .slAccent2
                                 )
                             }
 
-                            Text(model.primarySigningSummary)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            if let summary = model.primarySigningSummary {
+                                Text(summary)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         .liquidPanel()
 
                         VStack(alignment: .leading, spacing: 14) {
                             SidelinkSectionIntro(
-                                eyebrow: "Recommended",
-                                title: "Direct desktop address + code",
-                                subtitle: "Choose a discovered helper or enter the desktop URL yourself, then type the 6-digit code shown on the desktop."
+                                eyebrow: "With the code",
+                                title: "Choose Your Computer and Enter Its Code",
+                                subtitle: "Tap your computer below or type its address, then enter the 6-digit code."
                             )
 
-                            TextField("Backend URL", text: $model.backendURL)
+                            TextField("Address of your computer", text: $model.backendURL)
                                 .autocorrectionDisabled()
                                 .textInputAutocapitalization(.never)
                                 .sidelinkField()
+                                .disabled(model.isPairing)
+
+                            if model.isPaired {
+                                Text("Nothing changes until your computer accepts the new code.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
 
                             if !model.discoveredBackends.isEmpty {
                                 VStack(alignment: .leading, spacing: 10) {
-                                    Text("Discovered Servers")
+                                    Text("Computers on Your Network")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(.secondary)
 
@@ -822,6 +895,7 @@ private struct PairingSheet: View {
                                         }
                                         .buttonStyle(.plain)
                                         .sidelinkInsetPanel()
+                                        .disabled(model.isPairing)
                                     }
                                 }
                             }
@@ -829,20 +903,20 @@ private struct PairingSheet: View {
                             PairingCodeEntryView(code: $model.pairingCode, onSubmit: {
                                 Task {
                                     localError = nil
-                                    await model.pair()
-                                    if model.isPaired {
+                                    let didPair = await model.pair()
+                                    if didPair {
                                         dismiss()
                                     } else {
                                         localError = model.errorMessage
                                     }
                                 }
-                            }, isLoading: model.isLoading, autoFocus: false, focusTrigger: pairingFocusTrigger, showsHeader: false, buttonTitle: "Pair helper")
+                            }, isLoading: model.isLoading || model.isPairing, autoFocus: false, focusTrigger: pairingFocusTrigger, showsHeader: false, buttonTitle: "Pair")
                         }
                         .liquidPanel()
 
                         PairingPayloadActions(
-                            title: "Optional QR handoff",
-                            subtitle: "Use this only when you want SideLink to read the backend URL and code in one scan."
+                            title: "Scan the QR Code",
+                            subtitle: "It holds the address of your computer and the code."
                         ) { payload in
                             Task {
                                 localError = nil
@@ -855,9 +929,11 @@ private struct PairingSheet: View {
                             }
                         }
                         .liquidPanel()
+                        .disabled(model.isPairing)
 
                         if let error = localError {
                             Label(error, systemImage: "exclamationmark.triangle.fill")
+                                .labelStyle(.sidelinkMessage)
                                 .font(.footnote.weight(.semibold))
                                 .foregroundStyle(Color.slDanger)
                                 .padding(16)
@@ -869,7 +945,7 @@ private struct PairingSheet: View {
                     .padding(.vertical, 18)
                 }
             }
-            .navigationTitle("Pair Helper")
+            .navigationTitle("Pair")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -889,24 +965,26 @@ private extension SettingsTab {
         tint: Color,
         action: @escaping () -> Void
     ) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: icon)
-                .foregroundStyle(tint)
-                .font(.title3)
-                .frame(width: 28)
+        SidelinkRow {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .foregroundStyle(tint)
+                    .font(.title3)
+                    .frame(minWidth: 28)
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                Text(state.statusLabel)
-                    .font(.caption)
-                    .foregroundStyle(state.tint)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                    Text(state.statusLabel)
+                        .font(.caption)
+                        .foregroundStyle(state.tint)
+                }
             }
 
             Spacer()
 
             Button(state.actionLabel) {
-                if state == .denied || state == .disabled {
+                if state == .denied {
                     permissions.openSystemSettings()
                 } else {
                     action()
@@ -921,55 +999,92 @@ private extension SettingsTab {
     }
 }
 
-private struct AppleAccountSheet: View {
+struct AppleAccountSheet: View {
     @ObservedObject var model: HelperViewModel
     let mode: AppleAccountSheetMode
     @Environment(\.dismiss) private var dismiss
     @State private var appleId = ""
     @State private var password = ""
     @State private var twoFACode = ""
+    @State private var codePress: AppleCodePress?
     @State private var startedReauth = false
+    /// The address of the last sign-in from this form, or of the code it opened with.
+    @State private var typed: String?
+
+    init(model: HelperViewModel, mode: AppleAccountSheetMode, typed: String? = nil) {
+        self.model = model
+        self.mode = mode
+        _typed = State(initialValue: typed)
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 if let pending = pendingContext {
-                    Section("Two-Factor Authentication") {
-                        Text("Finish verifying \(pending.appleId) to use it for signing in SideLink.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                    Section(header: Text("Code from Apple").foregroundStyle(Color.slMuted)) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(pending.appleId)
+                                .font(.headline)
+                            Text(pending.codeHint ?? "Enter the 6-digit code from Apple.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            if let news = pending.news {
+                                Text(news)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .accessibilityElement(children: .combine)
+
+                        // Next to the field, because the number pad covers the end of the form.
+                        if let problem = problem ?? pending.codeProblem {
+                            Label(problem, systemImage: "exclamationmark.triangle")
+                                .labelStyle(.sidelinkMessage)
+                                .font(.footnote)
+                                .foregroundStyle(Color.slDanger)
+                        }
 
                         TextField("123456", text: $twoFACode)
                             .keyboardType(.numberPad)
                             .textInputAutocapitalization(.never)
-
-                        if let authType = pending.authType, !authType.isEmpty {
-                            Text("Verification method: \(authType)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                            .accessibilityLabel("Code from Apple")
 
                         Button {
                             Task {
-                                await model.submitPendingAppleAccount2FA(code: twoFACode)
-                                if model.pendingAppleAuth == nil {
+                                await model.submitAppleCode(twoFACode, for: pending.appleId)
+                                if pendingContext == nil, problem == nil {
                                     dismiss()
                                 }
                             }
                         } label: {
-                            Label("Verify Apple ID", systemImage: "checkmark.shield")
+                            Label(pending.work?.kind == .checksCode ? "Checking…" : "Submit Code", systemImage: "checkmark.shield")
                                 .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(twoFACode.trimmingCharacters(in: .whitespacesAndNewlines).count != 6 || model.isLoading)
+                        .sidelinkProminentButton()
+                        .disabled(twoFACode.trimmingCharacters(in: .whitespacesAndNewlines).count != 6 || pending.work != nil)
+
                     }
-                } else if case .reauth(let accountId) = mode {
-                    Section("Re-authenticate Apple ID") {
+
+                    Section(header: Text("No code?").foregroundStyle(Color.slMuted)) {
+                        Button(pending.work?.kind == .asksForCode ? "Sending…" : "Send a New Code") {
+                            requestCode()
+                        }
+                        .disabled(pending.work != nil)
+
+                        ForEach(pending.trustedPhoneNumbers) { phone in
+                            Button("Send an SMS to \(phone.numberWithDialCode)") {
+                                requestCode(phoneId: phone.id)
+                            }
+                            .disabled(pending.work != nil)
+                        }
+                    }
+                } else if case .reauth(let accountId, _) = mode {
+                    Section(header: Text("Sign In to Apple Again").foregroundStyle(Color.slMuted)) {
                         if let account = model.accounts.first(where: { $0.id == accountId }) {
                             Text(account.appleId)
                                 .font(.headline)
                             if let lastAuthAt = account.lastAuthAt, !lastAuthAt.isEmpty {
-                                Text("Last verified \(relativeDate(lastAuthAt)). Re-authentication refreshes the Apple session before new installs or refreshes.")
+                                Text("Last signed in \(relativeDate(lastAuthAt)). SideLink needs this for installs and renewals.")
                                     .font(.footnote)
                                     .foregroundStyle(.secondary)
                             }
@@ -978,36 +1093,38 @@ private struct AppleAccountSheet: View {
                         if model.isLoading {
                             HStack(spacing: 12) {
                                 ProgressView()
-                                Text("Checking whether Apple needs a verification code…")
+                                Text("Asking Apple whether it wants a code…")
                                     .foregroundStyle(.secondary)
                             }
                         } else {
                             Button {
-                                Task { await beginReauth(accountId: accountId, forceRestart: true) }
+                                Task { await signInAgain(accountId) }
                             } label: {
-                                Label("Request Verification Code", systemImage: "arrow.clockwise")
+                                Label("Sign In Again", systemImage: "arrow.clockwise")
                                     .frame(maxWidth: .infinity)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .sidelinkProminentButton()
                         }
                     }
                 } else {
-                    Section("Apple ID Sign In") {
+                    Section(header: Text("Sign In to Apple").foregroundStyle(Color.slMuted)) {
                         TextField("name@example.com", text: $appleId)
                             .textInputAutocapitalization(.never)
                             .keyboardType(.emailAddress)
                             .autocorrectionDisabled()
+                            .accessibilityLabel("Apple Account")
 
                         SecureField("Password", text: $password)
 
-                        Text("The first verified Apple ID becomes your primary signing identity. Later Apple IDs stay available until you intentionally promote them.")
+                        Text(formNote)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
 
                         Button {
                             Task {
+                                typed = appleId.trimmingCharacters(in: .whitespacesAndNewlines)
                                 await model.signInAppleAccount(appleId: appleId, password: password)
-                                if model.pendingAppleAuth == nil, model.errorMessage == nil {
+                                if pendingContext == nil, problem == nil {
                                     dismiss()
                                 }
                             }
@@ -1015,14 +1132,15 @@ private struct AppleAccountSheet: View {
                             Label("Sign In", systemImage: "person.badge.key")
                                 .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .sidelinkProminentButton()
                         .disabled(appleId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty || model.isLoading)
                     }
                 }
 
-                if let error = model.errorMessage {
+                if pendingContext == nil, let error = problem {
                     Section {
                         Label(error, systemImage: "exclamationmark.triangle")
+                            .labelStyle(.sidelinkMessage)
                             .foregroundStyle(Color.slDanger)
                             .font(.footnote)
                     }
@@ -1037,37 +1155,73 @@ private struct AppleAccountSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+        // Somebody has signed in with the code elsewhere. When it is just over, the message stays here.
+        .onChange(of: pendingContext?.requestId) { before, now in
+            if before != nil, now == nil, problem == nil { dismiss() }
+        }
+        // It goes on being about this account when the code is over, so it can say so and has the address ready.
+        .onChange(of: pendingContext?.appleId, initial: true) { _, now in
+            guard let now, case .add = mode else { return }
+            typed = now
+            if appleId.isEmpty { appleId = now }
+        }
+        .onChange(of: pendingContext?.code) { before, now in
+            guard let before, let now else { return }
+            twoFACode = AppleCodePress.left(of: twoFACode, from: before, to: now, after: codePress)
+        }
+        // Somebody has read it here.
+        .onDisappear {
+            guard let appleId = mode.appleId(in: model.accounts, typed: typed) else { return }
+            model.appleSignInProblems[PendingAppleAuthContext.key(of: appleId)] = nil
+        }
         .task {
-            if case .reauth(let accountId) = mode {
-                await beginReauth(accountId: accountId, forceRestart: false)
+            if case .form(let account) = mode, appleId.isEmpty { appleId = account.appleId }
+            if case .reauth(let accountId, let opensCode) = mode, !startedReauth {
+                startedReauth = true
+                await signInAgain(accountId, onlyOpensCode: opensCode)
             }
         }
     }
 
-    private var pendingContext: PendingAppleAuthContext? {
-        guard let pending = model.pendingAppleAuth else { return nil }
-        switch mode {
-        case .add:
-            return pending.mode == .signIn ? pending : nil
-        case .reauth(let accountId):
-            return pending.mode == .reauth && pending.accountId == accountId ? pending : nil
+    /// The code before it stops working, so it goes when the new one is there. An older computer does not count them.
+    private func requestCode(phoneId: Int? = nil) {
+        guard let pending = pendingContext, pending.work == nil else { return }
+        let typed = twoFACode
+        codePress = AppleCodePress(on: pending.code, typed: typed)
+        Task {
+            await model.requestNewAppleCode(for: pending.appleId, phoneId: phoneId)
+            // None came, so nobody waits here any more.
+            if let now = pendingContext, now.code == pending.code, now.work == nil { codePress = nil }
+            if pending.codesSent == nil, problem == nil, twoFACode == typed { twoFACode = "" }
         }
+    }
+
+    private var pendingContext: PendingAppleAuthContext? {
+        mode.openCode(model.appleCodes, accounts: model.accounts, typed: typed)
+    }
+
+    /// Only about the account of this sheet.
+    private var problem: String? {
+        model.appleSignInProblem(for: pendingContext?.appleId ?? mode.appleId(in: model.accounts, typed: typed))
     }
 
     private var navigationTitle: String {
         switch mode {
         case .add:
-            return pendingContext == nil ? "Add Apple ID" : "Verify Apple ID"
-        case .reauth:
-            return pendingContext == nil ? "Re-authenticate" : "Enter Verification Code"
+            return pendingContext == nil ? "Add Apple Account" : "Code from Apple"
+        case .form, .reauth:
+            return pendingContext == nil ? "Sign In Again" : "Code from Apple"
         }
     }
 
-    private func beginReauth(accountId: String, forceRestart: Bool) async {
-        guard forceRestart || !startedReauth else { return }
-        startedReauth = true
-        await model.reauthenticateAppleAccount(accountId: accountId)
-        if model.pendingAppleAuth == nil, model.errorMessage == nil {
+    private var formNote: String {
+        if case .form(let account) = mode { return account.whyItWaits ?? "Enter the password you use at Apple now." }
+        return "New installs use the first Apple Account you add. You can change that in Settings."
+    }
+
+    private func signInAgain(_ accountId: String, onlyOpensCode: Bool = false) async {
+        await model.reauthenticateAppleAccount(accountId: accountId, onlyOpensCode: onlyOpensCode)
+        if pendingContext == nil, problem == nil {
             dismiss()
         }
     }

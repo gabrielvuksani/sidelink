@@ -1,0 +1,33 @@
+{
+  "name": "sidelink",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Put your own apps on your iPhone from your computer, and keep them working.",
+  "author": {
+    "name": "Gabriel Vuksani",
+    "email": "gabrielvuksani@users.noreply.github.com"
+  },
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/gabrielvuksani/sidelink",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gabrielvuksani/sidelink.git"
+  },
+  "keywords": [
+    "ios",
+    "ipa",
+    "iphone",
+    "sideload"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "sidelink": "sidelink.js"
+  },
+  "files": [
+    "sidelink.js",
+    "lib",
+    "downloads.json"
+  ]
+}

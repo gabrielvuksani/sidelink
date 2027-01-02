@@ -1,0 +1,2 @@
+The package says GPL-3.0-or-later and carries no licence file. The text of
+that licence is printed in this file under pymobiledevice3.

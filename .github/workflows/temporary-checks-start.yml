@@ -1,0 +1,461 @@
+name: Temporary checks start
+on:
+  push:
+    branches: [temporary-checks-start]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: temporary-checks-start-${{ github.sha }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+env:
+  PYTHONUTF8: '1'
+  SIDELINK_DISABLE_KEYCHAIN: '1'
+  # An earlier run whose downloads are used again, when only the starter or the checks have changed.
+  DOWNLOADS_OF: '53318049380'
+jobs:
+
+  build:
+    name: Build (${{ matrix.runner }})
+    if: false
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22.23.1'
+          cache: npm
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.11'
+      - name: No connection to Apple from here
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then printf '\r\n127.0.0.1 gsa.apple.com\r\n::1 gsa.apple.com\r\n' >> /c/Windows/System32/drivers/etc/hosts; ipconfig //flushdns
+          else printf '127.0.0.1 gsa.apple.com\n::1 gsa.apple.com\n' | sudo tee -a /etc/hosts; fi
+      - name: Python programs of an earlier run
+        id: python
+        uses: actions/cache/restore@v4
+        with:
+          path: python-bundle/dist
+          key: programs-${{ matrix.runner }}-${{ hashFiles('python-bundle/**', 'scripts/*.py') }}
+      - name: Build Python programs
+        if: steps.python.outputs.cache-hit != 'true'
+        run: python python-bundle/build.py --onedir
+      - uses: actions/cache/save@v4
+        if: steps.python.outputs.cache-hit != 'true'
+        with:
+          path: python-bundle/dist
+          key: ${{ steps.python.outputs.cache-primary-key }}
+      - name: Install dependencies
+        run: npm exec --yes --package=npm@11.17.0 -- npm ci --ignore-scripts && npm rebuild better-sqlite3 keytar
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: sidelink-helper
+          path: helper/
+          run-id: '53248010763'
+          github-token: ${{ github.token }}
+      - run: npm run build
+      - name: Build the download
+        run: node scripts/npx/build-download.cjs
+      - name: Start it once
+        run: node scripts/npx/check-download.cjs dist/npx/*.tar.gz
+      - name: Where the records of phones go
+        if: ${{ !cancelled() }}
+        run: python -m pip install -q pymobiledevice3==11.16.3 && node temporary-checks/phone-folder.cjs
+      - name: A real signature with its work in a folder like the one npx uses
+        if: ${{ !cancelled() && runner.os == 'macOS' && runner.arch == 'ARM64' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/é 你/Application Support/sidelink/programs/tmp"
+          TMPDIR="$RUNNER_TEMP/é 你/Application Support/sidelink/programs/tmp" npx tsx scripts/check-mac-signing.ts
+      - name: The docs
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: npm run docs:build && npx tsc --noEmit && npx tsc --noEmit -p src/client/tsconfig.json
+      - name: Tests of the starter
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/npx-starter.test.ts tests/only-one.test.ts tests/web-start.test.ts tests/paths.test.ts tests/device-discovery.test.ts tests/dashboard-recovery.test.ts tests/npx-sign-node.test.ts tests/keychain-wait.test.ts
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: sidelink-npx-${{ matrix.runner }}
+          path: dist/npx/*.tar.gz
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+  starter:
+    name: The npm package
+    needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22.23.1'
+      - run: npm exec --yes --package=npm@11.17.0 -- npm ci --ignore-scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: sidelink-npx-*
+          merge-multiple: true
+          path: files/
+          run-id: ${{ env.DOWNLOADS_OF || github.run_id }}
+          github-token: ${{ github.token }}
+      - run: node -e "const { describe, makeStarter } = require('./scripts/npx/pack-starter.cjs'), all = {}; for (const name of require('fs').readdirSync('files')) { const system = name.match(/-([a-z0-9]+-[a-z0-9]+).tar.gz$/)[1]; all[system] = describe('files/' + name, system, 'http://127.0.0.1:8765'); } makeStarter('dist/npx/starter', all)" && (cd dist/npx && npm pack ./starter) && tar -xOf dist/npx/sidelink-[0-9]*.tgz package/downloads.json package/package.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: starter
+          path: dist/npx/sidelink-[0-9]*.tgz
+          retention-days: 3
+          if-no-files-found: error
+
+  person:
+    name: Person (${{ matrix.runner }})
+    needs: starter
+    if: ${{ !cancelled() && needs.starter.result == 'success' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest]
+    env:
+      CHECK_FILES: ${{ github.workspace }}/files
+      CHECK_PICTURES: ${{ github.workspace }}/pictures
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with: { node-version: '18', package-manager-cache: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with: { node-version: '20', package-manager-cache: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with: { node-version: '22', package-manager-cache: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with: { node-version: '24', package-manager-cache: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with: { node-version: '26', package-manager-cache: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: sidelink-npx-${{ matrix.runner }}
+          path: files/
+          run-id: ${{ env.DOWNLOADS_OF || github.run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: starter
+          path: files/
+      - name: What a desktop has
+        run: |
+          mkdir -p pictures
+          if [ "$RUNNER_OS" = macOS ]; then csrutil status; sudo sysctl -w vm.cs_force_kill=1 vm.cs_force_hard=1; fi  # A normal Mac checks signatures, GitHub's do not.
+          if [ "$RUNNER_OS" = Windows ]; then python -m pip install -q pywinpty; fi
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -qq && sudo apt-get install -y -qq gnome-keyring libsecret-tools desktop-file-utils libglib2.0-bin dbus-x11 > /dev/null; fi
+      - name: The key in the next versions
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: python temporary-checks/newer.py
+      - name: The oldest macOS for the native parts
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          mkdir parts && tar -xzf files/sidelink-npx-*.tar.gz -C parts
+          find parts -type f \( -name '*.node' -o -name SideLink -o -name 'sidelink-*' -o -name '*.dylib' -o -name '*.so' \) | while read -r file; do
+            oldest=$(vtool -show-build "$file" 2>/dev/null | grep -E '^ *(minos|version) ' | tr -s ' ' | sort -u | tr '\n' ' ' || true)
+            who=$(codesign -dv "$file" 2>&1 | grep -E '^(TeamIdentifier|Signature)|not signed' | sed 's/.*: //' | tr '\n' ' ' || true)
+            echo "${file#parts/}: $oldest| $who"
+            for number in $(vtool -show-build "$file" 2>/dev/null | grep -E '^ *minos ' | awk '{print $2}'); do [ "${number%%.*}" -le 13 ] || { echo "  NEEDS A NEWER macOS THAN 13"; touch too-new; }; done
+          done
+          [ -e parts/SideLink ] && [ ! -e too-new ]
+          rm -rf parts
+      - name: The start at login from a folder with letters like é
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: python temporary-checks/scenes.py login
+      - name: What can go wrong
+        if: ${{ !cancelled() }}
+        run: |
+          codes=0; pids=(); scenes="held refused"
+          for scene in $scenes; do python temporary-checks/scenes.py $scene > "scene-$scene.txt" 2>&1 & pids+=($!); if [ "$RUNNER_OS$RUNNER_ARCH" = macOSX64 ]; then wait $! || true; else while [ "$(jobs -rp | wc -l)" -ge 3 ]; do sleep 1; done; fi; done
+          for pid in "${pids[@]}"; do wait "$pid" || codes=1; done
+          # One computer has one start at login, and "people" uses it too.
+          last=
+          # "gap" starts 150 programs at once, so nothing else may run beside it.
+          for scene in $last; do python temporary-checks/scenes.py $scene > scene-$scene.txt 2>&1 || codes=1; done
+          for scene in $scenes $last; do echo "=================== $scene"; cat "scene-$scene.txt"; done; exit $codes
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: pictures-${{ matrix.runner }}
+          path: |
+            pictures/
+            *.txt
+          retention-days: 7
+
+  desktop:
+    if: false
+    name: Beside the desktop app (${{ matrix.runner }})
+    needs: starter
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-latest, old: sidelink-win, electron: '--win' }
+          - { runner: ubuntu-24.04, old: sidelink-linux, electron: '--linux' }
+    env:
+      CHECK_FILES: ${{ github.workspace }}/files
+      CHECK_PICTURES: ${{ github.workspace }}/pictures
+    steps: &desktop
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22.23.1'
+          cache: npm
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: 'sidelink-npx-${{ matrix.runner }}', path: files/, run-id: '${{ env.DOWNLOADS_OF || github.run_id }}', github-token: '${{ github.token }}' }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: starter, path: files/ }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: sidelink-helper, path: helper/, run-id: '53248010763', github-token: '${{ github.token }}' }
+      - uses: actions/cache/restore@v4
+        with:
+          path: python-bundle/dist
+          key: programs-${{ matrix.runner }}-${{ hashFiles('python-bundle/**', 'scripts/*.py') }}
+          fail-on-cache-miss: true
+      - name: What a desktop has
+        run: |
+          mkdir -p pictures
+          if [ "$RUNNER_OS" = macOS ]; then csrutil status; sudo sysctl -w vm.cs_force_kill=1 vm.cs_force_hard=1; fi  # A normal Mac checks signatures, GitHub's do not.
+          if [ "$RUNNER_OS" = Windows ]; then python -m pip install -q pywinpty; fi
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq gnome-keyring libsecret-tools dbus-x11 xvfb imagemagick xdotool > /dev/null
+          fi
+          echo "OLD_APP=$(bash temporary-checks/app-before.sh | tail -1)" >> "$GITHUB_ENV"
+      - name: The app of before
+        run: |
+          echo "$OLD_APP"
+          if [ "$RUNNER_OS" = Linux ]; then xvfb-run --auto-servernum --server-args="-screen 0 1280x1024x24" dbus-run-session -- bash -c 'printf pw | gnome-keyring-daemon --unlock --components=secrets > /dev/null && sleep 1 && python temporary-checks/desktop.py old "$OLD_APP"'
+          else python temporary-checks/desktop.py old "$OLD_APP"; fi
+      - name: Build the app of now
+        if: ${{ !cancelled() }}
+        run: |
+          npm exec --yes --package=npm@11.17.0 -- npm ci --ignore-scripts
+          node node_modules/electron/install.js
+          npm run desktop:deps && npm run build
+          npm exec --offline -- electron-builder ${{ matrix.electron }} --dir --publish never
+          ls dist
+      - name: The app of now
+        if: ${{ !cancelled() }}
+        run: |
+          app=$(ls -d dist/linux-unpacked/sidelink dist/win-unpacked/SideLink.exe dist/mac*/SideLink.app/Contents/MacOS/SideLink 2>/dev/null | head -1 || true); app=$(python -c "import os,sys; print(os.path.abspath(sys.argv[1]))" "$app"); export NEW_APP="$app"; echo "$NEW_APP"
+          if [ "$RUNNER_OS" = Linux ]; then xvfb-run --auto-servernum --server-args="-screen 0 1280x1024x24" dbus-run-session -- bash -c 'printf pw | gnome-keyring-daemon --unlock --components=secrets > /dev/null && sleep 1 && python temporary-checks/desktop.py new "$NEW_APP"'
+          else python temporary-checks/desktop.py new "$NEW_APP"; fi
+      - name: While macOS waits for an answer
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          mkdir "$RUNNER_TEMP/parts" && tar -xzf files/sidelink-npx-*.tar.gz -C "$RUNNER_TEMP/parts"
+          python temporary-checks/hangs.py "$(ls -d "$PWD"/dist/mac*/SideLink.app/Contents/MacOS/SideLink)" "$RUNNER_TEMP/parts"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: desktop-${{ matrix.runner }}
+          path: pictures/
+          retention-days: 7
+
+  desktop-mac:
+    if: false
+    name: Beside the desktop app (${{ matrix.runner }})
+    needs: [starter, person]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        include:
+          - { runner: macos-26, old: sidelink-mac-arm64, electron: '--mac --arm64' }
+    env:
+      CHECK_FILES: ${{ github.workspace }}/files
+      CHECK_PICTURES: ${{ github.workspace }}/pictures
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps: *desktop
+
+  older-mac:
+    if: false
+    name: An older macOS (macos-15)
+    needs: [starter, person]
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      CHECK_FILES: ${{ github.workspace }}/files
+      CHECK_PICTURES: ${{ github.workspace }}/pictures
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with: { python-version: '3.13' }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with: { node-version: '26' }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: sidelink-npx-macos-26, path: files/, run-id: '${{ env.DOWNLOADS_OF || github.run_id }}', github-token: '${{ github.token }}' }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: starter, path: files/ }
+      - run: |
+          csrutil status; sudo sysctl -w vm.cs_force_kill=1 vm.cs_force_hard=1  # A normal Mac checks signatures, GitHub's do not.
+          mkdir -p pictures && python temporary-checks/whole.py
+      - if: ${{ !cancelled() }}
+        run: bash temporary-checks/side-by-side.sh refused mixed names windows people && python temporary-checks/scenes.py gap
+      - if: ${{ !cancelled() }}
+        run: python temporary-checks/newer.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with: { name: pictures-macos-15, path: pictures/, retention-days: 7 }
+
+  pages:
+    if: false
+    name: Pages
+    needs: starter
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CHECK_FILES: ${{ github.workspace }}/files
+      CHECK_PICTURES: ${{ github.workspace }}/pictures
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with: { node-version: '22.23.1', cache: npm }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: sidelink-npx-ubuntu-24.04, path: files/, run-id: '${{ env.DOWNLOADS_OF || github.run_id }}', github-token: '${{ github.token }}' }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: starter, path: files/ }
+      - run: npm exec --yes --package=npm@11.17.0 -- npm ci --ignore-scripts && npm run docs:build && npx tsc --noEmit && python3 -m pip install -q --break-system-packages selenium && python3 temporary-checks/pages.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with: { name: pages, path: pictures/, retention-days: 7 }
+
+  texts:
+    if: false
+    name: Texts (${{ matrix.runner }})
+    needs: starter
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest]
+    env:
+      CHECK_FILES: ${{ github.workspace }}/files
+      CHECK_PICTURES: ${{ github.workspace }}/pictures
+    steps: &texts
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with: { python-version: '3.13' }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with: { node-version: '24' }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: 'sidelink-npx-${{ matrix.runner }}', path: files/, run-id: '${{ env.DOWNLOADS_OF || github.run_id }}', github-token: '${{ github.token }}' }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: starter, path: files/ }
+      - run: if [ "$RUNNER_OS" = Windows ]; then python -m pip install -q pywinpty; fi; if [ "$RUNNER_OS" = macOS ]; then sudo sysctl -w vm.cs_force_kill=1 vm.cs_force_hard=1; fi; bash temporary-checks/widths.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with: { name: 'texts-${{ matrix.runner }}', path: pictures/, retention-days: 7 }
+
+  older-app:
+    if: false
+    name: A folder made by 0.8.6 (${{ matrix.runner }})
+    needs: starter
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest]
+    env:
+      CHECK_FILES: ${{ github.workspace }}/files
+      CHECK_PICTURES: ${{ github.workspace }}/pictures
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with: { python-version: '3.13' }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with: { node-version: '24' }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: 'sidelink-npx-${{ matrix.runner }}', path: files/, run-id: '${{ env.DOWNLOADS_OF || github.run_id }}', github-token: '${{ github.token }}' }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: starter, path: files/ }
+      - run: |
+          mkdir -p pictures
+          if [ "$RUNNER_OS" = Windows ]; then python -m pip install -q pywinpty; else sudo apt-get update -qq && sudo apt-get install -y -qq gnome-keyring libsecret-tools dbus-x11 > /dev/null; fi
+          env -u SIDELINK_DISABLE_KEYCHAIN bash temporary-checks/older.sh
+
+  texts-mac:
+    if: false
+    name: Texts (${{ matrix.runner }})
+    needs: [starter, desktop-mac, older-mac]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26]
+    env:
+      CHECK_FILES: ${{ github.workspace }}/files
+      CHECK_PICTURES: ${{ github.workspace }}/pictures
+    steps: *texts
+
+  python:
+    if: false
+    name: The Python tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with: { python-version: '3.11' }
+      - run: |
+          python -m pip install -q --require-hashes -r python-bundle/requirements-bootstrap.lock
+          python -m pip install -q --no-build-isolation --require-hashes -r python-bundle/requirements.lock
+          python -m unittest discover -s tests/python
+
+  suite:
+    name: Every test (${{ matrix.runner }}, part ${{ matrix.part }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    if: false
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest]
+        part: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22.23.1'
+          cache: npm
+      - run: npm exec --yes --package=npm@11.17.0 -- npm ci --ignore-scripts && npm rebuild better-sqlite3 && node node_modules/electron/install.js
+      - run: npx vitest run --shard=${{ matrix.part }}/2

@@ -2,3 +2,101 @@ SideLink
 Copyright 2025 Gabriel Vuksani
 
 This product includes software developed for the SideLink project and distributed under the Apache License, Version 2.0.
+
+
+The bundled Python programs
+---------------------------
+
+The packaged desktop app comes with two separate programs. SideLink starts each
+as its own process, and they only pass text to each other through its arguments,
+input and output. They have their own licenses, and SideLink stays under
+Apache-2.0. There are two because some of their parts may not be in one program.
+
+
+sidelink-identity makes the machine identity Apple asks for when you sign in.
+
+Its main part is unicorn 2.1.4, GPL-2.0.
+Source: https://pypi.org/project/unicorn/2.1.4/
+Project: https://github.com/unicorn-engine/unicorn
+
+This part is in it too. It asks for no notice.
+
+- pyinstaller 6.21.0: GPL-2.0-or-later, with an exception for programs built with it
+  https://pypi.org/project/pyinstaller/6.21.0/
+
+How it runs Apple's library follows os-findmy-e by sacca, under MIT. Python is the
+only other part. OpenSSL is not in it, because GPL-2.0 does not allow that. The
+program makes no connections. SideLink sends the requests.
+https://github.com/sacca97/os-findmy-e/tree/374d83854f657a7fdca45f813387d99d491db0e2
+
+Apple's library does not come with SideLink. Your computer fetches it from Apple
+when you first sign in. It is part of iTunes 12.8.3 for Mac and belongs to Apple.
+
+
+sidelink-python does the Apple sign-in and talks to your phone.
+
+Its main part is pymobiledevice3 11.16.3, GPL-3.0-or-later.
+Source: https://pypi.org/project/pymobiledevice3/11.16.3/
+Project: https://github.com/doronz88/pymobiledevice3
+
+These parts also ask for a notice. Each link has the source for that version.
+
+- developer-disk-image 0.3.0: GPL-3.0-or-later
+  https://pypi.org/project/developer-disk-image/0.3.0/
+- ipsw-parser 1.7.3: GPL-3.0-or-later
+  https://pypi.org/project/ipsw-parser/1.7.3/
+- opack2 0.0.1: GPL-3.0-or-later
+  https://pypi.org/project/opack2/0.0.1/
+- parameter-decorators 0.0.2: GPL-3.0
+  https://pypi.org/project/parameter-decorators/0.0.2/
+- pmd-net-addr 0.0.3: GPL-3.0-or-later
+  https://pypi.org/project/pmd-net-addr/0.0.3/
+- pmd-net-proto 0.0.3: GPL-3.0-or-later
+  https://pypi.org/project/pmd-net-proto/0.0.3/
+- pmd-pytcp 0.3.7: GPL-3.0-or-later
+  https://pypi.org/project/pmd-pytcp/0.3.7/
+- pycrashreport 2.0.0: GPL-3.0-or-later
+  https://pypi.org/project/pycrashreport/2.0.0/
+- pygnuutils 0.1.1: GPL-3.0-or-later
+  https://pypi.org/project/pygnuutils/0.1.1/
+- pyiosbackup 0.2.4: GPL-3.0-or-later
+  https://pypi.org/project/pyiosbackup/0.2.4/
+- pytun-pmd3 3.0.3: GPL-3.0-or-later, from an MIT original
+  https://pypi.org/project/pytun-pmd3/3.0.3/
+- remotezip2 0.0.2: GPL-3.0 in its package data, MIT in the license text it carries
+  https://pypi.org/project/remotezip2/0.0.2/
+- pylzss 0.3.4: LGPL-3.0
+  https://pypi.org/project/pylzss/0.3.4/
+- certifi 2026.6.17: MPL-2.0
+  https://pypi.org/project/certifi/2026.6.17/
+- tqdm 4.69.0: MPL-2.0 and MIT
+  https://pypi.org/project/tqdm/4.69.0/
+- pyinstaller 6.21.0: GPL-2.0-or-later, with an exception for programs built with it,
+  so it is only named here
+  https://pypi.org/project/pyinstaller/6.21.0/
+
+Every other part is under a permissive license such as MIT, BSD, Apache-2.0,
+ISC or PSF.
+
+
+Both programs also contain Python 3.11 and libraries that come with it. OpenSSL is
+one of them, and only in sidelink-python. Their terms are at
+https://docs.python.org/3/license.html and do not come with the app as text. For
+every other part the full license text is in sidelink-identity-LICENSES.txt and
+sidelink-python-LICENSES.txt, next to the programs inside the app.
+
+On Linux, sidelink-python also contains libgcc, libstdc++ and libobjc from GCC.
+They are under GPL-3.0-or-later, with an exception for programs built with them.
+Source: https://launchpad.net/ubuntu/+source/gcc-14
+
+Each release offers the source packages of the parts under a GNU license in
+sidelink-gnu-sources.zip. To build the programs yourself, run
+"npm run python:bundle". The exact versions are in
+python-bundle/requirements-identity-build.lock and
+python-bundle/requirements-build.lock.
+
+Running SideLink from source installs the same parts from PyPI instead.
+
+What "npx sidelink" downloads has the same programs, with their license texts in
+its folder python, and Node.js with its own in node-LICENSE.txt. On a Mac, that
+copy of Node.js has a signature made for SideLink.

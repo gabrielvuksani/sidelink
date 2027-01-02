@@ -1,5 +1,6 @@
 export {
   startInstallPipeline,
+  awaitJobTerminal,
   getJob,
   listJobs,
   recoverStalledJobs,
@@ -9,5 +10,6 @@ export {
   getJobLogs,
   submitJobTwoFA,
   isJobWaitingFor2FA,
+  withDeviceLock,
 } from './pipeline';
 export type { PipelineDeps } from './pipeline';

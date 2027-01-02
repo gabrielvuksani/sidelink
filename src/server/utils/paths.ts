@@ -5,14 +5,22 @@
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
+import { chosenUploads, readSetting, usualDataFolder, writeWhole } from '../../shared/folder';
 
-function resolveBundledPythonBinary(baseDir: string, binaryName: string): string | null {
+/**
+ * The two Python programs that come with the packaged app. What goes into
+ * each, and why there are two: python-bundle/programs.py
+ */
+export type BundledProgram = 'sidelink-python' | 'sidelink-identity';
+
+function resolveBundledProgram(baseDir: string, program: BundledProgram): string | null {
+  const binaryName = `${program}${getExeExtension()}`;
   const directPath = path.join(baseDir, binaryName);
   if (fs.existsSync(directPath) && fs.statSync(directPath).isFile()) {
     return directPath;
   }
 
-  const bundledDirPath = path.join(baseDir, 'sidelink-python', binaryName);
+  const bundledDirPath = path.join(baseDir, program, binaryName);
   if (fs.existsSync(bundledDirPath) && fs.statSync(bundledDirPath).isFile()) {
     return bundledDirPath;
   }
@@ -20,14 +28,38 @@ function resolveBundledPythonBinary(baseDir: string, binaryName: string): string
   return null;
 }
 
-function resolveAnyBundledPythonBinary(binaryName: string): string | null {
-  const resourcesDir = getResourcesPath();
-  const packagedBinary = resolveBundledPythonBinary(path.join(resourcesDir, 'python'), binaryName);
-  if (packagedBinary) {
-    return packagedBinary;
-  }
+/** Where a bundled program is, or null when SideLink runs from source without one. */
+export function findBundledProgram(program: BundledProgram): string | null {
+  const place = resolveBundledProgram(path.join(getResourcesPath(), 'python'), program)
+    ?? resolveBundledProgram(path.join(process.cwd(), 'python-bundle', 'dist', getPlatformArch()), program);
+  // Without it, everything that follows would look for a Python of this computer.
+  if (!place && isFromNpx()) throw new MissingPartsError([program]);
+  return place;
+}
 
-  return resolveBundledPythonBinary(path.join(process.cwd(), 'python-bundle', 'dist', getPlatformArch()), binaryName);
+/** `npx sidelink` brings all that SideLink needs, and nothing else may take the place of a part. */
+const isFromNpx = () => process.env.SIDELINK_STARTED_BY === 'npx';
+
+export class MissingPartsError extends Error {
+  constructor(parts: string[]) {
+    super([
+      `Some of SideLink is missing on this computer: ${parts.join(', ')}. A virus scanner can have taken it away.`,
+      'To get it again, run npx sidelink remove, then npx sidelink. Your accounts and apps stay.',
+      `If it goes missing once more, allow this folder in your virus scanner: ${getResourcesPath()}`,
+    ].join('\n'));
+    this.name = 'MissingPartsError';
+  }
+}
+
+/** Before anything starts, also at login, where nobody sees what goes wrong later. */
+export function throwWhenPartsAreMissing(): void {
+  if (!isFromNpx()) return;
+  const isMissing = (program: BundledProgram) => {
+    try { return !findBundledProgram(program); } catch { return true; }
+  };
+  const missing: string[] = (['sidelink-python', 'sidelink-identity'] as const).filter(isMissing);
+  if (!fs.existsSync(getHelperIpaPath())) missing.push('SidelinkHelper.ipa');
+  if (missing.length > 0) throw new MissingPartsError(missing);
 }
 
 /**
@@ -64,7 +96,7 @@ export function getResourcesPath(): string {
  */
 export function getDefaultDataDir(): string {
   // Explicit override
-  const envDir = process.env.SIDELINK_DATA_DIR || process.env.DATA_DIR;
+  const envDir = readSetting(['SIDELINK_DATA_DIR', 'DATA_DIR']);
   if (envDir) return path.resolve(envDir);
 
   // In development, use local tmp
@@ -72,53 +104,11 @@ export function getDefaultDataDir(): string {
     return path.join(process.cwd(), 'tmp', 'desktop');
   }
 
-  // Production: platform-specific app data dir
-  const platform = process.platform;
-  const home = os.homedir();
-
-  switch (platform) {
-    case 'darwin':
-      return path.join(home, 'Library', 'Application Support', 'Sidelink');
-    case 'win32':
-      return path.join(process.env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'Sidelink');
-    case 'linux':
-    default:
-      return path.join(process.env.XDG_CONFIG_HOME || path.join(home, '.config'), 'sidelink');
-  }
+  return usualDataFolder();
 }
 
-/**
- * Get default upload directory inside the data dir.
- */
-export function getDefaultUploadDir(dataDir?: string): string {
-  const envDir = process.env.SIDELINK_UPLOAD_DIR || process.env.UPLOAD_DIR;
-  if (envDir) return path.resolve(envDir);
-  return path.join(dataDir || getDefaultDataDir(), 'uploads');
-}
-
-/**
- * Get default database path inside the data dir.
- */
-export function getDefaultDbPath(dataDir?: string): string {
-  const envPath = process.env.SIDELINK_DB_PATH;
-  if (envPath) return path.resolve(envPath);
-  return path.join(dataDir || getDefaultDataDir(), 'sidelink.sqlite');
-}
-
-/**
- * Get the temp directory for signing work.
- * Uses os.tmpdir() which is cross-platform.
- */
-export function getSigningTempDir(): string {
-  return path.join(os.tmpdir(), `sidelink-sign-${Date.now()}`);
-}
-
-/**
- * Get the temp directory for general work.
- */
-export function getTempDir(prefix = 'sidelink-'): string {
-  return path.join(os.tmpdir(), `${prefix}${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
-}
+/** Where app files are kept. Throws when somebody chose a folder that cannot be it. */
+export const getDefaultUploadDir = (dataDir: string = getDefaultDataDir()): string => chosenUploads(dataDir) ?? path.join(dataDir, 'uploads');
 
 /**
  * Get the platform/arch identifier for binary resolution.
@@ -142,10 +132,7 @@ export function getExeExtension(): string {
  * In development: falls back to venv or system python3
  */
 export function getPythonBinaryPath(): string {
-  const exeExt = getExeExtension();
-  const binaryName = `sidelink-python${exeExt}`;
-
-  const bundledPath = resolveAnyBundledPythonBinary(binaryName);
+  const bundledPath = findBundledProgram('sidelink-python');
   if (bundledPath) {
     return bundledPath;
   }
@@ -181,9 +168,7 @@ export function getPythonBinaryPath(): string {
  * Check if we have a bundled Python binary (vs. falling back to system Python).
  */
 export function hasBundledPython(): boolean {
-  const exeExt = getExeExtension();
-  const binaryName = `sidelink-python${exeExt}`;
-  return resolveAnyBundledPythonBinary(binaryName) !== null;
+  return findBundledProgram('sidelink-python') !== null;
 }
 
 /**
@@ -252,6 +237,21 @@ export function findPmd3Executable(): string | null {
 }
 
 /**
+ * pymobiledevice3 keeps its records of phones in a folder in the person's home.
+ * SideLink uses that one when it is there already, and otherwise makes one in
+ * its data folder, so nothing is left behind when SideLink is removed.
+ */
+export function phoneRecordsEnv(): Record<string, string> {
+  const dataDir = getDefaultDataDir();
+  const home = os.homedir();
+  const [setting, name, usual] = process.platform === 'linux'
+    ? ['XDG_DATA_HOME', 'pymobiledevice3', process.env.XDG_DATA_HOME || path.join(home, '.local', 'share')]
+    : [process.platform === 'win32' ? 'USERPROFILE' : 'HOME', '.pymobiledevice3', home];
+  const useUsual = !fs.existsSync(path.join(dataDir, name)) && fs.existsSync(path.join(usual, name));
+  return useUsual ? {} : { [setting]: dataDir };
+}
+
+/**
  * Resolve the scripts directory.
  * Packaged: <resources>/scripts/
  * Development: <cwd>/scripts/
@@ -278,11 +278,16 @@ export function getPythonPackagesPath(): string | null {
   return null;
 }
 
+/** Where SideLink puts an iPhone app it built itself. */
+export function getBuiltHelperIpaPath(): string {
+  return path.join(process.cwd(), 'tmp', 'helper', 'SidelinkHelper.ipa');
+}
+
 /**
  * Resolve the path to the bundled helper IPA.
  */
 export function getHelperIpaPath(): string {
-  // Explicit override
+  // Somebody's own file. SideLink only reads it.
   const envPath = process.env.SIDELINK_HELPER_IPA_PATH;
   if (envPath) return path.resolve(envPath);
 
@@ -292,25 +297,43 @@ export function getHelperIpaPath(): string {
   if (fs.existsSync(bundledPath)) return bundledPath;
 
   // Development fallback
-  return path.join(process.cwd(), 'tmp', 'helper', 'SidelinkHelper.ipa');
+  return getBuiltHelperIpaPath();
 }
 
-/**
- * Ensure a directory exists, creating it recursively if needed.
- * Cross-platform replacement for `mkdir -p`.
- */
-export function ensureDir(dir: string): void {
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+/** Creates a folder only this user can open, and closes one an older version left open. */
+export function ensurePrivateDir(dir: string): void {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  makePrivate(dir, 0o700);
+}
+
+/** Windows keeps files private through the user folder, so this changes nothing there. */
+export function makePrivate(target: string, mode: 0o600 | 0o700): void {
+  try {
+    fs.chmodSync(target, mode);
+  } catch (error) {
+    console.warn(`[storage] Could not make ${target} private: ${(error as Error).message}`);
   }
 }
 
-/**
- * Remove a directory recursively.
- * Cross-platform replacement for `rm -rf`.
- */
-export function removeDir(dir: string): void {
-  fs.rmSync(dir, { recursive: true, force: true });
+/** Only a clear "no such file" counts. A disk that cannot be read right now says nothing about the file. */
+export function isFileGone(file: string): boolean {
+  try {
+    return fs.statSync(file, { throwIfNoEntry: false }) === undefined;
+  } catch {
+    return false;
+  }
+}
+
+/** Tells whether a file is still the same one without reading it. The system sets this time with every change, and no program can set it back. Null when it is gone. */
+export function stampOf(file: string): { size: number; changedAtMs: number } | null {
+  const stat = fs.statSync(file, { throwIfNoEntry: false });
+  return stat ? { size: stat.size, changedAtMs: stat.ctimeMs } : null;
+}
+
+/** Writes the whole file, or leaves the old one as it was. Only this user can read it. */
+export function writePrivateFile(target: string, contents: string | Buffer): void {
+  ensurePrivateDir(path.dirname(target));
+  writeWhole(target, contents);
 }
 
 /**

@@ -7,18 +7,23 @@
 // POST /api/system/scheduler/refresh/:id — trigger manual refresh
 // GET  /api/events           — SSE event stream
 
+import { readIdempotencyKey } from '../utils/idempotency';
 import { Router } from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import fs from 'node:fs';
 import type { AppContext } from '../context';
+import type { SettingsImport } from '../../shared/types';
 import { onPipelineJobLog, onPipelineUpdate } from '../pipeline';
-import { validators } from '../utils/validators';
+import { requireSchedulerSettings, validators } from '../utils/validators';
+import { importSources, readSavedSources } from '../services/settings-import';
 import { getHelperIpaPath } from '../utils/paths';
-import { createPairingCode, getHelperPairingState } from '../services/helper-pairing-service';
+import { createPairingCode, getHelperPairingState, showPairingCode } from '../services/helper-pairing-service';
 import { FREE_ACCOUNT_LIMITS } from '../../shared/constants';
 import { onInstalledAppsChanged } from '../services/installed-app-events';
 import { listSafeAppleAccounts, triggerRefreshAllActiveApps } from '../services/shared-backend';
+import { AppError, ValidationError } from '../utils/errors';
 import { resolveHelperBackendContext } from '../utils/network';
+import { listDashboardJobs, listOperationalJobs } from '../utils/dashboard-jobs';
 import {
   buildHelperIpa,
   importHelperIpaIntoLibrary,
@@ -26,19 +31,37 @@ import {
   listFallbackTeamIds,
   buildHelperDoctorSnapshot,
 } from '../services/helper-build-service';
+import { readDailyOperationsSnapshot } from '../services/daily-operations-service';
+import { isReachable } from '../services/reachable-phone';
+import {
+  HELPER_SSE_CHANNEL,
+  projectHelperCloseSignal,
+} from '../services/helper-sse-projector';
 
 export function systemRoutes(ctx: AppContext): Router {
   const router = Router();
+
+  router.get('/today', async (_req, res, next) => {
+    try {
+      res.json({ ok: true, data: await readDailyOperationsSnapshot(ctx) });
+    } catch (error) {
+      next(error);
+    }
+  });
 
   const ensureHelperIpa = async (req: Request, res: Response, next: NextFunction) => {
     try {
       const helperIpaPath = getHelperIpaPath();
       let built = false;
-      const resolvedTeam = await resolveHelperTeamId(ctx, req.body?.teamId as string | undefined);
+      const resolvedTeam = await resolveHelperTeamId(ctx, req.body?.teamId);
       let effectiveTeamId = resolvedTeam.teamId;
 
       if (!fs.existsSync(helperIpaPath)) {
-        const fallbackTeamIds = await listFallbackTeamIds(ctx, resolvedTeam.teamId);
+        if (process.env.SIDELINK_HELPER_IPA_PATH) {
+          throw new AppError('HELPER_IPA_MISSING', `There is no app file at ${helperIpaPath}`, 422,
+            'The setting SIDELINK_HELPER_IPA_PATH names that place. Put the iPhone app there, or take the setting away and start SideLink again.');
+        }
+        const fallbackTeamIds = await listFallbackTeamIds(ctx, resolvedTeam);
         effectiveTeamId = await buildHelperIpa(resolvedTeam.teamId ?? undefined, fallbackTeamIds);
         built = true;
       }
@@ -46,7 +69,7 @@ export function systemRoutes(ctx: AppContext): Router {
       if (!fs.existsSync(helperIpaPath)) {
         return res.status(500).json({
           ok: false,
-          error: `Helper IPA was not found after build/export at: ${helperIpaPath}`,
+          error: `Xcode finished, but the iPhone app is not here: ${helperIpaPath}`,
         });
       }
 
@@ -74,13 +97,14 @@ export function systemRoutes(ctx: AppContext): Router {
     }));
     const devices = ctx.devices.list();
     const ipas = ctx.ipas.list();
-    const jobs = ctx.db.listJobs();
+    const jobs = listDashboardJobs(ctx.db);
     const installedApps = ctx.db.listInstalledApps();
     const scheduler = ctx.scheduler.getSnapshot();
     const since = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
     const weeklyAppIdUsage = Object.fromEntries(
       accounts
-        .filter((account) => account.accountType !== 'paid')
+        // Apple tells how many a free account may make. For the others nobody knows.
+        .filter((account) => account.accountType === 'free')
         .map((account) => {
           const used = ctx.db.countAppIdsCreatedSince(account.id, account.teamId, since);
           return [account.id, {
@@ -119,21 +143,28 @@ export function systemRoutes(ctx: AppContext): Router {
   });
 
   router.post('/scheduler', validators.schedulerUpdate, (req, res) => {
-    const config = ctx.scheduler.updateConfig(req.body);
-    res.json({ ok: true, data: config });
+    res.json({ ok: true, data: ctx.scheduler.updateConfig(req.body) });
   });
 
   router.post('/scheduler/refresh/:id', async (req, res, next) => {
     try {
-      await ctx.scheduler.triggerRefresh(req.params.id);
-      res.json({ ok: true });
+      const renewEarly = req.body?.renewEarly;
+      if (renewEarly !== undefined && typeof renewEarly !== 'boolean') {
+        throw new ValidationError('renewEarly must be true or false');
+      }
+      const receipt = await ctx.scheduler.triggerRefreshOrWait(req.params.id, readIdempotencyKey(req.headers), { renewEarly });
+      res.status(202).json({ ok: true, data: receipt === 'waiting' ? { disposition: 'waiting', job: null } : receipt });
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/scheduler/refresh-all', async (_req, res) => {
-    res.json({ ok: true, data: await triggerRefreshAllActiveApps(ctx) });
+  router.post('/scheduler/refresh-all', async (req, res, next) => {
+    try {
+      res.status(202).json({ ok: true, data: await triggerRefreshAllActiveApps(ctx, { onlyDue: req.body?.onlyDue === true }) });
+    } catch (err) {
+      next(err);
+    }
   });
 
   router.get('/scheduler/states', (req, res) => {
@@ -171,13 +202,13 @@ export function systemRoutes(ctx: AppContext): Router {
     try {
       parsed = new URL(trimmed);
     } catch {
-      return res.status(400).json({ ok: false, error: 'Webhook URL is not a valid URL' });
+      return res.status(400).json({ ok: false, error: 'This is not a web address' });
     }
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-      return res.status(400).json({ ok: false, error: 'Webhook URL must use http or https' });
+      return res.status(400).json({ ok: false, error: 'The address has to begin with https:// or http://' });
     }
     if (parsed.username || parsed.password) {
-      return res.status(400).json({ ok: false, error: 'Webhook URL must not embed credentials' });
+      return res.status(400).json({ ok: false, error: 'The address cannot have a name or password in it' });
     }
     // isLocalNetworkHost is defined in utils/network; imported lazily
     // to avoid a circular-import risk when the route file is loaded at
@@ -185,7 +216,7 @@ export function systemRoutes(ctx: AppContext): Router {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { isLocalNetworkHost } = require('../utils/network') as typeof import('../utils/network');
     if (isLocalNetworkHost(parsed.hostname)) {
-      return res.status(400).json({ ok: false, error: 'Webhook URL must point at a public host, not a local/private address' });
+      return res.status(400).json({ ok: false, error: 'The address has to be on the public Internet, not on your home network' });
     }
     ctx.db.setSetting('webhook_url', parsed.href);
     res.json({ ok: true });
@@ -196,7 +227,7 @@ export function systemRoutes(ctx: AppContext): Router {
   });
 
   router.post('/helper/pairing-code', (req, res) => {
-    const pair = createPairingCode(ctx);
+    const pair = req.body?.fresh === true ? createPairingCode(ctx) : showPairingCode(ctx);
     const serverName = process.env.SIDELINK_SERVER_NAME ?? 'SideLink';
     const serverVersion = process.env.SIDELINK_APP_VERSION ?? process.env.npm_package_version ?? '1.0.0';
     const envOverride = process.env.SIDELINK_HELPER_BACKEND_URL?.trim();
@@ -273,30 +304,18 @@ export function systemRoutes(ctx: AppContext): Router {
     try {
       const config = req.body;
       if (!config || config.version !== 1) {
-        return res.status(400).json({ ok: false, error: 'Invalid config format' });
+        return res.status(400).json({ ok: false, error: 'This file does not hold SideLink settings' });
       }
+      // Checked first, so a damaged file changes nothing.
+      const schedulerSettings = requireSchedulerSettings(config.schedulerConfig ?? {});
+      const savedSources = readSavedSources(config);
 
-      let sourcesImported = 0;
-      if (Array.isArray(config.sources)) {
-        for (const source of config.sources) {
-          if (source.url) {
-            try {
-              await ctx.sources.add(source.url);
-              sourcesImported++;
-            } catch { /* skip duplicates */ }
-          }
-        }
-      }
+      const renewalSettings = Object.keys(schedulerSettings).length > 0;
+      if (renewalSettings) ctx.scheduler.updateConfig(schedulerSettings);
+      const sources = await importSources(ctx, savedSources);
 
-      if (config.schedulerConfig) {
-        ctx.scheduler.updateConfig({
-          enabled: config.schedulerConfig.enabled,
-          checkIntervalMs: config.schedulerConfig.checkIntervalMs,
-          refreshThresholdMs: config.schedulerConfig.refreshThresholdMs,
-        });
-      }
-
-      res.json({ ok: true, data: { sourcesImported } });
+      const data: SettingsImport = { sourcesImported: sources.added.length, ...sources, renewalSettings };
+      res.json({ ok: true, data });
     } catch (err) {
       next(err);
     }
@@ -313,22 +332,23 @@ export function systemRoutes(ctx: AppContext): Router {
     const pairing = getHelperPairingState(ctx);
     const accounts = ctx.appleAccounts.list();
     const devices = ctx.devices.list();
-    const jobs = ctx.db.listJobs(undefined, 200);
+    const jobs = listOperationalJobs(ctx.db);
     const scheduler = ctx.scheduler.getSnapshot();
 
     const activeAccounts = accounts.filter((account) => account.status === 'active').length;
     const accountsNeedingAttention = accounts.filter((account) => account.status !== 'active').length;
+    const queuedJobs = jobs.filter((job) => job.status === 'queued').length;
     const waitingFor2FA = jobs.filter((job) => job.status === 'waiting_2fa').length;
     const runningJobs = jobs.filter((job) => job.status === 'running').length;
     const recentFailures = jobs.filter((job) => job.status === 'failed').length;
 
     const issues: string[] = [];
-    if (!doctor.helperIpaExists) issues.push('Helper IPA is missing from the current runtime.');
-    if (doctor.appleAuthReady === false) issues.push(doctor.appleAuthError ?? 'Apple auth runtime is not healthy.');
-    if (!pairing.paired) issues.push('The iPhone helper is not paired.');
-    if (activeAccounts === 0) issues.push('No active Apple ID is ready for signing.');
-    if (devices.length === 0) issues.push('No iOS devices are currently connected.');
-    if (waitingFor2FA > 0) issues.push(`${waitingFor2FA} install job${waitingFor2FA === 1 ? ' is' : 's are'} waiting for 2FA.`);
+    if (!doctor.helperIpaExists) issues.push('The file of the iPhone app is missing.');
+    if (doctor.appleAuthReady === false) issues.push(doctor.appleAuthError ?? 'The part of SideLink that signs in to Apple does not work.');
+    if (!pairing.paired) issues.push('The iPhone app is not paired.');
+    if (activeAccounts === 0) issues.push('No Apple Account is signed in.');
+    if (devices.every((device) => device.isUncertain)) issues.push(ctx.devices.problem ? `${ctx.devices.problem.message}.` : 'No device is connected.');
+    if (waitingFor2FA > 0) issues.push(`${waitingFor2FA} task${waitingFor2FA === 1 ? ' waits' : 's wait'} for a code from Apple.`);
 
     res.json({
       ok: true,
@@ -345,10 +365,11 @@ export function systemRoutes(ctx: AppContext): Router {
         },
         devices: {
           total: devices.length,
-          online: devices.filter((device) => device.connection === 'online').length,
+          online: devices.filter(isReachable).length,
           paired: devices.filter((device) => device.paired).length,
         },
         installs: {
+          queued: queuedJobs,
           running: runningJobs,
           waitingFor2FA,
           recentFailures,
@@ -379,8 +400,17 @@ export const activeSSEResponses = new Set<import('express').Response>();
  * synchronous.
  */
 export function closeAllSSE(): void {
-  for (const res of activeSSEResponses) {
-    try { res.write('event: close\ndata: "server-shutdown"\n\n'); } catch (err) {
+  for (const res of [...activeSSEResponses]) {
+    const cleanup = res.locals?.sidelinkSSECleanup;
+    if (typeof cleanup === 'function') {
+      try { cleanup(); } catch (err) {
+        console.warn('[sse] Error releasing connection accounting:', err);
+      }
+    }
+    const closeFrame = res.locals?.sidelinkSSEChannel === HELPER_SSE_CHANNEL
+      ? `event: close\ndata: ${JSON.stringify(projectHelperCloseSignal())}\n\n`
+      : 'event: close\ndata: "server-shutdown"\n\n';
+    try { res.write(closeFrame); } catch (err) {
       console.warn('[sse] Error sending close event:', err);
     }
     try { res.end(); } catch (err) {
@@ -399,6 +429,10 @@ export function sseRoutes(ctx: AppContext): Router {
   const router = Router();
 
   router.get('/', (req, res) => {
+    // SideLink's own window has no session. Its token lives as long as SideLink.
+    const token = res.locals.sessionToken as string | undefined;
+    const isSignedIn = () => token === undefined || ctx.auth.validateSession(token) !== null;
+
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -406,69 +440,57 @@ export function sseRoutes(ctx: AppContext): Router {
 
     activeSSEResponses.add(res);
 
-    // Send initial state
-    const send = (type: string, data: unknown) => {
-      res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+    let ended = false;
+    let keepalive: NodeJS.Timeout | undefined;
+    const unsubscribers: Array<() => void> = [];
+    const cleanup = () => {
+      ended = true;
+      for (const unsubscribe of unsubscribers.splice(0)) unsubscribe();
+      clearInterval(keepalive);
+      activeSSEResponses.delete(res);
     };
 
-    // Pipeline updates
-    const unsubPipeline = onPipelineUpdate(job => {
-      send('job-update', job);
-      send('scheduler-update', ctx.scheduler.getSnapshot());
-    });
+    /** Nothing goes to a page whose session is over, however it ended. */
+    const write = (text: string) => {
+      if (ended) return;
+      if (isSignedIn()) {
+        res.write(text);
+        return;
+      }
+      cleanup();
+      res.end();
+    };
+    const send = (type: string, data: unknown) => write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+    req.on('close', cleanup);
 
-    const unsubPipelineLogs = onPipelineJobLog(entry => {
-      send('job-log', entry);
-    });
+    unsubscribers.push(
+      ctx.auth.onSessionsEnded(() => write(':still here\n\n')),
+      onPipelineUpdate(job => {
+        send('job-update', job);
+        send('scheduler-update', ctx.scheduler.getSnapshot());
+      }),
+      onPipelineJobLog(entry => send('job-log', entry)),
+      ctx.devices.onChange(devices => {
+        send('device-update', devices);
+        send('scheduler-update', ctx.scheduler.getSnapshot());
+      }),
+      ctx.scheduler.onChange(snapshot => send('scheduler-update', snapshot)),
+      onInstalledAppsChanged(apps => send('app-update', apps)),
+      ctx.appleAccounts.onChange(() => send('account-update', listSafeAppleAccounts(ctx))),
+      ctx.logs.onLog(entry => send('log', entry)),
+    );
 
-    // Device updates
-    const unsubDevices = ctx.devices.onChange(devices => {
-      send('device-update', devices);
-      send('scheduler-update', ctx.scheduler.getSnapshot());
-    });
-
-    const unsubScheduler = ctx.scheduler.onChange((snapshot) => {
-      send('scheduler-update', snapshot);
-    });
-
-    const unsubInstalledApps = onInstalledAppsChanged((apps) => {
-      send('app-update', apps);
-    });
-
-    const unsubAccounts = ctx.appleAccounts.onChange(() => {
-      send('account-update', listSafeAppleAccounts(ctx));
-    });
+    // Also finds a session that ran out or was ended by the recovery command.
+    // `.unref()` so the timer does not keep the event loop alive once the HTTP
+    // server is closed; otherwise `server.close()` waits forever for drain and
+    // tsx watch force-kills the process before our own 8-second shutdown
+    // timeout can fire.
+    keepalive = setInterval(() => write(':keepalive\n\n'), 30_000);
+    keepalive.unref();
 
     send('app-update', ctx.db.listInstalledApps());
     send('account-update', listSafeAppleAccounts(ctx));
     send('scheduler-update', ctx.scheduler.getSnapshot());
-
-    // Log updates (real-time streaming)
-    const unsubLogs = ctx.logs.onLog(entry => {
-      send('log', entry);
-    });
-
-    // Keep-alive. `.unref()` so the timer does not keep the event loop
-    // alive once the HTTP server is closed; otherwise `server.close()`
-    // waits forever for drain and tsx watch force-kills the process
-    // before our own 8-second shutdown timeout can fire.
-    const keepalive = setInterval(() => {
-      res.write(':keepalive\n\n');
-    }, 30_000);
-    keepalive.unref();
-
-    // Cleanup on disconnect
-    req.on('close', () => {
-      unsubPipeline();
-      unsubPipelineLogs();
-      unsubDevices();
-      unsubScheduler();
-      unsubInstalledApps();
-      unsubAccounts();
-      unsubLogs();
-      clearInterval(keepalive);
-      activeSSEResponses.delete(res);
-    });
   });
 
   return router;

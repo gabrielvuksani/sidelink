@@ -1,3 +1,5 @@
+import { isElectron } from './electron';
+
 /**
  * Utilities for handling URLs delivered by third-party source manifests.
  *
@@ -22,10 +24,21 @@ export function safeHttpsUrl(raw: string | null | undefined): string | null {
   }
 }
 
-/** Props to spread onto an `<img>` rendering an attacker-controlled URL. */
+/**
+ * A picture from a source, where the page may load it. The desktop app may. In
+ * a browser the page only loads SideLink's own pictures, so there the caller
+ * shows its placeholder instead of a gap.
+ */
+export function sourceImageUrl(raw: string | null | undefined): string | null {
+  return isElectron ? safeHttpsUrl(raw) : null;
+}
+
+/**
+ * Props to spread onto an `<img>` rendering an attacker-controlled URL. No `crossOrigin`:
+ * many hosts do not answer such a request, and the desktop app keeps no cookie of theirs.
+ */
 export const untrustedImgProps = {
   referrerPolicy: 'no-referrer' as const,
-  crossOrigin: 'anonymous' as const,
   loading: 'lazy' as const,
   decoding: 'async' as const,
 };

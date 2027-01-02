@@ -1,8 +1,57 @@
 import os from 'node:os';
+import net from 'node:net';
 import type { NetworkInterfaceInfo } from 'node:os';
 import type { Request } from 'express';
 
 const LOOPBACK_HOSTS = new Set(['localhost', '::1', '[::1]', '0.0.0.0', '::', '[::]']);
+const NON_PUBLIC_IPV4_ADDRESSES = new net.BlockList();
+const NON_PUBLIC_IPV6_ADDRESSES = new net.BlockList();
+const IPV4_BEHIND_IPV6 = new net.BlockList();
+IPV4_BEHIND_IPV6.addSubnet('64:ff9b::', 96, 'ipv6');
+
+for (const [network, prefix] of [
+  ['0.0.0.0', 8],
+  ['10.0.0.0', 8],
+  ['100.64.0.0', 10],
+  ['127.0.0.0', 8],
+  ['169.254.0.0', 16],
+  ['172.16.0.0', 12],
+  ['192.0.0.0', 24],
+  ['192.0.2.0', 24],
+  ['192.88.99.0', 24],
+  ['192.168.0.0', 16],
+  ['198.18.0.0', 15],
+  ['198.51.100.0', 24],
+  ['203.0.113.0', 24],
+  ['224.0.0.0', 4],
+  ['240.0.0.0', 4],
+] as const) {
+  NON_PUBLIC_IPV4_ADDRESSES.addSubnet(network, prefix, 'ipv4');
+}
+
+for (const [network, prefix] of [
+  ['::', 128],
+  ['::1', 128],
+  ['::', 96],
+  ['::ffff:0:0', 96],
+  ['64:ff9b:1::', 48],
+  ['100::', 64],
+  ['100:0:0:1::', 64],
+  ['2001::', 32],
+  ['2001:2::', 48],
+  ['2001:10::', 28],
+  ['2001:20::', 28],
+  ['2001:db8::', 32],
+  ['2002::', 16],
+  ['3fff::', 20],
+  ['5f00::', 16],
+  ['fc00::', 7],
+  ['fe80::', 10],
+  ['fec0::', 10],
+  ['ff00::', 8],
+] as const) {
+  NON_PUBLIC_IPV6_ADDRESSES.addSubnet(network, prefix, 'ipv6');
+}
 
 export interface ResolvedBackendContext {
   protocol: string;
@@ -84,14 +133,45 @@ export function buildOrigin(protocol: string, host: string, port: number): strin
   return `${normalizedProtocol}://${formattedHost}${includePort ? `:${port}` : ''}`;
 }
 
+/**
+ * True for a request made on this computer. The address alone is not enough:
+ * a web page can point its own name here, and a proxy on this computer passes
+ * on requests from others.
+ */
+export function isFromThisComputer(req: Pick<Request, 'socket' | 'headers'>): boolean {
+  const [name] = splitHostPort(req.headers.host ?? '');
+  const passedOn = ['forwarded', 'x-forwarded-for', 'x-real-ip', 'via'].some((header) => req.headers[header] !== undefined);
+  return !passedOn && isLoopback(req.socket.remoteAddress ?? '') && (name.toLowerCase() === 'localhost' || isLoopback(name));
+}
+
+function isLoopback(address: string): boolean {
+  const plain = address.toLowerCase().replace(/^::ffff:/, '');
+  return plain === '::1' || (net.isIPv4(plain) && plain.startsWith('127.'));
+}
+
+/** Whether an address itself says that it is at home. Every other name can lead anywhere. */
 export function isLocalNetworkHost(host: string): boolean {
   const normalized = host.trim().toLowerCase().replace(/^\[(.*)\]$/, '$1');
-  if (!normalized) return false;
-  if (normalized.endsWith('.local')) return true;
-  if (LOOPBACK_HOSTS.has(normalized) || normalized.startsWith('127.')) return true;
-  if (normalized === '::ffff:127.0.0.1') return true;
-  if (normalized.includes(':')) return isPrivateIPv6(normalized);
-  return isPrivateIPv4(normalized);
+  if (net.isIP(normalized)) return !isPublicInternetAddress(normalized);
+  return normalized === 'localhost' || normalized.endsWith('.local');
+}
+
+export function isPublicInternetAddress(address: string): boolean {
+  const normalized = address.trim().toLowerCase().replace(/^\[(.*)\]$/, '$1').split('%')[0] ?? '';
+  if (normalized.startsWith('::ffff:')) return false;
+  const family = net.isIP(normalized);
+  // A network with only IPv6 reaches IPv4 addresses through 64:ff9b::/96. What counts is where that leads.
+  if (family === 6 && IPV4_BEHIND_IPV6.check(normalized, 'ipv6')) return isPublicInternetAddress(ipv4Behind(normalized));
+  if (family === 4) return !NON_PUBLIC_IPV4_ADDRESSES.check(normalized, 'ipv4');
+  if (family === 6) return !NON_PUBLIC_IPV6_ADDRESSES.check(normalized, 'ipv6');
+  return false;
+}
+
+/** 64:ff9b::7f00:1 leads to 127.0.0.1. */
+function ipv4Behind(address: string): string {
+  const groups = new URL(`http://[${address}]`).hostname.slice(1, -1).split('::')[1].split(':').filter(Boolean);
+  const [high, low] = [groups.at(-2) ?? '0', groups.at(-1) ?? '0'].map((group) => Number.parseInt(group, 16));
+  return [high >> 8, high & 255, low >> 8, low & 255].join('.');
 }
 
 export function deriveApiBasePath(originalUrl: string, terminalPath: string): string {
@@ -106,7 +186,7 @@ export function deriveApiBasePath(originalUrl: string, terminalPath: string): st
   return normalized.startsWith('/') ? normalized : `/${normalized}`;
 }
 
-function getRequestProtocol(req: Request): string {
+export function getRequestProtocol(req: Request): string {
   const forwardedProto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim().toLowerCase();
   if (forwardedProto === 'https' || forwardedProto === 'http') {
     return forwardedProto;
@@ -117,9 +197,7 @@ function getRequestProtocol(req: Request): string {
 function shouldReplaceHost(host: string): boolean {
   const lower = host.trim().toLowerCase();
   if (!lower) return true;
-  if (LOOPBACK_HOSTS.has(lower)) return true;
-  if (lower.startsWith('127.')) return true;
-  return lower === '::ffff:127.0.0.1';
+  return LOOPBACK_HOSTS.has(lower) || isLoopback(lower);
 }
 
 function getReachableAddresses(): string[] {

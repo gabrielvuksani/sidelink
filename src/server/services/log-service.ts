@@ -28,7 +28,8 @@ export class LogService {
       meta: meta ?? null,
       at: new Date().toISOString(),
     };
-    this.db.appendLog(entry);
+    // Whatever is being told here goes on without the log.
+    try { this.db.appendLog(entry); } catch (error) { console.warn('[log-service] Not saved:', error); }
 
     // Notify SSE listeners
     for (const listener of this.listeners) {
@@ -36,6 +37,9 @@ export class LogService {
         console.warn('[log-service] Listener error:', err);
       }
     }
+
+    // Nobody reads the console of `npx sidelink`. The page Logs has all of it.
+    if (process.env.SIDELINK_STARTED_BY === 'npx') return entry;
 
     // Also log to console in development
     const prefix = `[${level.toUpperCase()}] [${code}]`;

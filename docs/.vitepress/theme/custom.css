@@ -3,9 +3,10 @@
 :root {
   --vp-font-family-base: 'Space Grotesk', ui-sans-serif, system-ui, sans-serif;
   --vp-font-family-mono: 'IBM Plex Mono', ui-monospace, monospace;
-  --vp-c-brand-1: #0f766e;
+  /* 1 is for text such as links and commands, so it is the lightest one. */
+  --vp-c-brand-1: #2dd4bf;
   --vp-c-brand-2: #14b8a6;
-  --vp-c-brand-3: #2dd4bf;
+  --vp-c-brand-3: #0f766e;
   --vp-c-brand-soft: rgba(45, 212, 191, 0.14);
   --vp-c-bg: #081019;
   --vp-c-bg-alt: #0c1620;

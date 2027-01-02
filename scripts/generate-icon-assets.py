@@ -6,6 +6,7 @@ Outputs:
 - build/icons/icon.ico (used by electron-builder Windows package)
 - build/icons/icon.iconset/* (Apple iconset source)
 - build/icons/icon-1024.png and icon-512.png (preview/source exports)
+- build/icons/trayTemplate.png and trayTemplate@2x.png (menu bar of a Mac)
 - src/client/public/brandmark.svg (web, README, favicon source)
 - ios-helper/SidelinkHelper/Sources/App/Assets.xcassets/AppIcon.appiconset/*
 - ios-helper/SidelinkHelper/Sources/App/Assets.xcassets/BrandMark.imageset/*
@@ -56,6 +57,37 @@ def brandmark_svg() -> str:
 """
 
 
+def draw_links(size: int, colour: tuple[int, int, int, int]) -> Image.Image:
+    """The mark itself: two links, one through the other."""
+    glyph = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    glyph_draw = ImageDraw.Draw(glyph)
+    stroke = int(size * 0.0605)
+
+    glyph_draw.rounded_rectangle(
+        [int(size * 0.215), int(size * 0.312), int(size * 0.548), int(size * 0.645)],
+        radius=int(size * 0.137),
+        outline=colour,
+        width=stroke,
+    )
+    glyph_draw.rounded_rectangle(
+        [int(size * 0.45), int(size * 0.352), int(size * 0.782), int(size * 0.684)],
+        radius=int(size * 0.137),
+        outline=colour,
+        width=stroke,
+    )
+
+    # Punch overlap to visually separate links
+    alpha = glyph.getchannel("A")
+    alpha_draw = ImageDraw.Draw(alpha)
+    alpha_draw.rounded_rectangle(
+        [int(size * 0.41), int(size * 0.352), int(size * 0.586), int(size * 0.527)],
+        radius=int(size * 0.068),
+        fill=0,
+    )
+    glyph.putalpha(alpha)
+    return glyph
+
+
 def draw_master_icon(size: int = 1024, *, mask_corners: bool = True) -> Image.Image:
     start = (48, 91, 255)
     end = (142, 64, 255)
@@ -89,35 +121,7 @@ def draw_master_icon(size: int = 1024, *, mask_corners: bool = True) -> Image.Im
     overlay = overlay.filter(ImageFilter.GaussianBlur(int(size * 0.039)))
     base = Image.alpha_composite(base, overlay)
 
-    glyph = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    glyph_draw = ImageDraw.Draw(glyph)
-    stroke = int(size * 0.0605)
-
-    # Interlocking links
-    glyph_draw.rounded_rectangle(
-        [int(size * 0.215), int(size * 0.312), int(size * 0.548), int(size * 0.645)],
-        radius=int(size * 0.137),
-        outline=(255, 255, 255, 240),
-        width=stroke,
-    )
-    glyph_draw.rounded_rectangle(
-        [int(size * 0.45), int(size * 0.352), int(size * 0.782), int(size * 0.684)],
-        radius=int(size * 0.137),
-        outline=(255, 255, 255, 240),
-        width=stroke,
-    )
-
-    # Punch overlap to visually separate links
-    alpha = glyph.getchannel("A")
-    alpha_draw = ImageDraw.Draw(alpha)
-    alpha_draw.rounded_rectangle(
-        [int(size * 0.41), int(size * 0.352), int(size * 0.586), int(size * 0.527)],
-        radius=int(size * 0.068),
-        fill=0,
-    )
-    glyph.putalpha(alpha)
-
-    final_icon = Image.alpha_composite(base, glyph)
+    final_icon = Image.alpha_composite(base, draw_links(size, (255, 255, 255, 240)))
 
     # Border polish
     if mask_corners:
@@ -155,6 +159,17 @@ def write_pngs(master: Image.Image) -> None:
     for filename, px in specs.items():
         target = ICONSET_DIR / filename
         master.resize((px, px), Image.Resampling.LANCZOS).save(target)
+
+
+def write_menu_bar_icon() -> None:
+    """macOS only takes the shape of this one and colours it itself. The name makes it a template for Electron."""
+    links = draw_links(2048, (0, 0, 0, 255))
+    links = links.crop(links.getbbox())
+    square = Image.new("RGBA", (links.width, links.width), (0, 0, 0, 0))
+    # Three of the sixteen pixels above it. In the exact middle its upper edge would fall between two and be grey.
+    square.paste(links, (0, links.width * 3 // 16))
+    for filename, px in {"trayTemplate.png": 16, "trayTemplate@2x.png": 32}.items():
+        square.resize((px, px), Image.Resampling.BOX).save(BUILD_DIR / filename)
 
 
 def write_web_brandmark() -> None:
@@ -271,6 +286,7 @@ def main() -> None:
     master = draw_master_icon(1024)
     ios_master = draw_master_icon(1024, mask_corners=False)
     write_pngs(master)
+    write_menu_bar_icon()
     write_web_brandmark()
     write_ios_appiconset(ios_master)
     write_ios_brandmark_imageset(ios_master)

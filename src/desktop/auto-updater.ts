@@ -8,10 +8,20 @@
 import { app, ipcMain, BrowserWindow } from 'electron';
 import { IPC } from './ipc-channels';
 import type { UpdaterEvent } from './ipc-channels';
+import { isDesktopUiTestMode } from './runtime-mode';
 
 let autoUpdaterLoaded = false;
 let autoUpdater: any; // electron-updater's autoUpdater
 let lastStatus: UpdaterEvent = { type: 'not-available' };
+let autoUpdaterDisabled = isDesktopUiTestMode();
+
+interface AutoUpdaterSetupOptions {
+  disabled?: boolean;
+}
+
+function updaterOperationsDisabled(): boolean {
+  return autoUpdaterDisabled || isDesktopUiTestMode();
+}
 
 function isManualOnlyMacIntelBuild(): boolean {
   return process.platform === 'darwin' && process.arch === 'x64';
@@ -21,7 +31,7 @@ function formatUpdaterError(err: unknown): string {
   const message = err instanceof Error ? err.message : String(err);
 
   if (message.includes('latest-mac.yml') && message.includes('404')) {
-    return 'Update metadata is missing from the GitHub release. Publish latest-mac.yml, the matching macOS zip, and related blockmap files for in-app updates to work.';
+    return 'The newest version cannot be installed from here. Download it from GitHub Releases.';
   }
 
   return message;
@@ -66,10 +76,12 @@ function broadcast(event: UpdaterEvent): void {
 }
 
 export async function checkForUpdates(): Promise<void> {
+  if (updaterOperationsDisabled()) return;
+
   if (isManualOnlyMacIntelBuild()) {
     lastStatus = {
       type: 'error',
-      error: 'In-app updates are only published for the Apple silicon mac build right now. Download the latest Intel DMG manually from GitHub Releases.',
+      error: 'SideLink cannot update itself on a Mac with an Intel chip. Download the newest version from GitHub Releases.',
     };
     broadcast(lastStatus);
     return;
@@ -83,7 +95,9 @@ export async function checkForUpdates(): Promise<void> {
  * Set up auto-updater event listeners and IPC handlers.
  * Call once during app startup.
  */
-export function setupAutoUpdater(): void {
+export function setupAutoUpdater(options: AutoUpdaterSetupOptions = {}): void {
+  autoUpdaterDisabled = options.disabled === true || isDesktopUiTestMode();
+
   // ── IPC handlers (always registered, even if updater unavailable) ──
 
   ipcMain.handle(IPC.UPDATER_CHECK, async () => {
@@ -98,10 +112,12 @@ export function setupAutoUpdater(): void {
   });
 
   ipcMain.handle(IPC.UPDATER_DOWNLOAD, async () => {
+    if (updaterOperationsDisabled()) return;
+
     if (isManualOnlyMacIntelBuild()) {
       lastStatus = {
         type: 'error',
-        error: 'In-app updates are only published for the Apple silicon mac build right now. Download the latest Intel DMG manually from GitHub Releases.',
+        error: 'SideLink cannot update itself on a Mac with an Intel chip. Download the newest version from GitHub Releases.',
       };
       broadcast(lastStatus);
       return;
@@ -119,6 +135,7 @@ export function setupAutoUpdater(): void {
   });
 
   ipcMain.on(IPC.UPDATER_INSTALL, () => {
+    if (updaterOperationsDisabled()) return;
     if (!ensureAutoUpdater()) return;
     autoUpdater.quitAndInstall();
   });
@@ -127,6 +144,7 @@ export function setupAutoUpdater(): void {
 
   // ── Auto-updater event → IPC bridge ────────────────────────────────
 
+  if (updaterOperationsDisabled()) return;
   if (!ensureAutoUpdater()) return;
 
   // Don't auto-download — let the user choose

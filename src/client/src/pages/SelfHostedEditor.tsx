@@ -1,60 +1,17 @@
-import { useState } from 'react';
-import { api } from '../lib/api';
-import { getErrorMessage } from '../lib/errors';
+import { useEffect, useRef, useState } from 'react';
+import { useConfirm } from '../components/ConfirmModal';
+import { FieldError } from '../components/ErrorBox';
 import { useToast } from '../components/Toast';
+import { hasChanges, shown, wasChangedElsewhere } from '../lib/draft';
+import { getErrorMessage } from '../lib/errors';
+import { lists, type OwnSource } from '../lib/lists';
+import { problemOf } from '../lib/loads';
+import { lookAtOwn, ownEdits, reloadOwn, saveOwn, savedFields, savedText, typeApp, typeFields, typeText } from '../lib/own-source-edits';
+import { useStore } from '../lib/store';
 import type { SourceManifest } from '../../../shared/types';
-
-// ── Types ────────────────────────────────────────────────────────────
-
-export interface SelfHostedFormState {
-  name: string;
-  identifier: string;
-  subtitle: string;
-  description: string;
-  website: string;
-  iconURL: string;
-  headerURL: string;
-  tintColor: string;
-  sourceURL: string;
-}
-
-export interface SelfHostedAppDraft {
-  name: string;
-  bundleIdentifier: string;
-  developerName: string;
-  version: string;
-  downloadURL: string;
-  iconURL: string;
-  localizedDescription: string;
-}
+import { NO_APP, fieldsOf, parseManifestText, withApp, type SourceFields } from '../lib/own-source';
 
 // ── Utility functions ────────────────────────────────────────────────
-
-export function emptySelfHostedFormState(): SelfHostedFormState {
-  return {
-    name: 'SideLink Self Hosted',
-    identifier: 'com.sidelink.self-hosted',
-    subtitle: '',
-    description: '',
-    website: '',
-    iconURL: '',
-    headerURL: '',
-    tintColor: '',
-    sourceURL: '/api/sources/self-hosted',
-  };
-}
-
-export function emptySelfHostedAppDraft(): SelfHostedAppDraft {
-  return {
-    name: '',
-    bundleIdentifier: '',
-    developerName: '',
-    version: '1.0.0',
-    downloadURL: '',
-    iconURL: '',
-    localizedDescription: '',
-  };
-}
 
 export function emptySelfHostedManifest(): SourceManifest {
   return {
@@ -65,56 +22,7 @@ export function emptySelfHostedManifest(): SourceManifest {
   };
 }
 
-/**
- * Parse JSON text and validate it is shaped like a SourceManifest. A blind
- * `as SourceManifest` cast used to let malformed JSON through, which crashed
- * downstream calls like `current.apps.some(...)` when `apps` turned out to
- * be `undefined` or a string. Now we narrow via a shape guard and return
- * null on any mismatch so the caller can show a clean validation error.
- */
-export function parseManifestText(raw: string): SourceManifest | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  if (!isSourceManifestShape(parsed)) return null;
-  return parsed as SourceManifest;
-}
-
-function isSourceManifestShape(value: unknown): value is SourceManifest {
-  if (!value || typeof value !== 'object') return false;
-  const candidate = value as Record<string, unknown>;
-  if (typeof candidate.name !== 'string' || candidate.name.length === 0) return false;
-  if (!Array.isArray(candidate.apps)) return false;
-  for (const app of candidate.apps) {
-    if (!app || typeof app !== 'object') return false;
-    const appShape = app as Record<string, unknown>;
-    if (typeof appShape.name !== 'string' || appShape.name.length === 0) return false;
-    if (typeof appShape.bundleIdentifier !== 'string' || appShape.bundleIdentifier.length === 0) return false;
-    const hasVersions = Array.isArray(appShape.versions) && appShape.versions.length > 0;
-    const hasLegacyDownload = typeof appShape.downloadURL === 'string' && appShape.downloadURL.length > 0;
-    if (!hasVersions && !hasLegacyDownload) return false;
-  }
-  return true;
-}
-
-export function manifestToFormState(manifest: SourceManifest): SelfHostedFormState {
-  return {
-    name: manifest.name ?? '',
-    identifier: manifest.identifier ?? '',
-    subtitle: manifest.subtitle ?? '',
-    description: manifest.description ?? '',
-    website: manifest.website ?? '',
-    iconURL: manifest.iconURL ?? '',
-    headerURL: manifest.headerURL ?? '',
-    tintColor: manifest.tintColor ?? '',
-    sourceURL: manifest.sourceURL ?? '/api/sources/self-hosted',
-  };
-}
-
-export function formStateToManifestPatch(form: SelfHostedFormState): Omit<SourceManifest, 'apps'> {
+export function formStateToManifestPatch(form: SourceFields): Omit<SourceManifest, 'apps'> {
   return {
     name: form.name.trim() || 'SideLink Self Hosted',
     identifier: form.identifier.trim() || undefined,
@@ -130,215 +38,258 @@ export function formStateToManifestPatch(form: SelfHostedFormState): Omit<Source
 
 // ── Component ────────────────────────────────────────────────────────
 
-export function SelfHostedEditor({
-  selfHostedText,
-  setSelfHostedText,
-  selfHostedDirty,
-  setSelfHostedDirty,
-  selfHostedForm,
-  setSelfHostedForm,
-  busy,
-  onSave,
-  onReload,
-}: {
-  selfHostedText: string;
-  setSelfHostedText: (text: string) => void;
-  selfHostedDirty: boolean;
-  setSelfHostedDirty: (dirty: boolean) => void;
-  selfHostedForm: SelfHostedFormState;
-  setSelfHostedForm: (fn: SelfHostedFormState | ((prev: SelfHostedFormState) => SelfHostedFormState)) => void;
-  busy: string | null;
-  onSave: () => void;
-  onReload: () => void;
-}) {
+/** What was typed is kept outside, so that it is still here after looking something up on another page. */
+export function SelfHostedEditor({ saved }: { saved: OwnSource }) {
   const { toast } = useToast();
-  const [selfHostedAppDraft, setSelfHostedAppDraft] = useState<SelfHostedAppDraft>(emptySelfHostedAppDraft());
+  const confirm = useConfirm();
+  const { text: textDraft, fields: fieldsDraft, app: appDraft, doing } = useStore(ownEdits);
+  const { text } = shown(savedText(saved), textDraft);
+  const fields = shown(savedFields(saved), fieldsDraft);
+  const isConflict = wasChangedElsewhere(savedText(saved), textDraft);
+  const other = `"${saved.source.name}" with ${saved.source.apps.length} app${saved.source.apps.length === 1 ? '' : 's'}`;
+  useEffect(lookAtOwn, [saved.version]);
+
+  /** A save was refused for another version. What to do about it comes into view then, and only then: never while somebody types. */
+  const [refusal, setRefusal] = useState({ count: 0, isAgain: false });
+  const choiceRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (refusal.count === 0) return;
+    choiceRef.current?.scrollIntoView({ block: 'nearest' });
+    // The button that was pressed is gone, and the focus with it.
+    if (document.activeElement === document.body) choiceRef.current?.focus({ preventScroll: true });
+  }, [refusal.count]);
+
+  const inJson = text.trim() === '' ? emptySelfHostedManifest() : parseManifestText(text);
+  const fromFields = formStateToManifestPatch(fields);
+  /** Only after something needed the JSON, and not while it is being typed. It goes when the mistake does. */
+  const [isMistakeShown, setMistakeShown] = useState(false);
+  const isReadable = inJson !== null;
+  useEffect(() => { if (isReadable) setMistakeShown(false); }, [isReadable]);
+  const mistake = isMistakeShown && !inJson ? 'There is a mistake in this JSON. Check the commas and brackets, and that every app has a name, a bundle ID, and a number and a link for each version.' : '';
+  const areFieldsLeftOut = (Object.keys(fieldsDraft.changes) as (keyof SourceFields)[]).some((key) => inJson?.[key] !== fromFields[key]);
 
   const applyFormToManifest = () => {
-    const current = parseManifestText(selfHostedText);
-    const next = {
-      ...(current ?? emptySelfHostedManifest()),
-      ...formStateToManifestPatch(selfHostedForm),
-    };
-    setSelfHostedText(JSON.stringify(next, null, 2));
-    setSelfHostedDirty(true);
-    toast('info', 'Form fields applied to manifest JSON');
+    if (!inJson) {
+      setMistakeShown(true);
+      toast('error', 'The JSON below has a mistake. Correct it before you put the fields in it');
+      return;
+    }
+    typeText(JSON.stringify({ ...inJson, ...fromFields }, null, 2));
+    toast('info', 'The fields are in the JSON now');
   };
 
   const loadFormFromManifest = () => {
-    const current = parseManifestText(selfHostedText);
-    if (!current) {
-      toast('error', 'Cannot load form: manifest JSON is invalid');
+    if (!inJson) {
+      setMistakeShown(true);
+      toast('error', 'The JSON below has a mistake, so the fields could not be filled in');
       return;
     }
-    setSelfHostedForm(manifestToFormState(current));
-    toast('success', 'Form synchronized from current JSON');
+    typeFields(fieldsOf(inJson));
+    toast('success', 'The fields show the JSON now');
   };
 
   const exportSelfHostedManifest = () => {
-    const parsed = parseManifestText(selfHostedText);
-    if (!parsed) {
-      toast('error', 'Manifest must be valid JSON before export');
+    if (!inJson) {
+      setMistakeShown(true);
+      toast('error', 'The JSON below has a mistake. Correct it before you export');
       return;
     }
 
-    const blob = new Blob([JSON.stringify(parsed, null, 2)], { type: 'application/json' });
+    const blob = new Blob([JSON.stringify(inJson, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
     anchor.href = url;
     anchor.download = 'self-hosted-source.json';
     anchor.click();
     URL.revokeObjectURL(url);
-    toast('success', 'Exported self-hosted manifest');
+    toast('success', 'Your source is exported');
   };
 
   const addDraftAppToManifest = () => {
-    if (!selfHostedAppDraft.name.trim() || !selfHostedAppDraft.bundleIdentifier.trim() || !selfHostedAppDraft.downloadURL.trim()) {
-      toast('warning', 'App name, bundle ID, and download URL are required');
+    if (!appDraft.name.trim() || !appDraft.bundleIdentifier.trim() || !appDraft.downloadURL.trim()) {
+      toast('warning', 'Enter the name, the bundle ID and the download link of the app');
       return;
     }
 
-    const current = parseManifestText(selfHostedText) ?? emptySelfHostedManifest();
-    const app = {
-      name: selfHostedAppDraft.name.trim(),
-      bundleIdentifier: selfHostedAppDraft.bundleIdentifier.trim(),
-      developerName: selfHostedAppDraft.developerName.trim() || undefined,
-      localizedDescription: selfHostedAppDraft.localizedDescription.trim() || undefined,
-      iconURL: selfHostedAppDraft.iconURL.trim() || undefined,
-      version: selfHostedAppDraft.version.trim() || undefined,
-      downloadURL: selfHostedAppDraft.downloadURL.trim(),
-      versions: [{
-        version: selfHostedAppDraft.version.trim() || '1.0.0',
-        downloadURL: selfHostedAppDraft.downloadURL.trim(),
-      }],
-    };
+    if (!inJson) {
+      setMistakeShown(true);
+      toast('error', 'The JSON below has a mistake. Correct it before you add an app');
+      return;
+    }
+    const exists = inJson.apps.some((app) => app.bundleIdentifier === appDraft.bundleIdentifier.trim());
+    typeText(JSON.stringify(withApp(inJson, appDraft), null, 2));
+    typeApp(NO_APP);
+    toast('success', exists ? 'App changed in the JSON' : 'App added to the JSON');
+  };
 
-    const exists = current.apps.some((candidate) => candidate.bundleIdentifier === app.bundleIdentifier);
-    const nextApps = exists
-      ? current.apps.map((candidate) => (candidate.bundleIdentifier === app.bundleIdentifier ? app : candidate))
-      : [...current.apps, app];
+  const save = async (replaces: string, isAgain = false) => {
+    const outcome = await saveOwn(replaces);
+    if (!outcome) return;
+    if (!outcome.ok) setMistakeShown(true);
+    const isRefused = !outcome.ok && (outcome.cause as { status?: number }).status === 412;
+    // The page says it itself once it knows what is there now.
+    if (isRefused && problemOf(lists.ownSource.get()) === null) setRefusal(({ count }) => ({ count: count + 1, isAgain }));
+    else if (!outcome.ok) toast('error', getErrorMessage(outcome.cause, 'Your own source was not saved'));
+    else if (outcome.value.isChangedSince) toast('info', 'Your own source is saved. It was changed somewhere else after that, and you see how it is now.');
+    else toast('success', 'Your own source is saved');
+  };
 
-    setSelfHostedText(JSON.stringify({ ...current, apps: nextApps }, null, 2));
-    setSelfHostedDirty(true);
-    setSelfHostedAppDraft(emptySelfHostedAppDraft());
-    toast('success', exists ? 'App updated in manifest' : 'App added to manifest');
+  /** The version is the one this question is about. When there is another one by the time it is answered, nothing is replaced. */
+  const saveInstead = async () => {
+    const { version } = saved;
+    if (await confirm({
+      title: 'Save yours instead?',
+      message: `SideLink has ${other} now, saved somewhere else. Yours takes its place, and what was changed there is gone.`,
+      confirmLabel: 'Save mine instead',
+      danger: true,
+    })) await save(version, true);
+  };
+
+  const reload = async () => {
+    if ((hasChanges(textDraft) || hasChanges(fieldsDraft)) && !await confirm({
+      title: 'Drop your changes?',
+      message: 'What you changed here and did not save is replaced by what SideLink has.',
+      confirmLabel: 'Drop mine',
+      danger: true,
+    })) return;
+    await reloadOwn();
   };
 
   return (
     <section className="sl-card p-4">
-      <h3 className="text-[13px] font-semibold text-[var(--sl-text)]">Self-Hosted Source Editor</h3>
-      <p className="mt-1 text-[12px] text-[var(--sl-muted)]">Edit the manifest served by <code>/api/sources/self-hosted</code>.</p>
+      <h3 className="text-[13px] font-semibold text-[var(--sl-text)]">Your own source</h3>
+      <p className="mt-1 text-[12px] text-[var(--sl-muted)]">A list of apps that others can add as a source. SideLink offers it at <code>/api/sources/self-hosted</code>.</p>
       <div className="mt-3 grid gap-2 sm:grid-cols-2">
         <input
-          value={selfHostedForm.name}
-          onChange={(e) => setSelfHostedForm((prev) => ({ ...prev, name: e.target.value }))}
+          value={fields.name}
+          onChange={(e) => typeFields({ name: e.target.value })}
           aria-label="Source name"
           placeholder="Source name"
           className="sl-input"
         />
         <input
-          value={selfHostedForm.identifier}
-          onChange={(e) => setSelfHostedForm((prev) => ({ ...prev, identifier: e.target.value }))}
+          value={fields.identifier}
+          onChange={(e) => typeFields({ identifier: e.target.value })}
           aria-label="Source identifier"
-          placeholder="Identifier (e.g. com.example.repo)"
+          placeholder="Identifier, such as com.example.source"
           className="sl-input"
         />
         <input
-          value={selfHostedForm.subtitle}
-          onChange={(e) => setSelfHostedForm((prev) => ({ ...prev, subtitle: e.target.value }))}
+          value={fields.subtitle}
+          onChange={(e) => typeFields({ subtitle: e.target.value })}
           aria-label="Source subtitle"
           placeholder="Subtitle"
           className="sl-input"
         />
         <input
-          value={selfHostedForm.website}
-          onChange={(e) => setSelfHostedForm((prev) => ({ ...prev, website: e.target.value }))}
-          aria-label="Source website URL"
-          placeholder="Website URL"
+          value={fields.website}
+          onChange={(e) => typeFields({ website: e.target.value })}
+          aria-label="Source website link"
+          placeholder="Website link"
           className="sl-input"
         />
         <input
-          value={selfHostedForm.iconURL}
-          onChange={(e) => setSelfHostedForm((prev) => ({ ...prev, iconURL: e.target.value }))}
-          aria-label="Source icon URL"
-          placeholder="Icon URL"
+          value={fields.iconURL}
+          onChange={(e) => typeFields({ iconURL: e.target.value })}
+          aria-label="Source icon link"
+          placeholder="Icon link"
           className="sl-input"
         />
         <input
-          value={selfHostedForm.headerURL}
-          onChange={(e) => setSelfHostedForm((prev) => ({ ...prev, headerURL: e.target.value }))}
-          aria-label="Source header URL"
-          placeholder="Header URL"
+          value={fields.headerURL}
+          onChange={(e) => typeFields({ headerURL: e.target.value })}
+          aria-label="Source header link"
+          placeholder="Header link"
           className="sl-input"
         />
         <input
-          value={selfHostedForm.tintColor}
-          onChange={(e) => setSelfHostedForm((prev) => ({ ...prev, tintColor: e.target.value }))}
-          aria-label="Source tint color"
-          placeholder="Tint color (#RRGGBB)"
+          value={fields.tintColor}
+          onChange={(e) => typeFields({ tintColor: e.target.value })}
+          aria-label="Source color"
+          placeholder="Color (#RRGGBB)"
           className="sl-input"
         />
         <input
-          value={selfHostedForm.sourceURL}
-          onChange={(e) => setSelfHostedForm((prev) => ({ ...prev, sourceURL: e.target.value }))}
-          aria-label="Source URL"
-          placeholder="Source URL"
+          value={fields.sourceURL}
+          onChange={(e) => typeFields({ sourceURL: e.target.value })}
+          aria-label="Source link"
+          placeholder="Source link"
           className="sl-input"
         />
       </div>
       <textarea
-        value={selfHostedForm.description}
-        onChange={(e) => setSelfHostedForm((prev) => ({ ...prev, description: e.target.value }))}
+        value={fields.description}
+        onChange={(e) => typeFields({ description: e.target.value })}
         aria-label="Source description"
         placeholder="Source description"
         className="sl-input mt-2 min-h-[90px]"
       />
       <div className="mt-2 flex flex-wrap gap-2">
-        <button onClick={applyFormToManifest} className="sl-btn-ghost sl-btn-sm">Apply Form to JSON</button>
-        <button onClick={loadFormFromManifest} className="sl-btn-ghost sl-btn-sm">Load Form from JSON</button>
+        <button onClick={applyFormToManifest} className="sl-btn-ghost sl-btn-sm">Put fields in the JSON</button>
+        <button onClick={loadFormFromManifest} className="sl-btn-ghost sl-btn-sm">Read fields from the JSON</button>
         <button onClick={exportSelfHostedManifest} className="sl-btn-ghost sl-btn-sm">Export JSON</button>
       </div>
 
       <div className="mt-4 rounded-xl border border-[var(--sl-border)] bg-[var(--sl-surface-soft)] p-3">
-        <p className="text-[12px] font-semibold text-[var(--sl-text)]">Add App Entry</p>
-        <p className="mt-0.5 text-[11px] text-[var(--sl-muted)]">Quickly append or replace an app by bundle ID.</p>
+        <p className="text-[12px] font-semibold text-[var(--sl-text)]">Add an app</p>
+        <p className="mt-0.5 text-[11px] text-[var(--sl-muted)]">An app that is in the JSON already, with the same bundle ID, gets what you enter here. The rest of it and its other versions stay.</p>
         <div className="mt-2 grid gap-2 sm:grid-cols-2">
-          <input value={selfHostedAppDraft.name} onChange={(e) => setSelfHostedAppDraft((prev) => ({ ...prev, name: e.target.value }))} placeholder="App name" aria-label="App name" className="sl-input" />
-          <input value={selfHostedAppDraft.bundleIdentifier} onChange={(e) => setSelfHostedAppDraft((prev) => ({ ...prev, bundleIdentifier: e.target.value }))} placeholder="Bundle ID" aria-label="Bundle ID" className="sl-input" />
-          <input value={selfHostedAppDraft.developerName} onChange={(e) => setSelfHostedAppDraft((prev) => ({ ...prev, developerName: e.target.value }))} placeholder="Developer" aria-label="Developer name" className="sl-input" />
-          <input value={selfHostedAppDraft.version} onChange={(e) => setSelfHostedAppDraft((prev) => ({ ...prev, version: e.target.value }))} placeholder="Version" aria-label="App version" className="sl-input" />
-          <input value={selfHostedAppDraft.downloadURL} onChange={(e) => setSelfHostedAppDraft((prev) => ({ ...prev, downloadURL: e.target.value }))} placeholder="Download URL" aria-label="Download URL" className="sl-input sm:col-span-2" />
-          <input value={selfHostedAppDraft.iconURL} onChange={(e) => setSelfHostedAppDraft((prev) => ({ ...prev, iconURL: e.target.value }))} placeholder="Icon URL" aria-label="Icon URL" className="sl-input sm:col-span-2" />
+          <input value={appDraft.name} onChange={(e) => typeApp({ name: e.target.value })} placeholder="App name" aria-label="App name" className="sl-input" />
+          <input value={appDraft.bundleIdentifier} onChange={(e) => typeApp({ bundleIdentifier: e.target.value })} placeholder="Bundle ID" aria-label="Bundle ID" className="sl-input" />
+          <input value={appDraft.developerName} onChange={(e) => typeApp({ developerName: e.target.value })} placeholder="Developer" aria-label="Developer name" className="sl-input" />
+          <input value={appDraft.version} onChange={(e) => typeApp({ version: e.target.value })} placeholder="Version, empty for the newest" aria-label="App version, empty for the newest" className="sl-input" />
+          <input value={appDraft.downloadURL} onChange={(e) => typeApp({ downloadURL: e.target.value })} placeholder="Download link" aria-label="Download link" className="sl-input sm:col-span-2" />
+          <input value={appDraft.iconURL} onChange={(e) => typeApp({ iconURL: e.target.value })} placeholder="Icon link" aria-label="Icon link" className="sl-input sm:col-span-2" />
         </div>
         <textarea
-          value={selfHostedAppDraft.localizedDescription}
-          onChange={(e) => setSelfHostedAppDraft((prev) => ({ ...prev, localizedDescription: e.target.value }))}
+          value={appDraft.localizedDescription}
+          onChange={(e) => typeApp({ localizedDescription: e.target.value })}
           placeholder="App description"
           aria-label="App description"
           className="sl-input mt-2 min-h-[72px]"
         />
-        <button onClick={addDraftAppToManifest} className="sl-btn-primary sl-btn-sm mt-2">Add/Update App</button>
+        <button onClick={addDraftAppToManifest} className="sl-btn-primary sl-btn-sm mt-2">Add or change app</button>
       </div>
 
       <textarea
-        value={selfHostedText}
-        onChange={(e) => {
-          setSelfHostedText(e.target.value);
-          setSelfHostedDirty(true);
-        }}
+        value={text}
+        onChange={(e) => typeText(e.target.value)}
         spellCheck={false}
-        aria-label="Source manifest JSON"
+        aria-label="The source as JSON"
+        aria-invalid={mistake !== ''}
+        aria-describedby={mistake ? 'source-json-mistake' : undefined}
         className="sl-input mt-3 min-h-[260px] font-mono text-[11px]"
       />
-      <div className="mt-3 flex items-center gap-2">
-        <button
-          onClick={() => void onSave()}
-          disabled={!selfHostedDirty || busy === 'self-hosted'}
-          className="sl-btn-primary"
-        >
-          {busy === 'self-hosted' ? 'Saving...' : 'Save Self-Hosted Manifest'}
-        </button>
-        <button onClick={() => void onReload()} className="sl-btn-ghost">Reload</button>
+      <FieldError id="source-json-mistake" message={mistake} />
+      {areFieldsLeftOut && <p className="mt-3 text-[12px] text-[var(--sl-muted)]">What you typed in the fields is not in the JSON yet, and only the JSON is saved.</p>}
+      <div ref={choiceRef} tabIndex={-1} className="scroll-my-4 outline-none">
+      <div role="status">
+        {isConflict && (
+          <div className="sl-card sl-card-amber-strong mt-3 p-4 text-[13px] leading-6 text-amber-100">
+            <p className="font-semibold">{refusal.isAgain ? 'Your own source was changed once more, so yours was not saved' : 'Your own source was changed somewhere else'}</p>
+            <p className="mt-1 [overflow-wrap:anywhere]">SideLink has {other} now. What you typed is still here, and it is not saved yet. Save it in place of the other one, or drop it and go on with what SideLink has.</p>
+          </div>
+        )}
+      </div>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        {isConflict ? (
+          <>
+            <button onClick={() => void saveInstead()} className="sl-btn-secondary">Save mine instead</button>
+            <button onClick={() => void reload()} className="sl-btn-secondary">Drop mine</button>
+          </>
+        ) : (
+          <>
+            <button
+              onClick={() => void save(textDraft.base ?? saved.version)}
+              disabled={!hasChanges(textDraft) || doing !== null}
+              className="sl-btn-primary"
+            >
+              {doing === 'saving' ? 'Saving...' : 'Save your source'}
+            </button>
+            <button onClick={() => void reload()} disabled={doing !== null} className="sl-btn-ghost disabled:opacity-50">{doing === 'reloading' ? 'Loading...' : 'Reload'}</button>
+          </>
+        )}
+      </div>
       </div>
     </section>
   );

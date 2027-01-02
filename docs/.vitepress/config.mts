@@ -9,6 +9,8 @@ export default defineConfig({
   lang: 'en-US',
   base: docsBase,
   cleanUrls: true,
+  // The colours in theme/custom.css are made for a dark page only.
+  appearance: 'force-dark',
   head: [
     ['meta', { name: 'theme-color', content: '#0f766e' }],
     ['meta', { property: 'og:title', content: 'SideLink Docs' }],
@@ -31,7 +33,8 @@ export default defineConfig({
         items: [
           { text: 'Getting Started', link: '/getting-started' },
           { text: 'Desktop App', link: '/desktop-app' },
-          { text: 'iOS Helper', link: '/ios-helper' },
+          { text: 'With npx', link: '/npx' },
+          { text: 'iPhone App', link: '/ios-helper' },
           { text: 'Configuration', link: '/configuration' },
           { text: 'Official Source', link: '/official-source' },
         ],
@@ -70,7 +73,7 @@ export default defineConfig({
     },
     footer: {
       message: 'Local-first sideloading docs for desktop, source, and helper workflows.',
-      copyright: 'MIT Licensed',
+      copyright: 'Apache-2.0 License',
     },
   },
 });

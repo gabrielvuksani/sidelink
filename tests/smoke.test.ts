@@ -28,9 +28,7 @@ describe('Smoke: module imports', () => {
     expect(lockout.statusCode).toBe(429);
     expect(lockout.message).toContain('5 minutes');
 
-    const twoFA = new Apple2FARequiredError(
-      { scnt: 's', xAppleIdSessionId: 'x', authType: 'hsa2' },
-    );
+    const twoFA = new Apple2FARequiredError('hsa2');
     expect(twoFA.statusCode).toBe(409);
     expect(twoFA.authType).toBe('hsa2');
   });
